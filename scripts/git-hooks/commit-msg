@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+MSG_FILE="${1:?commit message file path required}"
+# Strip git comment lines before checking
+CLEAN_MSG="$(grep -v '^#' "$MSG_FILE" || true)"
+SUBJECT_LINE="$(printf '%s\n' "$CLEAN_MSG" | head -n 1)"
+
+# 1. Block any AI / agent tool attribution or mention in commit messages
+FORBIDDEN_REGEX='(co-authored-by:.*(\bai\b|bot|assistant|copilot)|generated (with|by) )'
+if printf '%s\n' "$CLEAN_MSG" | grep -Eiq "$FORBIDDEN_REGEX"; then
+  echo "ERROR: Commit message contains forbidden AI/tool attribution or mention." >&2
+  echo "Rule: Never mention AI tools or include AI Co-Authored-By trailers in commits or PRs." >&2
+  exit 1
+fi
+
+# 2. Enforce Conventional Commits on subject line (allow Merge / Revert commits)
+CONVENTIONAL_REGEX='^(feat|fix|perf|refactor|test|docs|build|ci|chore|revert)(\([a-z0-9_-]+\))?!?: .{3,72}$'
+if ! printf '%s\n' "$SUBJECT_LINE" | grep -Eq "$CONVENTIONAL_REGEX" \
+   && ! printf '%s\n' "$SUBJECT_LINE" | grep -Eq '^(Merge |Revert ")'; then
+  echo "ERROR: Commit subject must follow Conventional Commits (<= 72 chars):" >&2
+  echo "  <type>(<optional-scope>): <summary>" >&2
+  echo "  Allowed types: feat, fix, perf, refactor, test, docs, build, ci, chore, revert" >&2
+  echo "  Got: $SUBJECT_LINE" >&2
+  exit 1
+fi

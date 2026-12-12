@@ -23,7 +23,7 @@ xtool/
 *.sqlite-wal
 *.sqlite-shm
 
-# OS / Editor
+# OS / Editor / Local Agent Config
 .DS_Store
 .idea/
 *.swp

@@ -4,7 +4,17 @@
   "private": true,
   "packageManager": "pnpm@11.3.0",
   "scripts": {
-    "check:rust": "cargo check --workspace",
-    "test:rust": "cargo test --workspace"
+    "prepare": "git config core.hooksPath scripts/git-hooks || true",
+    "check": "./scripts/check.sh",
+    "lint": "biome check .",
+    "format": "biome check --write . && cargo fmt --all",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "test:rust": "cargo test --workspace --all-targets"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "1.9.4",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
   }
 }
