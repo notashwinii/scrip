@@ -258,6 +258,27 @@ impl ScripDoc {
         Ok(())
     }
 
+    /// This document's Loro peer id.
+    pub fn peer_id(&self) -> u64 {
+        self.doc.peer_id()
+    }
+
+    /// Emulates a hostile member forging operations under another device's peer id. Test-only.
+    #[doc(hidden)]
+    pub fn impersonate_peer_for_test(&self, peer: u64) -> Result<()> {
+        self.doc.set_peer_id(peer).map_err(crdt)
+    }
+
+    /// Emulates a hostile member rewriting an item's content commitment. Test-only.
+    #[doc(hidden)]
+    pub fn rewrite_commit_for_test(&self, id: &str, commit: &str) -> Result<()> {
+        self.item_map(id)?
+            .insert("content_commit", commit)
+            .map_err(crdt)?;
+        self.doc.commit();
+        Ok(())
+    }
+
     /// Emulates a hostile member writing a scalar over a device entry. Test-only.
     #[doc(hidden)]
     pub fn poison_device_for_test(&self, node_id: &str) -> Result<()> {
@@ -346,6 +367,67 @@ impl ScripDoc {
         let mut ids = Vec::new();
         self.items().for_each(|key, _| ids.push(key.to_owned()));
         ids
+    }
+
+    /// A canonical digest of the document's visible state (scratchpad, items, burns, devices),
+    /// independent of internal ordering. Two devices that have exchanged every operation must
+    /// agree on it; a mismatch means some operation was forged (op ids are not authenticated).
+    pub fn state_digest(&self) -> [u8; 32] {
+        fn field(h: &mut blake3::Hasher, v: Option<LoroValue>) {
+            let text = match v {
+                Some(LoroValue::String(s)) => format!("s:{}", *s),
+                Some(LoroValue::I64(n)) => format!("i:{n}"),
+                Some(LoroValue::Bool(b)) => format!("b:{b}"),
+                Some(other) => format!("o:{other:?}"),
+                None => "-".to_owned(),
+            };
+            h.update(&u64::try_from(text.len()).unwrap_or(u64::MAX).to_be_bytes());
+            h.update(text.as_bytes());
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(b"scrip-state-digest-v1");
+        let pad = self.scratchpad();
+        h.update(&u64::try_from(pad.len()).unwrap_or(u64::MAX).to_be_bytes());
+        h.update(pad.as_bytes());
+
+        let mut ids = self.raw_item_ids();
+        ids.sort();
+        for id in &ids {
+            h.update(b"item");
+            h.update(id.as_bytes());
+            if let Some(ValueOrContainer::Container(c)) = self.items().get(id)
+                && let Ok(map) = c.into_map()
+            {
+                for key in [
+                    "kind",
+                    "created_at_ms",
+                    "author",
+                    "status",
+                    "pinned",
+                    "expires_at_ms",
+                    "content_commit",
+                ] {
+                    field(&mut h, value(&map, key));
+                }
+            } else {
+                h.update(b"scalar");
+            }
+        }
+        let mut burned: Vec<String> = Vec::new();
+        self.doc
+            .get_map(BURNED)
+            .for_each(|key, _| burned.push(key.to_owned()));
+        burned.sort();
+        for id in &burned {
+            h.update(b"burn");
+            h.update(id.as_bytes());
+        }
+        for device in self.devices() {
+            h.update(b"device");
+            h.update(device.node_id.as_bytes());
+            h.update(device.name.as_bytes());
+        }
+        *h.finalize().as_bytes()
     }
 
     /// Every item id the document marks as burned, read from the raw CRDT: all keys of the

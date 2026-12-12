@@ -87,6 +87,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         upload_slots: Arc::new(Semaphore::new(upload_slots)),
         uploads_per_mailbox: UploadTracker::default(),
         download_slots: Arc::new(Semaphore::new(download_slots)),
+        downloads_per_mailbox: UploadTracker::default(),
     });
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, %audience, dir = %dir.display(), "scrip-spool-server v{} listening", env!("CARGO_PKG_VERSION"));

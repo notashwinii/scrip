@@ -52,6 +52,8 @@ const MAX_CONCURRENT_REQUESTS: usize = 512;
 const BODY_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// In-flight uploads one mailbox may hold, so a single cheap PoW cannot pin every slot.
 pub const MAX_UPLOADS_PER_MAILBOX: usize = 2;
+/// In-flight downloads one mailbox may hold.
+pub const MAX_DOWNLOADS_PER_MAILBOX: usize = 4;
 /// After [`UPLOAD_GRACE`], an upload must have delivered at least this many bytes per second
 /// elapsed, checked continuously, so trickling bytes cannot hold an upload slot.
 pub const MIN_UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
@@ -87,7 +89,7 @@ pub fn pow_difficulty_for(base: u32, fill_ratio: f64) -> u32 {
     base.saturating_add(extra).min(MAX_CLIENT_DIFFICULTY)
 }
 
-/// Per-mailbox in-flight upload counter.
+/// Per-mailbox in-flight request counter (used for uploads and, separately, downloads).
 #[derive(Clone, Default)]
 pub struct UploadTracker(Arc<Mutex<HashMap<MailboxId, usize>>>);
 
@@ -98,9 +100,13 @@ pub struct UploadGuard {
 
 impl UploadTracker {
     fn try_begin(&self, mailbox: MailboxId) -> Option<UploadGuard> {
+        self.try_begin_capped(mailbox, MAX_UPLOADS_PER_MAILBOX)
+    }
+
+    fn try_begin_capped(&self, mailbox: MailboxId, cap: usize) -> Option<UploadGuard> {
         let mut map = self.0.lock().ok()?;
         let count = map.entry(mailbox).or_default();
-        if *count >= MAX_UPLOADS_PER_MAILBOX {
+        if *count >= cap {
             return None;
         }
         *count += 1;
@@ -146,8 +152,10 @@ pub struct AppState {
     /// Bounds memory held by in-flight upload bodies (each up to ~26 MiB).
     pub upload_slots: Arc<Semaphore>,
     pub uploads_per_mailbox: UploadTracker,
-    /// Bounds concurrent streaming downloads (each holds a file handle until done).
+    /// Bounds concurrent streaming downloads (each holds a file handle until done). Slow readers
+    /// are bounded by the reverse proxy's send timeout, not here.
     pub download_slots: Arc<Semaphore>,
+    pub downloads_per_mailbox: UploadTracker,
 }
 
 #[derive(Debug)]
@@ -422,6 +430,10 @@ async fn fetch(
 ) -> Result<Response, ApiError> {
     let (mailbox, id) = (parse_mailbox(&mailbox)?, parse_id(&id)?);
     authorize(&state, &headers, &mailbox, SpoolMethod::Get, id)?;
+    let mailbox_slot = state
+        .downloads_per_mailbox
+        .try_begin_capped(mailbox, MAX_DOWNLOADS_PER_MAILBOX)
+        .ok_or(ApiError::Busy)?;
     let permit = state
         .download_slots
         .clone()
@@ -434,7 +446,7 @@ async fn fetch(
     // Stream in fixed chunks; the download slot is held until the body is fully sent or dropped.
     let stream =
         tokio_util::io::ReaderStream::with_capacity(file, DOWNLOAD_CHUNK).map(move |chunk| {
-            let _held = &permit;
+            let _held = (&permit, &mailbox_slot);
             chunk
         });
     Response::builder()

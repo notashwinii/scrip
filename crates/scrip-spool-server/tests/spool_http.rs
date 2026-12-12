@@ -61,6 +61,7 @@ impl Harness {
             upload_slots: Arc::new(Semaphore::new(4)),
             uploads_per_mailbox: UploadTracker::default(),
             download_slots: Arc::new(Semaphore::new(8)),
+            downloads_per_mailbox: UploadTracker::default(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);

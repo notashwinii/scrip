@@ -16,9 +16,19 @@ use crate::model::{
     ContentRecord, DEFAULT_TTL_MS, Item, ItemContent, ItemKind, ItemStatus, MAX_CLOCK_SKEW_MS,
 };
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 /// Longest search string accepted; longer queries are truncated.
 pub const MAX_QUERY_LEN: usize = 256;
+
+/// v2 → v3: first-sight pins of each item's immutable fields.
+const MIGRATION_3: &str = "
+CREATE TABLE item_pins (
+    item_id        TEXT PRIMARY KEY,
+    kind           TEXT NOT NULL CHECK (kind IN ('text', 'link', 'file')),
+    content_commit TEXT NOT NULL,
+    created_at_ms  INTEGER NOT NULL
+) STRICT;
+";
 
 const MIGRATION_1: &str = "
 CREATE TABLE meta (
@@ -80,6 +90,8 @@ pub struct SaveSet<'a> {
     pub burned: &'a [String],
     /// Item ids whose content was garbage-collected; recorded forever.
     pub purged: &'a [String],
+    /// First-sight pins to record: `(item_id, kind, content_commit, created_at_ms)`.
+    pub pins: &'a [(String, ItemKind, String, i64)],
     /// Local-only `meta` values written in the same transaction (e.g. a newly adopted secret).
     pub meta: &'a [(&'a str, &'a [u8])],
     /// Recorded as the first-seen time of items new to this device.
@@ -130,6 +142,12 @@ impl Db {
         if version < 1 {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(MIGRATION_1)?;
+            tx.execute_batch(MIGRATION_3)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+            tx.commit()?;
+        } else if version == 2 {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(MIGRATION_3)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -185,6 +203,29 @@ impl Db {
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(ids)
+    }
+
+    /// First-sight pins: item id → (kind, content commitment, creation time).
+    pub fn item_pins(&self) -> Result<std::collections::HashMap<String, (ItemKind, String, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT item_id, kind, content_commit, created_at_ms FROM item_pins")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get(2)?,
+                r.get(3)?,
+            ))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (id, kind, commit, created) = row?;
+            if let Some(kind) = ItemKind::parse(&kind) {
+                out.insert(id, (kind, commit, created));
+            }
+        }
+        Ok(out)
     }
 
     pub fn purged_ids(&self) -> Result<HashSet<String>> {
@@ -263,6 +304,13 @@ impl Db {
                 "INSERT INTO meta (key, value) VALUES (?1, ?2)
                  ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                 params![key, value],
+            )?;
+        }
+        for (item_id, kind, commit, created) in set.pins {
+            tx.execute(
+                "INSERT OR IGNORE INTO item_pins (item_id, kind, content_commit, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![item_id, kind.as_str(), commit, created],
             )?;
         }
         for item_id in set.purged {

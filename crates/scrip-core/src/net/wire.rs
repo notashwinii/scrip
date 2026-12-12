@@ -23,8 +23,17 @@ fn net<E: std::fmt::Display>(e: E) -> CoreError {
     CoreError::Net(e.to_string())
 }
 
+/// Names the frame kind only: frames can carry user data and be megabytes long.
 fn unexpected(frame: &SyncFrame) -> CoreError {
-    CoreError::Net(format!("unexpected sync frame: {frame:?}"))
+    let kind = match frame {
+        SyncFrame::Hello { .. } => "Hello",
+        SyncFrame::Updates { .. } => "Updates",
+        SyncFrame::Want { .. } => "Want",
+        SyncFrame::Content { .. } => "Content",
+        SyncFrame::Burned { .. } => "Burned",
+        SyncFrame::Bye { .. } => "Bye",
+    };
+    CoreError::Net(format!("unexpected sync frame: {kind}"))
 }
 
 pub struct FrameWriter(pub SendStream);
@@ -52,6 +61,28 @@ impl FrameWriter {
         while let Some(chunk) = chunks.next() {
             self.send(&SyncFrame::Updates {
                 data: chunk.to_vec(),
+                more: chunks.peek().is_some(),
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Sends the burned set in frames of at most [`MAX_WANT_IDS`] ids (capped overall).
+    pub async fn send_burned(&mut self, ids: &[String]) -> Result<()> {
+        let ids = &ids[..ids.len().min(MAX_SYNC_BURNS)];
+        let mut chunks = ids.chunks(MAX_WANT_IDS).peekable();
+        if chunks.peek().is_none() {
+            return self
+                .send(&SyncFrame::Burned {
+                    item_ids: Vec::new(),
+                    more: false,
+                })
+                .await;
+        }
+        while let Some(chunk) = chunks.next() {
+            self.send(&SyncFrame::Burned {
+                item_ids: chunk.to_vec(),
                 more: chunks.peek().is_some(),
             })
             .await?;
@@ -93,6 +124,9 @@ impl FrameWriter {
         Ok(total)
     }
 }
+
+/// Most burned ids accepted from a peer in one sync.
+pub const MAX_SYNC_BURNS: usize = 200_000;
 
 pub struct FrameReader(pub RecvStream);
 
@@ -204,10 +238,34 @@ impl FrameReader {
         }
     }
 
-    pub async fn recv_bye(&mut self) -> Result<()> {
+    pub async fn recv_bye(&mut self) -> Result<[u8; 32]> {
         match self.recv().await? {
-            SyncFrame::Bye => Ok(()),
+            SyncFrame::Bye { state_digest } => Ok(state_digest),
             other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Receives the peer's burned set (chunked), capped at [`MAX_SYNC_BURNS`] ids.
+    pub async fn recv_burned(&mut self) -> Result<Vec<String>> {
+        let mut all = Vec::new();
+        let mut chunks = 0usize;
+        loop {
+            match self.recv().await? {
+                SyncFrame::Burned { item_ids, more } => {
+                    chunks += 1;
+                    if (more && item_ids.is_empty())
+                        || chunks > MAX_CHUNKS
+                        || all.len() + item_ids.len() > MAX_SYNC_BURNS
+                    {
+                        return Err(CoreError::Net("malformed burn list".into()));
+                    }
+                    all.extend(item_ids);
+                    if !more {
+                        return Ok(all);
+                    }
+                }
+                other => return Err(unexpected(&other)),
+            }
         }
     }
 }

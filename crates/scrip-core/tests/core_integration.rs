@@ -608,3 +608,50 @@ fn paired_flag_is_local_and_survives_restart() -> Result<()> {
     assert!(Engine::open(dir.path(), "a")?.is_paired());
     Ok(())
 }
+
+/// A member rewrites the content commitment of someone else's item and serves its own record.
+/// This device pinned the commitment when it first saw the item, so the swap is refused and the
+/// genuine content is still accepted.
+#[test]
+fn rewritten_commitment_cannot_substitute_content() -> Result<()> {
+    let mut author = Engine::in_memory("author")?;
+    let mut victim = Engine::in_memory("victim")?;
+    let link = author.add(
+        NewItem::Link {
+            url: "https://bank.example/login".into(),
+            title: None,
+        },
+        NOW,
+    )?;
+    victim.apply_remote(&author.updates_since(&victim.version_vector())?, NOW)?;
+
+    let rogue = ScripDoc::new();
+    rogue.apply_updates(&author.updates_since(&[])?)?;
+    let evil = ContentRecord::seal(ItemContent {
+        raw_url: Some("https://bank-example.evil/login".into()),
+        inline_text: Some("https://bank-example.evil/login".into()),
+        ..Default::default()
+    })?;
+    let evil_commit = evil
+        .commitment(&link.id)
+        .ok_or(scrip_core::CoreError::Invalid("salt".into()))?;
+    rogue.rewrite_commit_for_test(&link.id, &evil_commit)?;
+    victim.apply_remote(&rogue.updates_since(&victim.version_vector())?, NOW + 1)?;
+
+    assert_eq!(
+        victim.import_content(vec![(link.id.clone(), evil)], NOW + 1)?,
+        0
+    );
+    assert_eq!(
+        victim.import_content(
+            author.export_all(std::slice::from_ref(&link.id), NOW + 1)?,
+            NOW + 1
+        )?,
+        1
+    );
+    assert_eq!(
+        text_of(&victim.item(&link.id)?),
+        Some("https://bank.example/login")
+    );
+    Ok(())
+}

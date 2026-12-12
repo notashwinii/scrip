@@ -46,6 +46,9 @@ pub struct Engine {
     burned: HashSet<String>,
     /// Mirror of the `purged` table (content garbage-collected here).
     purged: HashSet<String>,
+    /// First-sight pins: item id → (kind, content commitment, creation time). CRDT data is not
+    /// authenticated, so a peer could later rewrite these fields; this device ignores that.
+    pins: HashMap<String, (ItemKind, String, i64)>,
     /// Per item: how many syncs asked for its content without receiving it (in memory only).
     fetch_misses: HashMap<String, u32>,
     /// This device's own `(node_id, name)` once networking registered it.
@@ -90,12 +93,14 @@ impl Engine {
         let doc = load_doc(&db)?;
         let burned = db.burned_ids()?;
         let purged = db.purged_ids()?;
+        let pins = db.item_pins()?;
         Ok(Self {
             doc,
             db,
             author,
             burned,
             purged,
+            pins,
             fetch_misses: HashMap::new(),
             self_device: None,
         })
@@ -106,11 +111,26 @@ impl Engine {
         self.doc = load_doc(&self.db)?;
         self.burned = self.db.burned_ids()?;
         self.purged = self.db.purged_ids()?;
+        self.pins = self.db.item_pins()?;
         Ok(())
     }
 
-    /// Applies the local burn record over CRDT metadata.
+    /// Reloads all in-memory state from disk, discarding anything not durably stored (used after
+    /// a panic poisoned the engine lock).
+    pub fn recover(&mut self) -> Result<()> {
+        self.reload()
+    }
+
+    /// Applies the local burn record and first-sight pins over CRDT metadata.
     fn effective(&self, mut meta: ItemMeta) -> ItemMeta {
+        if let Some((kind, commit, created)) = self.pins.get(&meta.id) {
+            meta.kind = *kind;
+            meta.content_commit.clone_from(commit);
+            meta.created_at_ms = *created;
+            meta.expires_at_ms = meta
+                .expires_at_ms
+                .min(created.saturating_add(DEFAULT_TTL_MS));
+        }
         if self.burned.contains(&meta.id) {
             meta.status = ItemStatus::Burned;
             meta.pinned = false;
@@ -170,16 +190,28 @@ impl Engine {
         } else {
             None
         };
+        // Pin the immutable fields of every item this device sees for the first time.
+        let new_pins: Vec<(String, ItemKind, String, i64)> = self
+            .doc
+            .all_items()
+            .into_iter()
+            .filter(|m| !self.pins.contains_key(&m.id))
+            .map(|m| (m.id, m.kind, m.content_commit, m.created_at_ms))
+            .collect();
         let set = SaveSet {
             view: view.as_deref(),
             put_content: changes.put,
             delete_content: changes.delete,
             burned: changes.burned,
             purged: changes.purged,
+            pins: &new_pins,
             meta: changes.meta,
             now_ms,
         };
         self.db.save(&snapshot, &set)?;
+        for (id, kind, commit, created) in new_pins {
+            self.pins.insert(id, (kind, commit, created));
+        }
         if !changes.delete.is_empty() {
             self.db.scrub()?;
         }
@@ -432,6 +464,61 @@ impl Engine {
         };
         self.try_persist(now_ms, true, &changes)?;
         Ok(true)
+    }
+
+    // ---- burns by value ---------------------------------------------------------------
+
+    /// Every item id this device has seen burned, for exchange during sync. CRDT burn operations
+    /// can be suppressed by a peer forging operation ids, so burns also travel by value.
+    pub fn burned_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.burned.iter().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Applies burns a peer reported by value: records them locally, destroys their content, and
+    /// re-asserts each burn in the CRDT so it keeps propagating. Returns how many were new.
+    pub fn apply_peer_burns(&mut self, ids: Vec<String>, now_ms: i64) -> Result<usize> {
+        let mut fresh: Vec<String> = ids
+            .into_iter()
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok() && !self.burned.contains(id))
+            .collect();
+        fresh.sort();
+        fresh.dedup();
+        if fresh.is_empty() {
+            return Ok(0);
+        }
+        for id in &fresh {
+            if self.doc.item(id).is_ok() {
+                self.doc.burn(id)?;
+            }
+        }
+        let stored = self.db.content_ids()?;
+        let delete: Vec<String> = fresh
+            .iter()
+            .filter(|id| stored.contains(*id))
+            .cloned()
+            .collect();
+        self.persist(
+            now_ms,
+            true,
+            &Changes {
+                delete: &delete,
+                burned: &fresh,
+                ..Changes::default()
+            },
+        )?;
+        Ok(fresh.len())
+    }
+
+    /// This device's Loro peer id (exposed for diagnostics and adversarial tests).
+    pub fn peer_id(&self) -> u64 {
+        self.doc.peer_id()
+    }
+
+    /// Canonical digest of the CRDT state; see [`ScripDoc::state_digest`].
+    pub fn state_digest(&self) -> [u8; 32] {
+        self.doc.state_digest()
     }
 
     // ---- content sync ----------------------------------------------------------------

@@ -56,8 +56,16 @@ pub enum SyncFrame {
         records: Vec<ContentWire>,
         more: bool,
     },
-    /// Graceful close.
-    Bye,
+    /// Item ids the sender has seen burned, sent by value so a burn reaches every device even
+    /// if its CRDT operations were suppressed; `more` marks further chunks.
+    Burned {
+        #[serde(deserialize_with = "bounded_vec::deserialize::<_, String, MAX_WANT_IDS>")]
+        item_ids: Vec<String>,
+        more: bool,
+    },
+    /// Graceful close, carrying a canonical digest of the sender's document state so the two
+    /// sides can detect silent divergence (e.g. forged operations).
+    Bye { state_digest: [u8; 32] },
 }
 
 /// Deserializes a sequence, refusing more than `N` elements as they are read.
@@ -287,7 +295,13 @@ mod tests {
                 }],
                 more: false,
             },
-            SyncFrame::Bye,
+            SyncFrame::Burned {
+                item_ids: vec!["b".into()],
+                more: false,
+            },
+            SyncFrame::Bye {
+                state_digest: [3; 32],
+            },
         ];
         for frame in &sync {
             assert_eq!(&round_trip(frame)?, frame);
@@ -377,7 +391,9 @@ mod tests {
 
     #[test]
     fn rejects_trailing_bytes() -> Result<()> {
-        let mut bytes = encode_frame(&SyncFrame::Bye)?;
+        let mut bytes = encode_frame(&SyncFrame::Bye {
+            state_digest: [0; 32],
+        })?;
         bytes.push(0);
         assert!(decode_frame::<SyncFrame>(&bytes[4..]).is_err());
         Ok(())

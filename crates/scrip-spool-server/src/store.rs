@@ -133,6 +133,25 @@ impl Index {
         self.total_entries = self.total_entries.saturating_sub(1);
     }
 
+    /// Records a tombstone, keeping the map bounded: lapsed entries are dropped first, then the
+    /// soonest-lapsing one if it is still full.
+    fn add_tombstone(&mut self, key: Key, now: u64, cap: usize) {
+        if self.tombstones.len() >= cap {
+            self.tombstones.retain(|_, until| *until > now);
+        }
+        if self.tombstones.len() >= cap
+            && let Some(oldest) = self
+                .tombstones
+                .iter()
+                .min_by_key(|(_, until)| **until)
+                .map(|(k, _)| *k)
+        {
+            self.tombstones.remove(&oldest);
+        }
+        self.tombstones
+            .insert(key, now.saturating_add(TOMBSTONE_SECS));
+    }
+
     fn is_tombstoned(&self, key: &Key, now: u64) -> bool {
         self.tombstones.get(key).is_some_and(|&until| until > now)
     }
@@ -312,6 +331,13 @@ impl Store {
         index.release(&mailbox, size);
         index.writing.remove(&key);
         io?;
+        // A delete cannot race this write (it refuses while the key is in flight), but re-check
+        // the tombstone at commit anyway so nothing deleted is ever re-indexed.
+        if index.is_tombstoned(&key, now) {
+            drop(index);
+            remove_file_if_present(&self.envelope_path(&mailbox, &meta)).await?;
+            return Err(StoreError::Deleted);
+        }
         if let Some(old) = &stale {
             index.remove_if(&mailbox, old);
         }
@@ -421,6 +447,9 @@ impl Store {
     ) -> Result<(), StoreError> {
         let meta = {
             let index = self.index.lock().await;
+            if index.writing.contains(&(*mailbox, *id)) {
+                return Err(StoreError::InProgress);
+            }
             index
                 .mailboxes
                 .get(mailbox)
@@ -432,9 +461,7 @@ impl Store {
         let emptied = {
             let mut index = self.index.lock().await;
             index.remove_if(mailbox, &meta);
-            index
-                .tombstones
-                .insert((*mailbox, *id), now.saturating_add(TOMBSTONE_SECS));
+            index.add_tombstone((*mailbox, *id), now, self.limits.max_total_entries);
             !index.mailboxes.contains_key(mailbox)
         };
         if emptied {
@@ -863,6 +890,20 @@ mod tests {
         assert_eq!(store.total_entries().await, 1);
         let files = std::fs::read_dir(dir.path().join(MB_A.to_hex()))?.count();
         assert_eq!(files, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tombstones_stay_bounded() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut l = limits(100, 100, 100);
+        l.max_total_entries = 3;
+        let store = Store::open(dir.path(), l, 0).await?;
+        for fill in 1..=6u8 {
+            let meta = store.put(MB_A, &env(fill), 1000, 0).await?;
+            store.delete(&MB_A, &meta.id, 0).await?;
+        }
+        assert!(store.index.lock().await.tombstones.len() <= 3);
         Ok(())
     }
 }

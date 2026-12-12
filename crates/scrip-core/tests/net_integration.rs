@@ -200,3 +200,58 @@ async fn own_member_entry_is_restored_after_tampering() -> Result<()> {
     assert!(with_engine(&b.engine, move |e| Ok(e.is_device(&b_id))).await?);
     Ok(())
 }
+
+/// A member forges operations under the author's Loro peer id and delivers them to a bystander
+/// first, so the author's real burn operations later collide and are silently dropped there.
+/// Burns also travel by value during sync, so the bystander still purges the item.
+#[tokio::test(flavor = "multi_thread")]
+async fn burn_survives_forged_operation_ids() -> Result<()> {
+    let author = peer("author").await?;
+    let bystander = peer("bystander").await?;
+    bystander.node.join(&author.node.invite().await?).await?;
+    let secret = add(&author, "hunter2 bank pin").await?;
+    author.node.sync_with(bystander.node.addr()).await?;
+    assert!(text(&bystander, &secret.id).await?.is_some());
+
+    // The rogue copies the author's state, impersonates its peer id, and feeds the bystander.
+    let author_updates = with_engine(&author.engine, |e| e.updates_since(&[])).await?;
+    let author_peer = with_engine(&author.engine, |e| Ok(e.peer_id())).await?;
+    let rogue = scrip_core::doc::ScripDoc::new();
+    rogue.apply_updates(&author_updates)?;
+    rogue.impersonate_peer_for_test(author_peer)?;
+    rogue.set_scratchpad("forged edit")?;
+    let by_vv = with_engine(&bystander.engine, |e| Ok(e.version_vector())).await?;
+    let forged = rogue.updates_since(&by_vv)?;
+    with_engine(&bystander.engine, move |e| {
+        e.apply_remote(&forged, now_ms())
+    })
+    .await?;
+
+    let id = secret.id.clone();
+    with_engine(&author.engine, move |e| e.burn(&id)).await?;
+    // The forged ids break the CRDT exchange between author and bystander (it fails, or ends
+    // with mismatched digests), but burns travel by value first, so the purge still happens.
+    let outcome = author.node.sync_with(bystander.node.addr()).await;
+    assert!(
+        outcome.is_err() || outcome.as_ref().is_ok_and(|r| !r.state_matches),
+        "divergence must surface"
+    );
+    assert_eq!(
+        text(&bystander, &secret.id).await?,
+        None,
+        "burn must reach the bystander"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn honest_sync_reports_matching_state() -> Result<()> {
+    let a = peer("a").await?;
+    let b = peer("b").await?;
+    b.node.join(&a.node.invite().await?).await?;
+    add(&a, "x").await?;
+    let report = a.node.sync_with(b.node.addr()).await?;
+    assert!(report.state_matches);
+    assert_eq!(report.burns_received, 0);
+    Ok(())
+}

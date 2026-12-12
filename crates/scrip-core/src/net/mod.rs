@@ -8,16 +8,21 @@
 //! Sync is a fixed exchange on one bi-directional stream, initiator `I`, responder `R`:
 //!
 //! ```text
-//! I → R  Hello{vv_I}
-//! R → I  Hello{vv_R}, Updates*(what I lacks)
+//! I → R  Hello{vv_I}, Burned*(I's burned set)
+//! R → I  Hello{vv_R}, Burned*(R's burned set), Updates*(what I lacks)
 //! I → R  Updates*(what R lacks), Want{ids I lacks content for}
 //! R → I  Content*(for I), Want{ids R lacks content for}
-//! I → R  Content*(for R), Bye
-//! R → I  Bye                      (after R has stored everything)
+//! I → R  Content*(for R), Bye{digest_I}
+//! R → I  Bye{digest_R}            (after R has stored everything)
 //! ```
 //!
 //! The closing `Bye` from `R` means a completed `sync_with` guarantees the peer has durably
-//! applied every update and content record it was sent.
+//! applied every update and content record it was sent. Burned sets travel by value, first,
+//! because CRDT operation ids are not authenticated: a member forging ops under another
+//! device's id can make that device's later CRDT exchange fail or drop its burn operations, and
+//! burns must still arrive. Each `Bye` carries a canonical state digest;
+//! [`SyncReport::state_matches`] is false when the two documents still differ after a full
+//! exchange (a concurrent local edit, or forged operations if it persists).
 //!
 //! `*` marks chunked frames (`more: true` until the last). Sizes are bounded by
 //! [`scrip_proto::frames`] limits and the whole exchange by [`SYNC_TIMEOUT`].
@@ -72,9 +77,16 @@ where
 {
     let engine = engine.clone();
     tokio::task::spawn_blocking(move || {
-        let mut guard = engine
-            .lock()
-            .map_err(|_| CoreError::Invalid("engine lock poisoned".into()))?;
+        let mut guard = match engine.lock() {
+            Ok(guard) => guard,
+            // A panic mid-operation may have left memory inconsistent: reload it from disk.
+            Err(poisoned) => {
+                let mut guard = poisoned.into_inner();
+                guard.recover()?;
+                engine.clear_poison();
+                guard
+            }
+        };
         f(&mut guard)
     })
     .await
@@ -103,6 +115,10 @@ pub struct SyncReport {
     pub crdt_changed: bool,
     pub content_received: usize,
     pub content_sent: usize,
+    /// Burns learned by value that the CRDT had not delivered.
+    pub burns_received: usize,
+    /// Whether both sides ended with an identical document state.
+    pub state_matches: bool,
 }
 
 /// Outstanding invites, keyed by nothing: tokens are compared in constant time on use.
@@ -267,6 +283,10 @@ impl MeshNode {
             e.join_mesh(&secret, &inviter_hex, &inviter_name, now_ms())
         })
         .await?;
+        // Invites minted before joining would now admit holders into this new mesh.
+        if let Ok(mut invites) = self.invites.lock() {
+            invites.clear();
+        }
         self.sync_with(addr).await
     }
 
@@ -341,10 +361,14 @@ async fn initiate_sync(
     mut rx: FrameReader,
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
-    let vv = with_engine(engine, |e| Ok(e.version_vector())).await?;
+    let (vv, burned) = with_engine(engine, |e| Ok((e.version_vector(), e.burned_ids()))).await?;
     tx.send(&SyncFrame::Hello { version_vector: vv }).await?;
+    tx.send_burned(&burned).await?;
 
     let their_vv = rx.recv_hello().await?;
+    let their_burns = rx.recv_burned().await?;
+    report.burns_received =
+        with_engine(engine, move |e| e.apply_peer_burns(their_burns, now_ms())).await?;
     let updates = rx.recv_updates().await?;
     report.crdt_changed = apply_updates(engine, updates).await?;
 
@@ -360,9 +384,13 @@ async fn initiate_sync(
     report.content_received = import_content(engine, &want, records).await?;
     let their_want = rx.recv_want().await?;
     report.content_sent = send_content(engine, &mut tx, their_want).await?;
-    tx.send(&SyncFrame::Bye).await?;
+    let digest = with_engine(engine, |e| Ok(e.state_digest())).await?;
+    tx.send(&SyncFrame::Bye {
+        state_digest: digest,
+    })
+    .await?;
     tx.finish();
-    rx.recv_bye().await?;
+    report.state_matches = rx.recv_bye().await? == digest;
     Ok(report)
 }
 
@@ -373,11 +401,19 @@ async fn respond_sync(
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
     let their_vv = rx.recv_hello().await?;
-    let (vv, for_them) = with_engine(engine, move |e| {
-        Ok((e.version_vector(), e.updates_since(&their_vv)?))
+    let their_burns = rx.recv_burned().await?;
+    report.burns_received =
+        with_engine(engine, move |e| e.apply_peer_burns(their_burns, now_ms())).await?;
+    let (vv, burned, for_them) = with_engine(engine, move |e| {
+        Ok((
+            e.version_vector(),
+            e.burned_ids(),
+            e.updates_since(&their_vv)?,
+        ))
     })
     .await?;
     tx.send(&SyncFrame::Hello { version_vector: vv }).await?;
+    tx.send_burned(&burned).await?;
     tx.send_updates(&for_them).await?;
 
     let updates = rx.recv_updates().await?;
@@ -392,8 +428,13 @@ async fn respond_sync(
 
     let records = rx.recv_content(&want).await?;
     report.content_received = import_content(engine, &want, records).await?;
-    rx.recv_bye().await?;
-    tx.send(&SyncFrame::Bye).await?;
+    let their_digest = rx.recv_bye().await?;
+    let digest = with_engine(engine, |e| Ok(e.state_digest())).await?;
+    report.state_matches = their_digest == digest;
+    tx.send(&SyncFrame::Bye {
+        state_digest: digest,
+    })
+    .await?;
     tx.finish();
     Ok(report)
 }
