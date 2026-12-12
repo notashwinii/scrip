@@ -15,10 +15,9 @@ pub async fn run_sweeper(store: Arc<Store>, clock: Clock, every: Duration) {
     let mut tick = tokio::time::interval(every);
     loop {
         tick.tick().await;
-        match store.sweep_expired(clock()).await {
-            Ok(0) => {}
-            Ok(n) => tracing::info!(removed = n, "swept expired envelopes"),
-            Err(e) => tracing::error!(error = %e, "sweep failed"),
+        let removed = store.sweep_expired(clock()).await;
+        if removed > 0 {
+            tracing::info!(removed, "swept expired envelopes");
         }
     }
 }

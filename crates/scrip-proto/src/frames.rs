@@ -19,8 +19,11 @@ pub enum SyncFrame {
     Bye,
 }
 
-/// Messages on the one-time pairing stream.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Longest device name accepted during pairing.
+pub const MAX_DEVICE_NAME: usize = 64;
+
+/// Messages on the one-time pairing stream. `Debug` redacts the token and mesh secret.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PairFrame {
     /// Joiner proves it scanned the ticket by echoing its one-time token.
     Request {
@@ -35,6 +38,24 @@ pub enum PairFrame {
     Reject {
         reason: String,
     },
+}
+
+impl std::fmt::Debug for PairFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Request { device_name, .. } => f
+                .debug_struct("Request")
+                .field("token", &"<redacted>")
+                .field("device_name", device_name)
+                .finish(),
+            Self::Accept { inviter_name, .. } => f
+                .debug_struct("Accept")
+                .field("mesh_secret", &"<redacted>")
+                .field("inviter_name", inviter_name)
+                .finish(),
+            Self::Reject { reason } => f.debug_struct("Reject").field("reason", reason).finish(),
+        }
+    }
 }
 
 /// Encodes `msg` as `len (u32 BE) || postcard bytes`.
@@ -69,9 +90,19 @@ pub fn frame_len(header: [u8; 4]) -> Result<usize> {
     Ok(len)
 }
 
-/// Decodes a frame body (without its length header).
+/// Decodes a frame body (without its length header). Trailing bytes are rejected so every
+/// message has exactly one encoding.
 pub fn decode_frame<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T> {
-    postcard::from_bytes(body).map_err(|e| ProtoError::Decode(e.to_string()))
+    decode_exact(body)
+}
+
+pub(crate) fn decode_exact<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T> {
+    let (value, rest) =
+        postcard::take_from_bytes(bytes).map_err(|e| ProtoError::Decode(e.to_string()))?;
+    if !rest.is_empty() {
+        return Err(ProtoError::Decode(format!("{} trailing bytes", rest.len())));
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -122,6 +153,30 @@ mod tests {
             frame_len(header),
             Err(ProtoError::TooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn rejects_trailing_bytes() -> Result<()> {
+        let mut bytes = encode_frame(&SyncFrame::Bye)?;
+        bytes.push(0);
+        assert!(decode_frame::<SyncFrame>(&bytes[4..]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn debug_redacts_pairing_secrets() {
+        let accept = PairFrame::Accept {
+            mesh_secret: [0xAB; 32],
+            inviter_name: "laptop".into(),
+        };
+        let request = PairFrame::Request {
+            token: [0xCD; 16],
+            device_name: "phone".into(),
+        };
+        for text in [format!("{accept:?}"), format!("{request:?}")] {
+            assert!(text.contains("<redacted>"));
+            assert!(!text.contains("171") && !text.contains("205"), "{text}");
+        }
     }
 
     #[test]

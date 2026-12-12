@@ -1,40 +1,52 @@
 //! End-to-end Blind Spool tests over a real loopback TCP socket.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use reqwest::{Client, RequestBuilder, StatusCode};
-use scrip_proto::envelope::{open, seal};
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use scrip_proto::envelope::{max_sealed_len, open, seal};
+use scrip_proto::pow::{POW_EPOCH_SECS, epoch_of};
 use scrip_proto::spool_auth::{
-    HEADER_PUBKEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, SpoolMethod, sign_request,
+    HEADER_PUBKEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, RequestScope, SpoolMethod, sign_request,
 };
 use scrip_proto::{MeshSecret, pow};
 use scrip_spool_server::http::{HEADER_POW, HEADER_TTL, MAX_TTL_SECS};
 use scrip_spool_server::{AppState, Store, StoreLimits, router};
 use serde_json::Value;
+use tokio::sync::Semaphore;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const START: u64 = 1_800_000_000;
 const DIFFICULTY: u32 = 8;
+const AUDIENCE: &str = "spool.test";
+const LIMITS: StoreLimits = StoreLimits {
+    max_mailbox_bytes: 200 * 1024 * 1024,
+    max_mailbox_entries: 1000,
+    max_total_bytes: 1024 * 1024 * 1024,
+};
 
 struct Harness {
     base: String,
     now: Arc<AtomicU64>,
     http: Client,
-    _dir: tempfile::TempDir,
 }
 
 impl Harness {
-    async fn start(limits: StoreLimits) -> Result<Self, Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let now = Arc::new(AtomicU64::new(START));
+    async fn start(
+        dir: &Path,
+        limits: StoreLimits,
+        now: Arc<AtomicU64>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let clock_now = now.clone();
-        let store = Arc::new(Store::open(dir.path(), limits, START).await?);
+        let store = Arc::new(Store::open(dir, limits, now.load(Ordering::SeqCst)).await?);
         let app = router(AppState {
             store,
             pow_difficulty: DIFFICULTY,
             clock: Arc::new(move || clock_now.load(Ordering::SeqCst)),
+            audience: AUDIENCE.into(),
+            upload_slots: Arc::new(Semaphore::new(4)),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -43,7 +55,6 @@ impl Harness {
             base,
             now,
             http: Client::new(),
-            _dir: dir,
         })
     }
 
@@ -53,52 +64,56 @@ impl Harness {
 
     fn url(&self, mesh: &MeshSecret, id: Option<&str>) -> String {
         let mb = mesh.mailbox_id().to_hex();
-        id.map_or_else(
-            || format!("{}/v1/mailbox/{mb}", self.base),
-            |id| format!("{}/v1/mailbox/{mb}/{id}", self.base),
-        )
+        match id {
+            Some(id) => format!("{}/v1/mailbox/{mb}/{id}", self.base),
+            None => format!("{}/v1/mailbox/{mb}", self.base),
+        }
     }
 
     fn signed(
         &self,
         req: RequestBuilder,
         mesh: &MeshSecret,
-        method: SpoolMethod,
-        subject: &[u8; 32],
-    ) -> RequestBuilder {
-        let auth = sign_request(&mesh.mailbox_signing_key(), method, subject, self.now());
-        req.header(HEADER_PUBKEY, auth.pubkey_hex())
+        scope: &RequestScope<'_>,
+    ) -> Result<RequestBuilder, Box<dyn std::error::Error>> {
+        let auth = sign_request(&mesh.mailbox_signing_key(), scope, self.now())?;
+        Ok(req
+            .header(HEADER_PUBKEY, auth.pubkey_hex())
             .header(HEADER_TIMESTAMP, auth.timestamp_secs.to_string())
-            .header(HEADER_SIGNATURE, auth.signature_hex())
+            .header(HEADER_SIGNATURE, auth.signature_hex()))
+    }
+
+    fn solve(&self, mesh: &MeshSecret) -> Result<u64, Box<dyn std::error::Error>> {
+        Ok(pow::solve(&mesh.mailbox_id(), epoch_of(self.now()), DIFFICULTY).ok_or("unsolvable")?)
     }
 
     async fn put(
         &self,
         mesh: &MeshSecret,
         body: Vec<u8>,
+        ttl: Option<u64>,
         pow_nonce: Option<u64>,
-    ) -> reqwest::Result<reqwest::Response> {
-        let hash = *blake3::hash(&body).as_bytes();
-        let mut req = self.signed(
-            self.http.put(self.url(mesh, None)),
-            mesh,
-            SpoolMethod::Put,
-            &hash,
-        );
+    ) -> Result<Response, Box<dyn std::error::Error>> {
+        let scope = RequestScope {
+            audience: AUDIENCE,
+            method: SpoolMethod::Put,
+            subject: *blake3::hash(&body).as_bytes(),
+            ttl_secs: ttl.unwrap_or(0),
+        };
+        let mut req = self.signed(self.http.put(self.url(mesh, None)), mesh, &scope)?;
+        if let Some(t) = ttl {
+            req = req.header(HEADER_TTL, t.to_string());
+        }
         if let Some(n) = pow_nonce {
             req = req.header(HEADER_POW, n.to_string());
         }
-        req.body(body).send().await
+        Ok(req.body(body).send().await?)
     }
 
     async fn list(&self, mesh: &MeshSecret) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+        let scope = list_scope();
         let resp = self
-            .signed(
-                self.http.get(self.url(mesh, None)),
-                mesh,
-                SpoolMethod::List,
-                &[0; 32],
-            )
+            .signed(self.http.get(self.url(mesh, None)), mesh, &scope)?
             .send()
             .await?;
         assert_eq!(resp.status(), StatusCode::OK);
@@ -106,10 +121,23 @@ impl Harness {
     }
 }
 
-const LIMITS: StoreLimits = StoreLimits {
-    max_mailbox_bytes: 200 * 1024 * 1024,
-    max_total_bytes: 1024 * 1024 * 1024,
-};
+fn list_scope() -> RequestScope<'static> {
+    RequestScope {
+        audience: AUDIENCE,
+        method: SpoolMethod::List,
+        subject: [0; 32],
+        ttl_secs: 0,
+    }
+}
+
+fn id_scope(method: SpoolMethod, id: [u8; 32]) -> RequestScope<'static> {
+    RequestScope {
+        audience: AUDIENCE,
+        method,
+        subject: id,
+        ttl_secs: 0,
+    }
+}
 
 fn id_bytes(hex_id: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     let mut out = [0u8; 32];
@@ -117,40 +145,40 @@ fn id_bytes(hex_id: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     Ok(out)
 }
 
+fn sealed(mesh: &MeshSecret, msg: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    Ok(seal(&mesh.envelope_key(), &mesh.mailbox_id(), msg)?)
+}
+
+async fn harness(
+    limits: StoreLimits,
+) -> Result<(Harness, tempfile::TempDir), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let h = Harness::start(dir.path(), limits, Arc::new(AtomicU64::new(START))).await?;
+    Ok((h, dir))
+}
+
 /// Sender drops while the receiver is asleep; receiver later drains, decrypts and purges.
 #[tokio::test]
 async fn async_handoff_put_list_get_delete() -> TestResult {
-    let h = Harness::start(LIMITS).await?;
+    let (h, _dir) = harness(LIMITS).await?;
     let mesh = MeshSecret::generate()?;
-    let mailbox = mesh.mailbox_id();
-    let envelope = seal(
-        &mesh.envelope_key(),
-        &mailbox,
-        b"clipboard: hello from laptop",
-    )?;
+    let envelope = sealed(&mesh, b"clipboard: hello from laptop")?;
 
-    // First contact needs proof of work.
-    let resp = h.put(&mesh, envelope.clone(), None).await?;
+    let resp = h.put(&mesh, envelope.clone(), None, None).await?;
     assert_eq!(resp.status(), StatusCode::PRECONDITION_REQUIRED);
     let body: Value = resp.json().await?;
     assert_eq!(body["pow_difficulty"], DIFFICULTY);
 
     let resp = h
-        .put(
-            &mesh,
-            envelope.clone(),
-            Some(pow::solve(&mailbox, DIFFICULTY)),
-        )
+        .put(&mesh, envelope.clone(), None, Some(h.solve(&mesh)?))
         .await?;
     assert_eq!(resp.status(), StatusCode::CREATED);
-
     // Mailbox now known: no further PoW, and identical re-upload is idempotent.
     assert_eq!(
-        h.put(&mesh, envelope.clone(), None).await?.status(),
+        h.put(&mesh, envelope.clone(), None, None).await?.status(),
         StatusCode::CREATED
     );
 
-    // A second device holding the same mesh secret drains the mailbox.
     let phone = MeshSecret::from_bytes(*mesh.as_bytes());
     let listed = h.list(&phone).await?;
     assert_eq!(listed.len(), 1);
@@ -161,15 +189,14 @@ async fn async_handoff_put_list_get_delete() -> TestResult {
         .signed(
             h.http.get(h.url(&phone, Some(&id_hex))),
             &phone,
-            SpoolMethod::Get,
-            &id,
-        )
+            &id_scope(SpoolMethod::Get, id),
+        )?
         .send()
         .await?;
     assert_eq!(resp.status(), StatusCode::OK);
     let fetched = resp.bytes().await?;
     assert_eq!(
-        open(&phone.envelope_key(), &mailbox, &fetched)?,
+        open(&phone.envelope_key(), &mesh.mailbox_id(), &fetched)?,
         b"clipboard: hello from laptop"
     );
 
@@ -177,9 +204,8 @@ async fn async_handoff_put_list_get_delete() -> TestResult {
         .signed(
             h.http.delete(h.url(&phone, Some(&id_hex))),
             &phone,
-            SpoolMethod::Delete,
-            &id,
-        )
+            &id_scope(SpoolMethod::Delete, id),
+        )?
         .send()
         .await?;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
@@ -188,22 +214,18 @@ async fn async_handoff_put_list_get_delete() -> TestResult {
 }
 
 #[tokio::test]
-async fn rejects_unsigned_forged_and_replayed_requests() -> TestResult {
-    let h = Harness::start(LIMITS).await?;
+async fn rejects_unsigned_forged_replayed_and_tampered_requests() -> TestResult {
+    let (h, _dir) = harness(LIMITS).await?;
     let mesh = MeshSecret::generate()?;
     let attacker = MeshSecret::generate()?;
 
-    // No auth headers at all.
-    let resp = h.http.get(h.url(&mesh, None)).send().await?;
-    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        h.http.get(h.url(&mesh, None)).send().await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
 
     // Attacker signs with their own key against the victim's mailbox.
-    let auth = sign_request(
-        &attacker.mailbox_signing_key(),
-        SpoolMethod::List,
-        &[0; 32],
-        h.now(),
-    );
+    let auth = sign_request(&attacker.mailbox_signing_key(), &list_scope(), h.now())?;
     let resp = h
         .http
         .get(h.url(&mesh, None))
@@ -214,69 +236,114 @@ async fn rejects_unsigned_forged_and_replayed_requests() -> TestResult {
         .await?;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-    // A valid request captured and replayed after the window closes.
-    let req = h.signed(
-        h.http.get(h.url(&mesh, None)),
-        &mesh,
-        SpoolMethod::List,
-        &[0; 32],
-    );
-    h.now.fetch_add(121, Ordering::SeqCst);
-    assert_eq!(req.send().await?.status(), StatusCode::UNAUTHORIZED);
-
-    // Body swapped after signing.
-    let mailbox = mesh.mailbox_id();
-    let hash = *blake3::hash(b"signed body").as_bytes();
+    // Signed for a different spool.
+    let foreign = RequestScope {
+        audience: "other.spool",
+        ..list_scope()
+    };
     let resp = h
-        .signed(
-            h.http.put(h.url(&mesh, None)),
-            &mesh,
-            SpoolMethod::Put,
-            &hash,
-        )
-        .header(HEADER_POW, pow::solve(&mailbox, DIFFICULTY).to_string())
-        .body(b"different body".to_vec())
+        .signed(h.http.get(h.url(&mesh, None)), &mesh, &foreign)?
         .send()
         .await?;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Body swapped after signing, and TTL header rewritten after signing.
+    let nonce = h.solve(&mesh)?;
+    let signed_body = sealed(&mesh, b"signed")?;
+    let scope = RequestScope {
+        audience: AUDIENCE,
+        method: SpoolMethod::Put,
+        subject: *blake3::hash(&signed_body).as_bytes(),
+        ttl_secs: 3600,
+    };
+    let swapped = h
+        .signed(h.http.put(h.url(&mesh, None)), &mesh, &scope)?
+        .header(HEADER_POW, nonce.to_string())
+        .header(HEADER_TTL, "3600")
+        .body(sealed(&mesh, b"swapped")?)
+        .send()
+        .await?;
+    assert_eq!(swapped.status(), StatusCode::UNAUTHORIZED);
+    let ttl_tampered = h
+        .signed(h.http.put(h.url(&mesh, None)), &mesh, &scope)?
+        .header(HEADER_POW, nonce.to_string())
+        .header(HEADER_TTL, "60")
+        .body(signed_body)
+        .send()
+        .await?;
+    assert_eq!(ttl_tampered.status(), StatusCode::UNAUTHORIZED);
+
+    // A valid request captured and replayed after the window closes.
+    let req = h.signed(h.http.get(h.url(&mesh, None)), &mesh, &list_scope())?;
+    h.now.fetch_add(121, Ordering::SeqCst);
+    assert_eq!(req.send().await?.status(), StatusCode::UNAUTHORIZED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cannot_read_or_delete_another_mailboxs_envelope() -> TestResult {
+    let (h, _dir) = harness(LIMITS).await?;
+    let victim = MeshSecret::generate()?;
+    let attacker = MeshSecret::generate()?;
+    let resp = h
+        .put(
+            &victim,
+            sealed(&victim, b"private")?,
+            None,
+            Some(h.solve(&victim)?),
+        )
+        .await?;
+    let meta: Value = resp.json().await?;
+    let id_hex = meta["id"].as_str().ok_or("id")?.to_owned();
+    let id = id_bytes(&id_hex)?;
+    // The attacker addresses the victim's envelope id under their own (valid) mailbox.
+    let resp = h
+        .signed(
+            h.http.get(h.url(&attacker, Some(&id_hex))),
+            &attacker,
+            &id_scope(SpoolMethod::Get, id),
+        )?
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = h
+        .signed(
+            h.http.delete(h.url(&attacker, Some(&id_hex))),
+            &attacker,
+            &id_scope(SpoolMethod::Delete, id),
+        )?
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(h.list(&victim).await?.len(), 1);
     Ok(())
 }
 
 #[tokio::test]
 async fn ttl_is_clamped_and_expired_envelopes_disappear() -> TestResult {
-    let h = Harness::start(LIMITS).await?;
+    let (h, _dir) = harness(LIMITS).await?;
     let mesh = MeshSecret::generate()?;
-    let nonce = pow::solve(&mesh.mailbox_id(), DIFFICULTY);
-
-    // Guest-room style 1h TTL, plus an absurd TTL that must clamp to 48h.
-    let hash_short = *blake3::hash(b"guest").as_bytes();
     let resp = h
-        .signed(
-            h.http.put(h.url(&mesh, None)),
+        .put(
             &mesh,
-            SpoolMethod::Put,
-            &hash_short,
+            sealed(&mesh, b"guest")?,
+            Some(3600),
+            Some(h.solve(&mesh)?),
         )
-        .header(HEADER_POW, nonce.to_string())
-        .header(HEADER_TTL, "3600")
-        .body(b"guest".to_vec())
-        .send()
         .await?;
     assert_eq!(resp.status(), StatusCode::CREATED);
-    let hash_long = *blake3::hash(b"mesh").as_bytes();
-    let resp = h
-        .signed(
-            h.http.put(h.url(&mesh, None)),
-            &mesh,
-            SpoolMethod::Put,
-            &hash_long,
-        )
-        .header(HEADER_TTL, "99999999")
-        .body(b"mesh".to_vec())
-        .send()
+    let meta: Value = h
+        .put(&mesh, sealed(&mesh, b"mesh")?, Some(99_999_999), None)
+        .await?
+        .json()
         .await?;
-    let meta: Value = resp.json().await?;
     assert_eq!(meta["expires_at"], START + MAX_TTL_SECS);
+    let meta: Value = h
+        .put(&mesh, sealed(&mesh, b"short")?, Some(1), None)
+        .await?
+        .json()
+        .await?;
+    assert_eq!(meta["expires_at"], START + 60);
 
     h.now.fetch_add(3600, Ordering::SeqCst);
     assert_eq!(h.list(&mesh).await?.len(), 1);
@@ -286,26 +353,89 @@ async fn ttl_is_clamped_and_expired_envelopes_disappear() -> TestResult {
 }
 
 #[tokio::test]
-async fn mailbox_quota_and_bad_input() -> TestResult {
-    let h = Harness::start(StoreLimits {
-        max_mailbox_bytes: 10_000,
-        max_total_bytes: 1_000_000,
-    })
-    .await?;
+async fn retried_put_after_expiry_is_delivered_again() -> TestResult {
+    let (h, _dir) = harness(LIMITS).await?;
     let mesh = MeshSecret::generate()?;
-    let nonce = pow::solve(&mesh.mailbox_id(), DIFFICULTY);
+    let envelope = sealed(&mesh, b"retry me")?;
+    h.put(&mesh, envelope.clone(), Some(60), Some(h.solve(&mesh)?))
+        .await?;
+    h.now.fetch_add(100, Ordering::SeqCst);
+    // No sweep has run; the mailbox still "exists" so no PoW is needed.
+    let meta: Value = h
+        .put(&mesh, envelope, Some(3600), None)
+        .await?
+        .json()
+        .await?;
+    assert_eq!(meta["expires_at"], START + 100 + 3600);
+    assert_eq!(h.list(&mesh).await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pow_from_a_previous_epoch_cannot_revive_a_mailbox() -> TestResult {
+    let (h, _dir) = harness(LIMITS).await?;
+    let mesh = MeshSecret::generate()?;
+    let old_nonce = h.solve(&mesh)?;
+    h.now.fetch_add(POW_EPOCH_SECS, Ordering::SeqCst);
+    let mailbox = mesh.mailbox_id();
+    // Only assert if the stale nonce genuinely misses the new epoch's target.
+    if pow::verify(&mailbox, epoch_of(h.now()), old_nonce, DIFFICULTY).is_err() {
+        let resp = h
+            .put(&mesh, sealed(&mesh, b"x")?, None, Some(old_nonce))
+            .await?;
+        assert_eq!(resp.status(), StatusCode::PRECONDITION_REQUIRED);
+    }
+    let resp = h
+        .put(&mesh, sealed(&mesh, b"x")?, None, Some(h.solve(&mesh)?))
+        .await?;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_malformed_oversized_and_over_quota_uploads() -> TestResult {
+    let limits = StoreLimits {
+        max_mailbox_bytes: 10_000,
+        max_mailbox_entries: 1000,
+        max_total_bytes: 1_000_000,
+    };
+    let (h, _dir) = harness(limits).await?;
+    let mesh = MeshSecret::generate()?;
+    let nonce = h.solve(&mesh)?;
+
+    // Tiny junk and wrong-version bodies never reach storage.
+    for junk in [vec![1u8], vec![0xFF; 4137]] {
+        let resp = h.put(&mesh, junk, None, Some(nonce)).await?;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body: Value = resp.json().await?;
+        assert_eq!(body["error"], "bad_envelope");
+    }
+
+    // Declared length beyond the maximum is refused with the JSON contract.
+    let resp = h
+        .signed(h.http.put(h.url(&mesh, None)), &mesh, &list_scope())?
+        .header(HEADER_POW, nonce.to_string())
+        .body(vec![1u8; max_sealed_len() + 1])
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = resp.json().await?;
+    assert_eq!(body["error"], "too_large");
+
     assert_eq!(
-        h.put(&mesh, vec![1; 6000], Some(nonce)).await?.status(),
+        h.put(&mesh, sealed(&mesh, b"a")?, None, Some(nonce))
+            .await?
+            .status(),
         StatusCode::CREATED
     );
     assert_eq!(
-        h.put(&mesh, vec![2; 6000], None).await?.status(),
-        StatusCode::INSUFFICIENT_STORAGE
+        h.put(&mesh, sealed(&mesh, b"b")?, None, None)
+            .await?
+            .status(),
+        StatusCode::CREATED
     );
-    assert_eq!(
-        h.put(&mesh, Vec::new(), None).await?.status(),
-        StatusCode::BAD_REQUEST
-    );
+    let resp = h.put(&mesh, sealed(&mesh, b"c")?, None, None).await?;
+    assert_eq!(resp.status(), StatusCode::INSUFFICIENT_STORAGE);
 
     let resp = h
         .http
@@ -313,7 +443,43 @@ async fn mailbox_quota_and_bad_input() -> TestResult {
         .send()
         .await?;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    let resp = h.http.get(format!("{}/healthz", h.base)).send().await?;
-    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        h.http
+            .get(format!("{}/healthz", h.base))
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn envelopes_survive_a_server_restart() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let now = Arc::new(AtomicU64::new(START));
+    let mesh = MeshSecret::generate()?;
+    {
+        let h = Harness::start(dir.path(), LIMITS, now.clone()).await?;
+        let resp = h
+            .put(
+                &mesh,
+                sealed(&mesh, b"durable")?,
+                None,
+                Some(h.solve(&mesh)?),
+            )
+            .await?;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+    }
+    let h = Harness::start(dir.path(), LIMITS, now).await?;
+    let listed = h.list(&mesh).await?;
+    assert_eq!(listed.len(), 1);
+    // The restarted spool still knows the mailbox, so no fresh PoW is needed.
+    assert_eq!(
+        h.put(&mesh, sealed(&mesh, b"more")?, None, None)
+            .await?
+            .status(),
+        StatusCode::CREATED
+    );
     Ok(())
 }

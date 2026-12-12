@@ -2,6 +2,8 @@
 //! other key through domain-separated BLAKE3 `derive_key`.
 
 use ed25519_dalek::SigningKey;
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{ProtoError, Result};
 
@@ -17,9 +19,18 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
 }
 
 /// Root secret shared by every device in a mesh. Never leaves a device except inside the
-/// encrypted pairing handshake (or a guest URL `#fragment`).
-#[derive(Clone, PartialEq, Eq)]
+/// encrypted pairing handshake (or a guest URL `#fragment`). Zeroized on drop; compared in
+/// constant time.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct MeshSecret([u8; 32]);
+
+impl PartialEq for MeshSecret {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ct_eq(&other.0).into()
+    }
+}
+
+impl Eq for MeshSecret {}
 
 impl MeshSecret {
     pub fn generate() -> Result<Self> {
@@ -56,8 +67,16 @@ impl std::fmt::Debug for MeshSecret {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct EnvelopeKey(pub(crate) [u8; 32]);
+
+impl PartialEq for EnvelopeKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ct_eq(&other.0).into()
+    }
+}
+
+impl Eq for EnvelopeKey {}
 
 impl EnvelopeKey {
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {

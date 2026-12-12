@@ -2,13 +2,23 @@
 
 use scrip_proto::envelope::{open, seal};
 use scrip_proto::frames::{PairFrame, decode_frame, encode_frame, frame_len};
-use scrip_proto::spool_auth::{SpoolAuth, SpoolMethod, sign_request, verify_request};
+use scrip_proto::spool_auth::{RequestScope, SpoolAuth, SpoolMethod, sign_request, verify_request};
 use scrip_proto::ticket::PairingTicket;
 use scrip_proto::{
     MailboxId, MeshSecret, ProtoError, Result, SCRIP_PAIR_ALPN, SCRIP_SYNC_ALPN, pow,
 };
 
 const NOW: u64 = 1_800_000_000;
+const AUDIENCE: &str = "spool.test";
+
+fn scope(method: SpoolMethod, subject: [u8; 32]) -> RequestScope<'static> {
+    RequestScope {
+        audience: AUDIENCE,
+        method,
+        subject,
+        ttl_secs: 0,
+    }
+}
 
 #[test]
 fn protocol_alpns_are_versioned_and_distinct() {
@@ -26,6 +36,7 @@ fn pair_then_async_spool_handoff() -> Result<()> {
     let ticket = PairingTicket {
         node_id: [0xA1; 32],
         token: [0x5E; 16],
+        expires_at_secs: NOW + 600,
         direct_addrs: vec!["10.0.0.2:4000".into()],
         relay_url: None,
     };
@@ -63,27 +74,35 @@ fn pair_then_async_spool_handoff() -> Result<()> {
     let body_hash = *blake3::hash(&envelope).as_bytes();
     let put = sign_request(
         &mesh_a.mailbox_signing_key(),
-        SpoolMethod::Put,
-        &body_hash,
+        &scope(SpoolMethod::Put, body_hash),
         NOW,
-    );
-    let nonce = pow::solve(&mailbox, 8);
+    )?;
+    let nonce = pow::solve(&mailbox, pow::epoch_of(NOW), 8).ok_or(ProtoError::InsufficientWork)?;
 
     // Spool side: parse headers, verify statelessly, check PoW.
     let parsed =
         SpoolAuth::from_headers(&put.pubkey_hex(), &NOW.to_string(), &put.signature_hex())?;
     let addressed = MailboxId::from_hex(&mailbox.to_hex())?;
-    verify_request(&parsed, SpoolMethod::Put, &addressed, &body_hash, NOW + 30)?;
-    pow::verify(&addressed, nonce, 8)?;
+    verify_request(
+        &parsed,
+        &scope(SpoolMethod::Put, body_hash),
+        &addressed,
+        NOW + 30,
+    )?;
+    pow::verify(&addressed, pow::epoch_of(parsed.timestamp_secs), nonce, 8)?;
 
     // B wakes up, lists with its own derived key, and decrypts.
     let list = sign_request(
         &mesh_b.mailbox_signing_key(),
-        SpoolMethod::List,
-        &[0; 32],
+        &scope(SpoolMethod::List, [0; 32]),
         NOW + 60,
-    );
-    verify_request(&list, SpoolMethod::List, &addressed, &[0; 32], NOW + 60)?;
+    )?;
+    verify_request(
+        &list,
+        &scope(SpoolMethod::List, [0; 32]),
+        &addressed,
+        NOW + 60,
+    )?;
     assert_eq!(
         open(&mesh_b.envelope_key(), &addressed, &envelope)?,
         b"https://example.com/article"
@@ -99,12 +118,11 @@ fn outsider_cannot_write_or_read_mesh_mailbox() -> Result<()> {
 
     let forged = sign_request(
         &outsider.mailbox_signing_key(),
-        SpoolMethod::Put,
-        &[1; 32],
+        &scope(SpoolMethod::Put, [1; 32]),
         NOW,
-    );
+    )?;
     assert_eq!(
-        verify_request(&forged, SpoolMethod::Put, &mailbox, &[1; 32], NOW),
+        verify_request(&forged, &scope(SpoolMethod::Put, [1; 32]), &mailbox, NOW),
         Err(ProtoError::MailboxMismatch)
     );
 

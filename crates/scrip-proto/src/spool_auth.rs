@@ -1,8 +1,10 @@
 //! Stateless, self-certifying request authentication for the Blind Spool (spec §5.3).
 //!
-//! The signer proves it owns `mailbox_id` because `mailbox_id == derive(pubkey)`, and the
-//! signature binds method, mailbox, body hash, and timestamp so captured requests cannot be
-//! redirected or replayed outside a ±120 s window.
+//! The signer proves it owns `mailbox_id` because `mailbox_id == derive(pubkey)`. The signature
+//! binds the spool audience, method, mailbox, subject, requested TTL, and timestamp, so a
+//! captured request cannot be redirected to another spool or mailbox, have its TTL rewritten,
+//! or be replayed outside a ±120 s window. Replays inside the window are harmless: PUT is
+//! idempotent by content hash, and envelopes are applied idempotently by consumers.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
@@ -15,6 +17,7 @@ pub const HEADER_SIGNATURE: &str = "x-scrip-sig";
 pub const REPLAY_WINDOW_SECS: u64 = 120;
 
 const SIGNING_DOMAIN: &[u8] = b"scrip-spool-auth-v1";
+const MAX_AUDIENCE_LEN: usize = 255;
 
 /// HTTP verb covered by a spool signature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,14 +29,26 @@ pub enum SpoolMethod {
 }
 
 impl SpoolMethod {
-    const fn tag(self) -> &'static [u8] {
+    const fn tag(self) -> u8 {
         match self {
-            Self::Put => b"PUT",
-            Self::List => b"LIST",
-            Self::Get => b"GET",
-            Self::Delete => b"DELETE",
+            Self::Put => 1,
+            Self::List => 2,
+            Self::Get => 3,
+            Self::Delete => 4,
         }
     }
+}
+
+/// Everything a signature covers besides the mailbox (implied by the key) and the timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestScope<'a> {
+    /// Spool identity, e.g. its public host name. Stops cross-spool replay.
+    pub audience: &'a str,
+    pub method: SpoolMethod,
+    /// BLAKE3(body) for `PUT`, the envelope id for `GET`/`DELETE`, all-zero for `LIST`.
+    pub subject: [u8; 32],
+    /// Requested TTL in seconds for `PUT`; 0 means "server default" and for other methods.
+    pub ttl_secs: u64,
 }
 
 /// Values a client attaches as `x-scrip-*` headers.
@@ -66,65 +81,68 @@ impl SpoolAuth {
             signature: sig,
         })
     }
+
+    /// Ownership and freshness checks that need no body: lets the server reject before it
+    /// buffers or hashes an upload.
+    pub fn precheck(&self, mailbox: &MailboxId, now_secs: u64) -> Result<()> {
+        if MailboxId::from_pubkey(&self.pubkey) != *mailbox {
+            return Err(ProtoError::MailboxMismatch);
+        }
+        if now_secs.abs_diff(self.timestamp_secs) > REPLAY_WINDOW_SECS {
+            return Err(ProtoError::StaleTimestamp);
+        }
+        Ok(())
+    }
 }
 
-/// `subject` is the body's BLAKE3 hash for `PUT`, the target envelope id for `GET`/`DELETE`,
-/// and all-zero for `LIST`.
-fn signing_message(
-    method: SpoolMethod,
-    mailbox: &MailboxId,
-    subject: &[u8; 32],
-    ts: u64,
-) -> Vec<u8> {
-    let tag = method.tag();
-    let mut msg = Vec::with_capacity(SIGNING_DOMAIN.len() + tag.len() + 2 + 64 + 8);
+fn signing_message(scope: &RequestScope<'_>, mailbox: &MailboxId, ts: u64) -> Result<Vec<u8>> {
+    let audience = scope.audience.as_bytes();
+    let audience_len = u8::try_from(audience.len())
+        .ok()
+        .filter(|_| audience.len() <= MAX_AUDIENCE_LEN)
+        .ok_or(ProtoError::TooLarge {
+            len: audience.len(),
+            max: MAX_AUDIENCE_LEN,
+        })?;
+    let mut msg = Vec::with_capacity(SIGNING_DOMAIN.len() + 2 + audience.len() + 1 + 64 + 16);
     msg.extend_from_slice(SIGNING_DOMAIN);
-    msg.push(0);
-    msg.extend_from_slice(tag);
-    msg.push(0);
+    msg.push(audience_len);
+    msg.extend_from_slice(audience);
+    msg.push(scope.method.tag());
     msg.extend_from_slice(&mailbox.0);
-    msg.extend_from_slice(subject);
+    msg.extend_from_slice(&scope.subject);
+    msg.extend_from_slice(&scope.ttl_secs.to_be_bytes());
     msg.extend_from_slice(&ts.to_be_bytes());
-    msg
+    Ok(msg)
 }
 
 pub fn sign_request(
     key: &SigningKey,
-    method: SpoolMethod,
-    subject: &[u8; 32],
+    scope: &RequestScope<'_>,
     timestamp_secs: u64,
-) -> SpoolAuth {
+) -> Result<SpoolAuth> {
     let pubkey = key.verifying_key().to_bytes();
     let mailbox = MailboxId::from_pubkey(&pubkey);
-    let signature = key.sign(&signing_message(method, &mailbox, subject, timestamp_secs));
-    SpoolAuth {
+    let signature = key.sign(&signing_message(scope, &mailbox, timestamp_secs)?);
+    Ok(SpoolAuth {
         pubkey,
         timestamp_secs,
         signature: signature.to_bytes(),
-    }
+    })
 }
 
 /// Verifies ownership, freshness, and signature. `now_secs` is injected for testability.
 pub fn verify_request(
     auth: &SpoolAuth,
-    method: SpoolMethod,
+    scope: &RequestScope<'_>,
     mailbox: &MailboxId,
-    subject: &[u8; 32],
     now_secs: u64,
 ) -> Result<()> {
-    if MailboxId::from_pubkey(&auth.pubkey) != *mailbox {
-        return Err(ProtoError::MailboxMismatch);
-    }
-    if now_secs.abs_diff(auth.timestamp_secs) > REPLAY_WINDOW_SECS {
-        return Err(ProtoError::StaleTimestamp);
-    }
+    auth.precheck(mailbox, now_secs)?;
     let key = VerifyingKey::from_bytes(&auth.pubkey).map_err(|_| ProtoError::InvalidKey)?;
     let sig = Signature::from_bytes(&auth.signature);
-    key.verify_strict(
-        &signing_message(method, mailbox, subject, auth.timestamp_secs),
-        &sig,
-    )
-    .map_err(|_| ProtoError::BadSignature)
+    key.verify_strict(&signing_message(scope, mailbox, auth.timestamp_secs)?, &sig)
+        .map_err(|_| ProtoError::BadSignature)
 }
 
 #[cfg(test)]
@@ -134,75 +152,136 @@ mod tests {
 
     const NOW: u64 = 1_800_000_000;
 
-    fn setup() -> (SigningKey, MailboxId, [u8; 32]) {
+    fn scope(method: SpoolMethod) -> RequestScope<'static> {
+        RequestScope {
+            audience: "spool.test",
+            method,
+            subject: [9; 32],
+            ttl_secs: 3600,
+        }
+    }
+
+    fn setup() -> (SigningKey, MailboxId) {
         let secret = MeshSecret::from_bytes([5; 32]);
-        (
-            secret.mailbox_signing_key(),
-            secret.mailbox_id(),
-            *blake3::hash(b"body").as_bytes(),
-        )
+        (secret.mailbox_signing_key(), secret.mailbox_id())
     }
 
     #[test]
-    fn valid_request_verifies_within_window() {
-        let (key, mailbox, subject) = setup();
-        let auth = sign_request(&key, SpoolMethod::Put, &subject, NOW);
-        assert_eq!(
-            verify_request(&auth, SpoolMethod::Put, &mailbox, &subject, NOW + 120),
-            Ok(())
-        );
-        assert_eq!(
-            verify_request(&auth, SpoolMethod::Put, &mailbox, &subject, NOW - 120),
-            Ok(())
-        );
+    fn valid_request_verifies_within_window() -> Result<()> {
+        let (key, mailbox) = setup();
+        let auth = sign_request(&key, &scope(SpoolMethod::Put), NOW)?;
+        verify_request(&auth, &scope(SpoolMethod::Put), &mailbox, NOW + 120)?;
+        verify_request(&auth, &scope(SpoolMethod::Put), &mailbox, NOW - 120)?;
+        Ok(())
     }
 
     #[test]
-    fn rejects_stale_and_future_timestamps() {
-        let (key, mailbox, subject) = setup();
-        let auth = sign_request(&key, SpoolMethod::Put, &subject, NOW);
-        let verify = |now| verify_request(&auth, SpoolMethod::Put, &mailbox, &subject, now);
+    fn rejects_stale_and_future_timestamps() -> Result<()> {
+        let (key, mailbox) = setup();
+        let auth = sign_request(&key, &scope(SpoolMethod::Put), NOW)?;
+        let verify = |now| verify_request(&auth, &scope(SpoolMethod::Put), &mailbox, now);
         assert_eq!(verify(NOW + 121), Err(ProtoError::StaleTimestamp));
         assert_eq!(verify(NOW - 121), Err(ProtoError::StaleTimestamp));
+        Ok(())
     }
 
     #[test]
-    fn rejects_foreign_mailbox() {
-        let (key, _, subject) = setup();
+    fn rejects_foreign_mailbox() -> Result<()> {
+        let (key, _) = setup();
         let other = MeshSecret::from_bytes([6; 32]).mailbox_id();
-        let auth = sign_request(&key, SpoolMethod::Put, &subject, NOW);
+        let auth = sign_request(&key, &scope(SpoolMethod::Put), NOW)?;
+        assert_eq!(auth.precheck(&other, NOW), Err(ProtoError::MailboxMismatch));
         assert_eq!(
-            verify_request(&auth, SpoolMethod::Put, &other, &subject, NOW),
+            verify_request(&auth, &scope(SpoolMethod::Put), &other, NOW),
             Err(ProtoError::MailboxMismatch)
         );
+        Ok(())
     }
 
     #[test]
-    fn signature_binds_method_subject_and_timestamp() {
-        let (key, mailbox, subject) = setup();
-        let auth = sign_request(&key, SpoolMethod::Put, &subject, NOW);
-        assert_eq!(
-            verify_request(&auth, SpoolMethod::Delete, &mailbox, &subject, NOW),
-            Err(ProtoError::BadSignature)
-        );
-        assert_eq!(
-            verify_request(&auth, SpoolMethod::Put, &mailbox, &[0; 32], NOW),
-            Err(ProtoError::BadSignature)
-        );
+    fn signature_binds_every_scoped_field() -> Result<()> {
+        let (key, mailbox) = setup();
+        let signed = scope(SpoolMethod::Put);
+        let auth = sign_request(&key, &signed, NOW)?;
+        let tampered = [
+            RequestScope {
+                method: SpoolMethod::Delete,
+                ..signed
+            },
+            RequestScope {
+                subject: [0; 32],
+                ..signed
+            },
+            RequestScope {
+                ttl_secs: 60,
+                ..signed
+            },
+            RequestScope {
+                audience: "evil.spool",
+                ..signed
+            },
+        ];
+        for t in tampered {
+            assert_eq!(
+                verify_request(&auth, &t, &mailbox, NOW),
+                Err(ProtoError::BadSignature),
+                "{t:?}"
+            );
+        }
         let shifted = SpoolAuth {
             timestamp_secs: NOW + 1,
             ..auth
         };
         assert_eq!(
-            verify_request(&shifted, SpoolMethod::Put, &mailbox, &subject, NOW),
+            verify_request(&shifted, &signed, &mailbox, NOW),
             Err(ProtoError::BadSignature)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_small_order_key_and_noncanonical_signature() -> Result<()> {
+        // The identity point is a small-order key; `verify_strict` must refuse it even though
+        // the mailbox id is correctly derived from it.
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let mailbox = MailboxId::from_pubkey(&identity);
+        let auth = SpoolAuth {
+            pubkey: identity,
+            timestamp_secs: NOW,
+            signature: [0; 64],
+        };
+        assert!(verify_request(&auth, &scope(SpoolMethod::List), &mailbox, NOW).is_err());
+
+        // S >= group order is non-canonical and must be rejected.
+        let (key, mailbox) = setup();
+        let mut auth = sign_request(&key, &scope(SpoolMethod::List), NOW)?;
+        auth.signature[32..].copy_from_slice(&[0xFF; 32]);
+        assert_eq!(
+            verify_request(&auth, &scope(SpoolMethod::List), &mailbox, NOW),
+            Err(ProtoError::BadSignature)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_audience_is_rejected() {
+        let (key, _) = setup();
+        let long = "a".repeat(256);
+        let s = RequestScope {
+            audience: &long,
+            ..scope(SpoolMethod::Put)
+        };
+        assert!(matches!(
+            sign_request(&key, &s, NOW),
+            Err(ProtoError::TooLarge { .. })
+        ));
     }
 
     #[test]
     fn header_round_trip_and_malformed_headers() -> Result<()> {
-        let (key, _, subject) = setup();
-        let auth = sign_request(&key, SpoolMethod::List, &subject, NOW);
+        let (key, _) = setup();
+        let auth = sign_request(&key, &scope(SpoolMethod::List), NOW)?;
         let parsed =
             SpoolAuth::from_headers(&auth.pubkey_hex(), &NOW.to_string(), &auth.signature_hex())?;
         assert_eq!(parsed, auth);

@@ -1,7 +1,11 @@
 //! Bucket-padded `XChaCha20-Poly1305` envelopes stored blindly on the spool.
 //!
 //! Wire layout: `version (1) || nonce (24) || ciphertext`. The plaintext inside the AEAD is
-//! `len (u32 LE) || payload || zero padding` so the spool only ever sees bucket sizes.
+//! `len (u32 LE) || payload || zero padding` so the spool only ever sees bucket sizes. The AAD is
+//! `version || mailbox_id`, binding each envelope to one mailbox and one format version.
+//!
+//! The spool may replay or re-deliver an envelope, so consumers must apply payloads
+//! idempotently (Loro imports and UUIDv7-keyed items already are).
 
 use chacha20poly1305::aead::Aead;
 use chacha20poly1305::aead::Payload;
@@ -35,6 +39,30 @@ pub fn sealed_len(payload_len: usize) -> usize {
     HEADER_LEN + bucket_size(LEN_PREFIX + payload_len) + TAG_LEN
 }
 
+/// Largest valid sealed envelope (a full 25 MiB payload lands in the 26 MiB bucket).
+pub fn max_sealed_len() -> usize {
+    sealed_len(MAX_ENVELOPE_PAYLOAD)
+}
+
+/// Cheap structural check the spool can run without the key: current version byte and a
+/// length that is exactly one bucket plus header and tag.
+pub fn is_well_formed(envelope: &[u8]) -> bool {
+    envelope.first() == Some(&ENVELOPE_VERSION) && is_well_formed_len(envelope.len())
+}
+
+pub fn is_well_formed_len(len: usize) -> bool {
+    len.checked_sub(HEADER_LEN + TAG_LEN).is_some_and(|padded| {
+        padded > 0 && bucket_size(padded) == padded && len <= max_sealed_len()
+    })
+}
+
+fn aad(mailbox: &MailboxId) -> [u8; 33] {
+    let mut out = [0u8; 33];
+    out[0] = ENVELOPE_VERSION;
+    out[1..].copy_from_slice(&mailbox.0);
+    out
+}
+
 fn cipher(key: &EnvelopeKey) -> Result<XChaCha20Poly1305> {
     XChaCha20Poly1305::new_from_slice(&key.0).map_err(|_| ProtoError::InvalidKey)
 }
@@ -64,7 +92,7 @@ pub fn seal(key: &EnvelopeKey, mailbox: &MailboxId, payload: &[u8]) -> Result<Ve
             &nonce,
             Payload {
                 msg: &padded,
-                aad: &mailbox.0,
+                aad: &aad(mailbox),
             },
         )
         .map_err(|_| ProtoError::Decrypt)?;
@@ -96,7 +124,7 @@ pub fn open(key: &EnvelopeKey, mailbox: &MailboxId, envelope: &[u8]) -> Result<V
             &XNonce::from(nonce_arr),
             Payload {
                 msg: ciphertext,
-                aad: &mailbox.0,
+                aad: &aad(mailbox),
             },
         )
         .map_err(|_| ProtoError::Decrypt)?;
@@ -197,6 +225,26 @@ mod tests {
             open(&key, &mailbox, &[9; 100]),
             Err(ProtoError::UnsupportedVersion(9))
         );
+    }
+
+    #[test]
+    fn structural_check_accepts_only_bucket_shaped_current_version() -> Result<()> {
+        let (key, mailbox) = fixture();
+        for len in [0, 5000] {
+            assert!(
+                is_well_formed(&seal(&key, &mailbox, &vec![0; len])?),
+                "{len}"
+            );
+        }
+        for len in [MIB, MAX_ENVELOPE_PAYLOAD] {
+            assert!(is_well_formed_len(sealed_len(len)), "{len}");
+        }
+        assert!(!is_well_formed(&[]));
+        assert!(!is_well_formed(&[ENVELOPE_VERSION]));
+        assert!(!is_well_formed(&vec![ENVELOPE_VERSION; sealed_len(0) - 1]));
+        assert!(!is_well_formed(&vec![2; sealed_len(0)]));
+        assert!(!is_well_formed_len(max_sealed_len() + MIB));
+        Ok(())
     }
 
     #[test]

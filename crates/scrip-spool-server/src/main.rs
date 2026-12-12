@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use scrip_proto::pow::NEW_MAILBOX_DIFFICULTY;
+use scrip_proto::pow::{MAX_CLIENT_DIFFICULTY, NEW_MAILBOX_DIFFICULTY};
 use scrip_spool_server::{AppState, Store, StoreLimits, router, run_sweeper, system_clock};
+use tokio::sync::Semaphore;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -17,6 +18,12 @@ fn env_or<T: std::str::FromStr>(key: &str, default: T) -> Result<T, String> {
     }
 }
 
+fn mib(key: &str, default: u64) -> Result<u64, String> {
+    env_or(key, default)?
+        .checked_mul(MIB)
+        .ok_or_else(|| format!("{key} is too large"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -27,11 +34,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let addr: SocketAddr = env_or("SCRIP_SPOOL_ADDR", SocketAddr::from(([127, 0, 0, 1], 8787)))?;
     let dir: PathBuf = env_or("SCRIP_SPOOL_DIR", PathBuf::from("./spool-data"))?;
+    let audience: String = env_or("SCRIP_SPOOL_AUDIENCE", "localhost".to_owned())?;
     let limits = StoreLimits {
-        max_mailbox_bytes: env_or("SCRIP_SPOOL_MAILBOX_MIB", 200)? * MIB,
-        max_total_bytes: env_or("SCRIP_SPOOL_TOTAL_MIB", 10 * 1024)? * MIB,
+        max_mailbox_bytes: mib("SCRIP_SPOOL_MAILBOX_MIB", 200)?,
+        max_mailbox_entries: env_or("SCRIP_SPOOL_MAILBOX_ENTRIES", 1000)?,
+        max_total_bytes: mib("SCRIP_SPOOL_TOTAL_MIB", 10 * 1024)?,
     };
     let pow_difficulty = env_or("SCRIP_SPOOL_POW_BITS", NEW_MAILBOX_DIFFICULTY)?;
+    if !(1..=MAX_CLIENT_DIFFICULTY).contains(&pow_difficulty) {
+        return Err(
+            format!("SCRIP_SPOOL_POW_BITS must be within 1..={MAX_CLIENT_DIFFICULTY}").into(),
+        );
+    }
+    let upload_slots: usize = env_or("SCRIP_SPOOL_UPLOAD_SLOTS", 32)?;
 
     let clock = system_clock();
     let store = Arc::new(Store::open(&dir, limits, clock()).await?);
@@ -45,9 +60,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         store,
         pow_difficulty,
         clock,
+        audience: audience.clone().into(),
+        upload_slots: Arc::new(Semaphore::new(upload_slots)),
     });
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, dir = %dir.display(), "scrip-spool-server v{} listening", env!("CARGO_PKG_VERSION"));
+    tracing::info!(%addr, %audience, dir = %dir.display(), "scrip-spool-server v{} listening", env!("CARGO_PKG_VERSION"));
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

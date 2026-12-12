@@ -16,4 +16,6 @@ getrandom.workspace = true
 hex.workspace = true
 postcard.workspace = true
 serde.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
