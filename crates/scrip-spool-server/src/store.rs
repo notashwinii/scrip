@@ -8,14 +8,19 @@
 //! lock, do disk I/O without it, then commit; deletes and sweeps unlink first and only forget
 //! an entry once its file is gone, so a failed unlink never leaks untracked bytes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use scrip_proto::MailboxId;
 use scrip_proto::envelope::is_well_formed_len;
+use scrip_proto::spool_auth::REPLAY_WINDOW_SECS;
 use serde::Serialize;
 use thiserror::Error;
 use tokio::sync::Mutex;
+
+/// How long a deleted envelope stays tombstoned: covers the whole signed-request replay window
+/// on both sides of the server clock, so a captured `PUT` cannot resurrect it.
+pub const TOMBSTONE_SECS: u64 = 2 * REPLAY_WINDOW_SECS + 60;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -25,6 +30,10 @@ pub enum StoreError {
     DiskFull,
     #[error("envelope not found")]
     NotFound,
+    #[error("an identical upload is already in progress")]
+    InProgress,
+    #[error("envelope was deleted")]
+    Deleted,
     #[error("storage I/O failed: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -34,6 +43,8 @@ pub struct StoreLimits {
     pub max_mailbox_bytes: u64,
     pub max_mailbox_entries: usize,
     pub max_total_bytes: u64,
+    /// Global cap on stored envelopes (each is one file), so tiny uploads cannot exhaust inodes.
+    pub max_total_entries: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -62,18 +73,33 @@ impl Mailbox {
     }
 }
 
+type Key = (MailboxId, [u8; 32]);
+
 #[derive(Default)]
 struct Index {
     mailboxes: HashMap<MailboxId, Mailbox>,
     /// Committed plus reserved bytes across all mailboxes.
     total_bytes: u64,
+    /// Committed plus reserved envelopes across all mailboxes.
+    total_entries: usize,
+    /// Envelopes with a write in flight; a second identical upload waits its turn.
+    writing: HashSet<Key>,
+    /// Recently deleted envelopes and when their tombstone lapses.
+    tombstones: HashMap<Key, u64>,
 }
 
 impl Index {
+    /// Adds or replaces an entry, keeping byte and entry totals exact either way.
     fn insert(&mut self, mailbox: MailboxId, meta: EnvelopeMeta) {
         let mb = self.mailboxes.entry(mailbox).or_default();
+        match mb.entries.insert(meta.id, meta) {
+            Some(old) => {
+                mb.bytes = mb.bytes.saturating_sub(old.size);
+                self.total_bytes = self.total_bytes.saturating_sub(old.size);
+            }
+            None => self.total_entries += 1,
+        }
         mb.bytes += meta.size;
-        mb.entries.insert(meta.id, meta);
         self.total_bytes += meta.size;
     }
 
@@ -88,6 +114,7 @@ impl Index {
         mb.entries.remove(&expected.id);
         mb.bytes = mb.bytes.saturating_sub(expected.size);
         self.total_bytes = self.total_bytes.saturating_sub(expected.size);
+        self.total_entries = self.total_entries.saturating_sub(1);
         if mb.is_unused() {
             self.mailboxes.remove(mailbox);
         }
@@ -103,6 +130,11 @@ impl Index {
             }
         }
         self.total_bytes = self.total_bytes.saturating_sub(size);
+        self.total_entries = self.total_entries.saturating_sub(1);
+    }
+
+    fn is_tombstoned(&self, key: &Key, now: u64) -> bool {
+        self.tombstones.get(key).is_some_and(|&until| until > now)
     }
 }
 
@@ -119,8 +151,8 @@ enum PutPlan {
 
 impl Store {
     /// Opens (creating if needed) the spool directory and rebuilds the index. Expired, torn
-    /// (wrong-size), temporary, and unrecognised files are removed; a bad entry never stops
-    /// the server from starting.
+    /// (wrong-size), temporary, duplicate, and unrecognised files are removed; a bad entry never
+    /// stops the server from starting.
     pub async fn open(
         root: impl Into<PathBuf>,
         limits: StoreLimits,
@@ -170,9 +202,17 @@ impl Store {
         self.index.lock().await.mailboxes.contains_key(mailbox)
     }
 
-    /// Stores `body` under its BLAKE3 hash. Re-uploading bytes that are still live is a no-op
-    /// that returns the existing entry (the 48 h TTL is never extended); re-uploading bytes whose
-    /// copy has expired but not yet been swept stores them afresh.
+    /// How full the spool is, as the larger of its byte and entry fill ratios (0.0..=1.0+).
+    pub async fn fill_ratio(&self) -> f64 {
+        let index = self.index.lock().await;
+        #[allow(clippy::cast_precision_loss)]
+        let bytes = index.total_bytes as f64 / self.limits.max_total_bytes.max(1) as f64;
+        #[allow(clippy::cast_precision_loss)]
+        let entries = index.total_entries as f64 / self.limits.max_total_entries.max(1) as f64;
+        bytes.max(entries)
+    }
+
+    /// Stores `body` under its BLAKE3 hash (computed here). See [`Store::put_hashed`].
     pub async fn put(
         &self,
         mailbox: MailboxId,
@@ -181,15 +221,39 @@ impl Store {
         now: u64,
     ) -> Result<EnvelopeMeta, StoreError> {
         let id = *blake3::hash(body).as_bytes();
+        self.put_hashed(mailbox, id, body, expires_at, now).await
+    }
+
+    /// Stores `body`, whose BLAKE3 hash the caller has already verified to be `id`.
+    ///
+    /// Re-uploading bytes that are still live is a no-op that returns the existing entry (the
+    /// TTL is never extended); bytes whose copy has expired but not yet been swept are stored
+    /// afresh; bytes deleted within [`TOMBSTONE_SECS`] are refused, so a replayed request cannot
+    /// resurrect them. Only one write per envelope runs at a time.
+    pub async fn put_hashed(
+        &self,
+        mailbox: MailboxId,
+        id: [u8; 32],
+        body: &[u8],
+        expires_at: u64,
+        now: u64,
+    ) -> Result<EnvelopeMeta, StoreError> {
         let size = u64::try_from(body.len()).map_err(|_| StoreError::DiskFull)?;
         let meta = EnvelopeMeta {
             id,
             size,
             expires_at,
         };
+        let key = (mailbox, id);
 
         let plan = {
             let mut index = self.index.lock().await;
+            if index.is_tombstoned(&key, now) {
+                return Err(StoreError::Deleted);
+            }
+            if index.writing.contains(&key) {
+                return Err(StoreError::InProgress);
+            }
             let existing = index
                 .mailboxes
                 .get(&mailbox)
@@ -202,13 +266,16 @@ impl Store {
                     // the checks. It stays indexed until the new copy commits, so any failure
                     // leaves it tracked for the sweeper rather than orphaned on disk.
                     let stale_size = stale.map_or(0, |m| m.size);
+                    let stale_count = usize::from(stale.is_some());
                     if index.total_bytes - stale_size.min(index.total_bytes) + size
                         > self.limits.max_total_bytes
+                        || index.total_entries - stale_count.min(index.total_entries)
+                            >= self.limits.max_total_entries
                     {
                         return Err(StoreError::DiskFull);
                     }
                     let fits = index.mailboxes.get(&mailbox).is_none_or(|mb| {
-                        let entries = mb.entries.len() - usize::from(stale.is_some());
+                        let entries = mb.entries.len() - stale_count;
                         entries + mb.reserved_entries < self.limits.max_mailbox_entries
                             && mb.bytes - stale_size.min(mb.bytes) + mb.reserved_bytes + size
                                 <= self.limits.max_mailbox_bytes
@@ -220,6 +287,8 @@ impl Store {
                     mb.reserved_bytes += size;
                     mb.reserved_entries += 1;
                     index.total_bytes += size;
+                    index.total_entries += 1;
+                    index.writing.insert(key);
                     PutPlan::Write { stale }
                 }
             }
@@ -239,31 +308,15 @@ impl Store {
         .await;
 
         let mut index = self.index.lock().await;
-        // Every path below releases the reservation exactly once.
+        // Every path below releases the reservation and the write claim exactly once.
         index.release(&mailbox, size);
+        index.writing.remove(&key);
         io?;
         if let Some(old) = &stale {
             index.remove_if(&mailbox, old);
         }
-        let current = index
-            .mailboxes
-            .get(&mailbox)
-            .and_then(|mb| mb.entries.get(&id))
-            .copied();
-        match current {
-            // A concurrent identical upload committed first; keep its file, drop ours if distinct.
-            Some(other) => {
-                drop(index);
-                if other != meta {
-                    remove_file_if_present(&self.envelope_path(&mailbox, &meta)).await?;
-                }
-                Ok(other)
-            }
-            None => {
-                index.insert(mailbox, meta);
-                Ok(meta)
-            }
-        }
+        index.insert(mailbox, meta);
+        Ok(meta)
     }
 
     async fn write_durably(
@@ -322,13 +375,14 @@ impl Store {
         out
     }
 
-    pub async fn get(
+    /// Opens a live envelope for streaming; returns the file and its length.
+    pub async fn open_envelope(
         &self,
         mailbox: &MailboxId,
         id: &[u8; 32],
         now: u64,
-    ) -> Result<Vec<u8>, StoreError> {
-        let path = {
+    ) -> Result<(tokio::fs::File, u64), StoreError> {
+        let (path, size) = {
             let index = self.index.lock().await;
             let meta = index
                 .mailboxes
@@ -336,15 +390,35 @@ impl Store {
                 .and_then(|mb| mb.entries.get(id))
                 .filter(|m| m.expires_at > now)
                 .ok_or(StoreError::NotFound)?;
-            self.envelope_path(mailbox, meta)
+            (self.envelope_path(mailbox, meta), meta.size)
         };
-        match tokio::fs::read(path).await {
+        match tokio::fs::File::open(path).await {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StoreError::NotFound),
-            other => Ok(other?),
+            other => Ok((other?, size)),
         }
     }
 
-    pub async fn delete(&self, mailbox: &MailboxId, id: &[u8; 32]) -> Result<(), StoreError> {
+    /// Reads a whole envelope (tests and small tools; the HTTP layer streams instead).
+    pub async fn get(
+        &self,
+        mailbox: &MailboxId,
+        id: &[u8; 32],
+        now: u64,
+    ) -> Result<Vec<u8>, StoreError> {
+        use tokio::io::AsyncReadExt;
+        let (mut file, size) = self.open_envelope(mailbox, id, now).await?;
+        let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        file.read_to_end(&mut out).await?;
+        Ok(out)
+    }
+
+    /// Deletes an envelope and tombstones it for [`TOMBSTONE_SECS`].
+    pub async fn delete(
+        &self,
+        mailbox: &MailboxId,
+        id: &[u8; 32],
+        now: u64,
+    ) -> Result<(), StoreError> {
         let meta = {
             let index = self.index.lock().await;
             index
@@ -358,6 +432,9 @@ impl Store {
         let emptied = {
             let mut index = self.index.lock().await;
             index.remove_if(mailbox, &meta);
+            index
+                .tombstones
+                .insert((*mailbox, *id), now.saturating_add(TOMBSTONE_SECS));
             !index.mailboxes.contains_key(mailbox)
         };
         if emptied {
@@ -367,11 +444,13 @@ impl Store {
         Ok(())
     }
 
-    /// Deletes every envelope whose TTL has passed and prunes emptied mailbox directories.
-    /// Per-file failures are logged and retried on the next sweep. Returns how many were removed.
+    /// Deletes every envelope whose TTL has passed, prunes emptied mailbox directories and
+    /// lapsed tombstones. Per-file failures are logged and retried on the next sweep. Returns
+    /// how many envelopes were removed.
     pub async fn sweep_expired(&self, now: u64) -> usize {
         let expired: Vec<(MailboxId, EnvelopeMeta)> = {
-            let index = self.index.lock().await;
+            let mut index = self.index.lock().await;
+            index.tombstones.retain(|_, until| *until > now);
             index
                 .mailboxes
                 .iter()
@@ -408,6 +487,10 @@ impl Store {
     pub async fn total_bytes(&self) -> u64 {
         self.index.lock().await.total_bytes
     }
+
+    pub async fn total_entries(&self) -> usize {
+        self.index.lock().await.total_entries
+    }
 }
 
 async fn scan_mailbox(
@@ -423,23 +506,37 @@ async fn scan_mailbox(
         let keep = parsed
             .filter(|(_, expires_at)| *expires_at > now)
             .filter(|_| usize::try_from(size).is_ok_and(is_well_formed_len));
-        match keep {
-            Some((id, expires_at)) => index.insert(
-                mailbox,
-                EnvelopeMeta {
-                    id,
-                    size,
-                    expires_at,
-                },
-            ),
-            None => {
-                if let Err(e) = tokio::fs::remove_file(file.path()).await {
-                    tracing::warn!(path = %file.path().display(), error = %e, "failed to remove stale spool file");
-                }
+        let Some((id, expires_at)) = keep else {
+            remove_logged(&file.path()).await;
+            continue;
+        };
+        let meta = EnvelopeMeta {
+            id,
+            size,
+            expires_at,
+        };
+        // Two files for one envelope (a crash mid-replace): keep the later expiry, drop the other.
+        let existing = index
+            .mailboxes
+            .get(&mailbox)
+            .and_then(|mb| mb.entries.get(&id))
+            .copied();
+        match existing {
+            Some(old) if old.expires_at >= expires_at => remove_logged(&file.path()).await,
+            Some(old) => {
+                remove_logged(&dir.join(format!("{}.{}", hex::encode(id), old.expires_at))).await;
+                index.insert(mailbox, meta);
             }
+            None => index.insert(mailbox, meta),
         }
     }
     Ok(())
+}
+
+async fn remove_logged(path: &Path) {
+    if let Err(e) = tokio::fs::remove_file(path).await {
+        tracing::warn!(path = %path.display(), error = %e, "failed to remove stale spool file");
+    }
 }
 
 async fn remove_file_if_present(path: &Path) -> Result<(), StoreError> {
@@ -478,6 +575,7 @@ mod tests {
             max_mailbox_bytes: envelopes_per_mailbox * one,
             max_mailbox_entries: max_entries,
             max_total_bytes: total_envelopes * one,
+            max_total_entries: 10_000,
         }
     }
 
@@ -570,7 +668,11 @@ mod tests {
         for round in 0..50u64 {
             let now = round * 10;
             let body = env(u8::try_from(round % 7).unwrap_or(0));
-            store.put(MB_A, &body, now + 5, now).await?;
+            // Bodies repeat every 7 rounds; a recently deleted one is tombstoned, which is fine.
+            match store.put(MB_A, &body, now + 5, now).await {
+                Ok(_) | Err(StoreError::Deleted) => {}
+                Err(e) => return Err(e.into()),
+            }
             let id = *blake3::hash(&body).as_bytes();
             let (s1, s2, s3) = (store.clone(), store.clone(), store.clone());
             let (b1, b2) = (body.clone(), body.clone());
@@ -579,7 +681,7 @@ mod tests {
             let put_stale =
                 tokio::spawn(async move { s2.put(MB_A, &b2, now + 60, now + 6).await.map(|_| ()) });
             let del = tokio::spawn(async move {
-                let _ = s3.delete(&MB_A, &id).await;
+                let _ = s3.delete(&MB_A, &id, 0).await;
                 s3.sweep_expired(now + 6).await;
             });
             let _ = put_live.await?;
@@ -601,11 +703,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path(), limits(1, 10, 10), 0).await?;
         let meta = store.put(MB_A, &env(1), 100, 0).await?;
-        store.delete(&MB_A, &meta.id).await?;
+        store.delete(&MB_A, &meta.id, 0).await?;
         assert!(!store.mailbox_exists(&MB_A).await);
         assert!(!dir.path().join(MB_A.to_hex()).exists());
         assert!(matches!(
-            store.delete(&MB_A, &meta.id).await,
+            store.delete(&MB_A, &meta.id, 0).await,
             Err(StoreError::NotFound)
         ));
         store.put(MB_A, &env(2), 100, 0).await?;
@@ -642,7 +744,11 @@ mod tests {
             })
             .collect();
         for t in tasks {
-            t.await??;
+            // Losers of the race are told an identical upload is already in progress.
+            match t.await? {
+                Ok(_) | Err(StoreError::InProgress) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
         assert_eq!(store.list(&MB_A, 0).await.len(), 1);
         assert_eq!(store.total_bytes().await, u64::try_from(sealed_len(0))?);
@@ -673,6 +779,90 @@ mod tests {
         assert_eq!(store.get(&MB_A, &listed[0].id, 100).await?, env(1));
         assert!(!stray.exists());
         assert!(!torn.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleted_envelopes_cannot_be_resurrected_by_replay() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path(), limits(10, 10, 10), 0).await?;
+        let meta = store.put(MB_A, &env(1), 1000, 0).await?;
+        store.delete(&MB_A, &meta.id, 100).await?;
+        assert!(matches!(
+            store.put(MB_A, &env(1), 1000, 150).await,
+            Err(StoreError::Deleted)
+        ));
+        // Once the tombstone lapses the same bytes may be stored again (a fresh, signed upload).
+        assert_eq!(store.sweep_expired(100 + TOMBSTONE_SECS).await, 0);
+        store
+            .put(
+                MB_A,
+                &env(1),
+                100 + TOMBSTONE_SECS + 500,
+                100 + TOMBSTONE_SECS,
+            )
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn global_entry_cap_limits_file_count() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mut l = limits(100, 100, 100);
+        l.max_total_entries = 2;
+        let store = Store::open(dir.path(), l, 0).await?;
+        store.put(MB_A, &env(1), 100, 0).await?;
+        store.put(MB_B, &env(2), 100, 0).await?;
+        assert!(matches!(
+            store.put(MB_B, &env(3), 100, 0).await,
+            Err(StoreError::DiskFull)
+        ));
+        assert_eq!(store.total_entries().await, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_files_on_restart_are_counted_once() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let meta = {
+            let store = Store::open(dir.path(), limits(10, 10, 10), 0).await?;
+            store.put(MB_A, &env(1), 500, 0).await?
+        };
+        // Simulate a crash mid-replace leaving a second copy with another expiry.
+        let mb_dir = dir.path().join(MB_A.to_hex());
+        let first = mb_dir.join(format!("{}.500", hex::encode(meta.id)));
+        let second = mb_dir.join(format!("{}.900", hex::encode(meta.id)));
+        std::fs::copy(&first, &second)?;
+        let store = Store::open(dir.path(), limits(10, 10, 10), 0).await?;
+        assert_eq!(store.total_bytes().await, u64::try_from(sealed_len(0))?);
+        assert_eq!(store.total_entries().await, 1);
+        assert_eq!(store.list(&MB_A, 0).await[0].expires_at, 900);
+        assert!(!first.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn identical_uploads_never_write_concurrently() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = std::sync::Arc::new(Store::open(dir.path(), limits(10, 10, 10), 0).await?);
+        let tasks: Vec<_> = (0..8)
+            .map(|i| {
+                let store = store.clone();
+                tokio::spawn(async move { store.put(MB_A, &env(7), 100 + i, 0).await })
+            })
+            .collect();
+        let mut ok = 0;
+        for t in tasks {
+            match t.await? {
+                Ok(_) => ok += 1,
+                Err(StoreError::InProgress) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        assert!(ok >= 1);
+        assert_eq!(store.total_entries().await, 1);
+        let files = std::fs::read_dir(dir.path().join(MB_A.to_hex()))?.count();
+        assert_eq!(files, 1);
         Ok(())
     }
 }

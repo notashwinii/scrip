@@ -26,6 +26,7 @@ const AUDIENCE: &str = "spool.test";
 const LIMITS: StoreLimits = StoreLimits {
     max_mailbox_bytes: 200 * 1024 * 1024,
     max_mailbox_entries: 1000,
+    max_total_entries: 100_000,
     max_total_bytes: 1024 * 1024 * 1024,
 };
 
@@ -59,6 +60,7 @@ impl Harness {
             audience: AUDIENCE.into(),
             upload_slots: Arc::new(Semaphore::new(4)),
             uploads_per_mailbox: UploadTracker::default(),
+            download_slots: Arc::new(Semaphore::new(8)),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -438,6 +440,7 @@ async fn rejects_malformed_oversized_and_over_quota_uploads() -> TestResult {
     let limits = StoreLimits {
         max_mailbox_bytes: 10_000,
         max_mailbox_entries: 1000,
+        max_total_entries: 100_000,
         max_total_bytes: 1_000_000,
     };
     let (h, _dir) = harness(limits).await?;
@@ -556,4 +559,121 @@ async fn put_without_declared_length_is_refused() -> TestResult {
     assert!(response.starts_with("HTTP/1.1 411"), "{response}");
     assert!(response.contains("length_required"));
     Ok(())
+}
+
+/// A captured upload replayed inside its signature window must not bring back a deleted
+/// envelope.
+#[tokio::test]
+async fn replayed_put_cannot_resurrect_a_deleted_envelope() -> TestResult {
+    let (h, _dir) = harness(LIMITS).await?;
+    let mesh = MeshSecret::generate()?;
+    let body = sealed(&mesh, b"read once")?;
+    let nonce = h.solve(&mesh)?;
+    let scope = put_scope(&body);
+    let request = |h: &Harness| -> Result<RequestBuilder, Box<dyn std::error::Error>> {
+        Ok(h.signed(h.http.put(h.url(&mesh, None)), &mesh, &scope)?
+            .header(HEADER_BODY_HASH, hex::encode(scope.subject))
+            .header(HEADER_POW, nonce.to_string())
+            .body(body.clone()))
+    };
+    let captured = request(&h)?;
+    assert_eq!(request(&h)?.send().await?.status(), StatusCode::CREATED);
+    let id = scope.subject;
+    let resp = h
+        .signed(
+            h.http.delete(h.url(&mesh, Some(&hex::encode(id)))),
+            &mesh,
+            &id_scope(SpoolMethod::Delete, id),
+        )?
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    h.now.fetch_add(30, Ordering::SeqCst);
+    let replay = captured.send().await?;
+    assert_eq!(replay.status(), StatusCode::GONE);
+    assert!(h.list(&mesh).await?.is_empty());
+    Ok(())
+}
+
+/// Expiry counts from the signed timestamp, so replaying a short-TTL upload after it lapsed
+/// cannot mint it a fresh lifetime.
+#[tokio::test]
+async fn replayed_short_ttl_put_cannot_extend_its_life() -> TestResult {
+    let (h, _dir) = harness(LIMITS).await?;
+    let mesh = MeshSecret::generate()?;
+    let body = sealed(&mesh, b"one minute")?;
+    let scope = RequestScope {
+        ttl_secs: 60,
+        ..put_scope(&body)
+    };
+    let nonce = h.solve(&mesh)?;
+    let make = || -> Result<RequestBuilder, Box<dyn std::error::Error>> {
+        Ok(h.signed(h.http.put(h.url(&mesh, None)), &mesh, &scope)?
+            .header(HEADER_BODY_HASH, hex::encode(scope.subject))
+            .header(HEADER_TTL, "60")
+            .header(HEADER_POW, nonce.to_string())
+            .body(body.clone()))
+    };
+    let captured = make()?;
+    assert_eq!(make()?.send().await?.status(), StatusCode::CREATED);
+    h.now.fetch_add(100, Ordering::SeqCst);
+    let replay = captured.send().await?;
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    let err: Value = replay.json().await?;
+    assert_eq!(err["error"], "already_expired");
+    Ok(())
+}
+
+/// Trickling bytes no longer holds an upload slot for minutes: the connection is cut once it
+/// falls behind the minimum transfer rate after the grace period.
+#[tokio::test]
+async fn trickled_upload_is_cut_off_after_the_grace_period() -> TestResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (h, _dir) = harness(LIMITS).await?;
+    let mesh = MeshSecret::generate()?;
+    let body = sealed(&mesh, b"slow")?;
+    let scope = put_scope(&body);
+    let auth = sign_request(&mesh.mailbox_signing_key(), &scope, h.now())?;
+    let addr = h.base.trim_start_matches("http://");
+    let mut sock = tokio::net::TcpStream::connect(addr).await?;
+    let head = format!(
+        "PUT /v1/mailbox/{} HTTP/1.1\r\nHost: {addr}\r\n{HEADER_PUBKEY}: {}\r\n{HEADER_TIMESTAMP}: {}\r\n\
+         {HEADER_SIGNATURE}: {}\r\n{HEADER_POW}: {}\r\n{HEADER_BODY_HASH}: {}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        mesh.mailbox_id().to_hex(),
+        auth.pubkey_hex(),
+        auth.timestamp_secs,
+        auth.signature_hex(),
+        h.solve(&mesh)?,
+        hex::encode(scope.subject),
+        body.len(),
+    );
+    sock.write_all(head.as_bytes()).await?;
+    sock.write_all(&body[..10]).await?;
+    let started = std::time::Instant::now();
+    let mut response = String::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        sock.read_to_string(&mut response),
+    )
+    .await??;
+    assert!(response.starts_with("HTTP/1.1 408"), "{response}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    Ok(())
+}
+
+#[test]
+fn proof_of_work_rises_as_the_spool_fills() {
+    use scrip_spool_server::http::pow_difficulty_for;
+    assert_eq!(pow_difficulty_for(20, 0.0), 20);
+    assert_eq!(pow_difficulty_for(20, 0.5), 20);
+    assert_eq!(pow_difficulty_for(20, 0.75), 24);
+    assert_eq!(pow_difficulty_for(20, 1.0), 28);
+    assert_eq!(
+        pow_difficulty_for(20, 5.0),
+        28,
+        "never above what clients will grind"
+    );
 }

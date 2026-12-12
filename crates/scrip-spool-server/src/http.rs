@@ -7,15 +7,16 @@
 //! | GET    | `/v1/mailbox/{mailbox}/{id}` | `Get`             | envelope id           |
 //! | DELETE | `/v1/mailbox/{mailbox}/{id}` | `Delete`          | envelope id           |
 //!
-//! PUT is ordered so that every check that needs no body passes before a single body byte is
-//! read or an upload slot is taken: headers, ownership, freshness, the full signature over the
-//! declared `x-scrip-body-hash`, first-contact proof of work, and a required `Content-Length`.
-//! The body must then arrive within a deadline scaled to its declared length and match the
-//! declared hash.
+//! PUT checks everything that needs no body first: header syntax and the declared length and
+//! envelope shape, then (with one opaque `401` for any failure) mailbox ownership, freshness and
+//! the full signature over the declared `x-scrip-body-hash`, then first-contact proof of work
+//! (harder as the spool fills), then per-mailbox and global upload slots. The body must then keep
+//! up a minimum transfer rate, match the declared hash, and is committed by a task that a client
+//! disconnect cannot cancel. Downloads are streamed from disk, never buffered whole.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::Router;
@@ -24,7 +25,9 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use scrip_proto::envelope::{is_well_formed, max_sealed_len};
+use futures_util::StreamExt;
+use scrip_proto::envelope::{is_well_formed, is_well_formed_len, max_sealed_len};
+use scrip_proto::pow::MAX_CLIENT_DIFFICULTY;
 use scrip_proto::spool_auth::{
     HEADER_PUBKEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, RequestScope, SpoolAuth, SpoolMethod,
     verify_request,
@@ -33,7 +36,7 @@ use scrip_proto::{MailboxId, pow};
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use tower::limit::GlobalConcurrencyLimitLayer;
-use tower_http::timeout::{RequestBodyDeadlineLayer, RequestBodyTimeoutLayer};
+use tower_http::timeout::RequestBodyDeadlineLayer;
 
 use crate::store::{EnvelopeMeta, Store, StoreError};
 
@@ -45,18 +48,43 @@ pub const MIN_TTL_SECS: u64 = 60;
 pub const MAX_TTL_SECS: u64 = 48 * 60 * 60;
 
 const MAX_CONCURRENT_REQUESTS: usize = 512;
-const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Backstop on any single request body, whatever the progress rule allows.
 const BODY_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// In-flight uploads one mailbox may hold, so a single cheap PoW cannot pin every slot.
 pub const MAX_UPLOADS_PER_MAILBOX: usize = 2;
-/// Minimum sustained upload rate; slower bodies hit the size-scaled deadline.
-const MIN_UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
-const UPLOAD_GRACE: Duration = Duration::from_secs(15);
+/// After [`UPLOAD_GRACE`], an upload must have delivered at least this many bytes per second
+/// elapsed, checked continuously, so trickling bytes cannot hold an upload slot.
+pub const MIN_UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
+pub const UPLOAD_GRACE: Duration = Duration::from_secs(15);
+/// How often the progress rule is re-checked while waiting for the next chunk.
+const PROGRESS_TICK: Duration = Duration::from_millis(500);
+/// Bytes per read when streaming an envelope back to a client.
+const DOWNLOAD_CHUNK: usize = 64 * 1024;
+/// Extra proof-of-work bits demanded as the spool fills past half (up to the client cap).
+const MAX_PRESSURE_BITS: u32 = 8;
+
+/// The fewest body bytes that must have arrived `elapsed` into an upload of `declared` bytes.
+pub fn required_progress(elapsed: Duration, declared: usize) -> usize {
+    let paid = elapsed
+        .saturating_sub(UPLOAD_GRACE)
+        .as_secs()
+        .saturating_mul(MIN_UPLOAD_BYTES_PER_SEC);
+    usize::try_from(paid).unwrap_or(usize::MAX).min(declared)
+}
 
 /// Time allowed to receive a body of `len` bytes at the minimum rate.
 pub fn upload_deadline(len: usize) -> Duration {
     UPLOAD_GRACE
         + Duration::from_secs(u64::try_from(len).unwrap_or(u64::MAX) / MIN_UPLOAD_BYTES_PER_SEC)
+}
+
+/// First-contact proof of work: the configured base, plus one bit per 1/16 of capacity used
+/// beyond half full, never above what clients will grind.
+pub fn pow_difficulty_for(base: u32, fill_ratio: f64) -> u32 {
+    let pressure = ((fill_ratio - 0.5).max(0.0) * 16.0).floor();
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let extra = (pressure as u32).min(MAX_PRESSURE_BITS);
+    base.saturating_add(extra).min(MAX_CLIENT_DIFFICULTY)
 }
 
 /// Per-mailbox in-flight upload counter.
@@ -110,6 +138,7 @@ pub fn system_clock() -> Clock {
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
+    /// Base first-contact PoW difficulty; raised automatically as the spool fills.
     pub pow_difficulty: u32,
     pub clock: Clock,
     /// Identity clients bind into every signature, e.g. the public host name.
@@ -117,6 +146,8 @@ pub struct AppState {
     /// Bounds memory held by in-flight upload bodies (each up to ~26 MiB).
     pub upload_slots: Arc<Semaphore>,
     pub uploads_per_mailbox: UploadTracker,
+    /// Bounds concurrent streaming downloads (each holds a file handle until done).
+    pub download_slots: Arc<Semaphore>,
 }
 
 #[derive(Debug)]
@@ -128,6 +159,7 @@ pub enum ApiError {
     LengthRequired,
     Timeout,
     Busy,
+    Internal,
     Store(StoreError),
 }
 
@@ -159,6 +191,7 @@ impl IntoResponse for ApiError {
             Self::LengthRequired => (StatusCode::LENGTH_REQUIRED, "length_required", None),
             Self::Timeout => (StatusCode::REQUEST_TIMEOUT, "upload_too_slow", None),
             Self::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy", None),
+            Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal", None),
             Self::Store(StoreError::MailboxFull) => {
                 (StatusCode::INSUFFICIENT_STORAGE, "mailbox_full", None)
             }
@@ -166,6 +199,8 @@ impl IntoResponse for ApiError {
                 (StatusCode::SERVICE_UNAVAILABLE, "spool_full", None)
             }
             Self::Store(StoreError::NotFound) => (StatusCode::NOT_FOUND, "not_found", None),
+            Self::Store(StoreError::InProgress) => (StatusCode::CONFLICT, "in_progress", None),
+            Self::Store(StoreError::Deleted) => (StatusCode::GONE, "deleted", None),
             Self::Store(StoreError::Io(e)) => {
                 tracing::error!(error = %e, "spool storage failure");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal", None)
@@ -183,15 +218,17 @@ impl IntoResponse for ApiError {
 }
 
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+    let api = Router::new()
         .route("/v1/mailbox/{mailbox}", get(list).put(put))
         .route("/v1/mailbox/{mailbox}/{id}", get(fetch).delete(remove))
         .layer(DefaultBodyLimit::max(max_sealed_len()))
-        .layer(RequestBodyTimeoutLayer::new(BODY_IDLE_TIMEOUT))
         .layer(RequestBodyDeadlineLayer::new(BODY_DEADLINE))
         .layer(GlobalConcurrencyLimitLayer::new(MAX_CONCURRENT_REQUESTS))
-        .with_state(state)
+        .with_state(state);
+    // The health check sits outside the concurrency limit so a saturated API still answers it.
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .merge(api)
 }
 
 fn parse_mailbox(s: &str) -> Result<MailboxId, ApiError> {
@@ -244,25 +281,63 @@ fn authorize(
     verify_request(&auth, &scope, mailbox, (state.clock)()).map_err(|_| ApiError::Unauthorized)
 }
 
+/// Reads exactly `declared` body bytes, enforcing the minimum-progress rule throughout.
+async fn read_body(body: Body, declared: usize) -> Result<Vec<u8>, ApiError> {
+    let start = Instant::now();
+    let mut stream = body.into_data_stream();
+    let mut out = Vec::with_capacity(declared.min(1024 * 1024));
+    loop {
+        if out.len() < required_progress(start.elapsed(), declared) {
+            return Err(ApiError::Timeout);
+        }
+        match tokio::time::timeout(PROGRESS_TICK, stream.next()).await {
+            Err(_) => {}
+            Ok(None) => break,
+            Ok(Some(Err(_))) => return Err(ApiError::BadRequest("body_unreadable")),
+            Ok(Some(Ok(chunk))) => {
+                if out.len() + chunk.len() > declared {
+                    return Err(ApiError::TooLarge);
+                }
+                out.extend_from_slice(&chunk);
+            }
+        }
+    }
+    if out.len() == declared {
+        Ok(out)
+    } else {
+        Err(ApiError::BadRequest("length_mismatch"))
+    }
+}
+
 async fn put(
     State(state): State<AppState>,
     Path(mailbox): Path<String>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<(StatusCode, Json<EnvelopeMeta>), ApiError> {
+    // Syntax first, so error codes never reveal which authentication check failed.
     let mailbox = parse_mailbox(&mailbox)?;
-    let auth = precheck(&state, &headers, &mailbox)?;
     let ttl_secs = match header_str(&headers, HEADER_TTL) {
         None => 0,
         Some(v) => v
             .parse::<u64>()
             .map_err(|_| ApiError::BadRequest("bad_ttl"))?,
     };
-
     let mut body_hash = [0u8; 32];
     header_str(&headers, HEADER_BODY_HASH)
         .and_then(|v| hex::decode_to_slice(v, &mut body_hash).ok())
         .ok_or(ApiError::BadRequest("bad_body_hash"))?;
+    let declared = header_str(&headers, header::CONTENT_LENGTH.as_str())
+        .and_then(|v| v.parse::<usize>().ok())
+        .ok_or(ApiError::LengthRequired)?;
+    if declared > max_sealed_len() {
+        return Err(ApiError::TooLarge);
+    }
+    if !is_well_formed_len(declared) {
+        return Err(ApiError::BadRequest("bad_envelope"));
+    }
+
+    let auth = precheck(&state, &headers, &mailbox)?;
     let scope = RequestScope {
         audience: &state.audience,
         method: SpoolMethod::Put,
@@ -272,21 +347,16 @@ async fn put(
     verify_request(&auth, &scope, &mailbox, (state.clock)()).map_err(|_| ApiError::Unauthorized)?;
 
     if !state.store.mailbox_exists(&mailbox).await {
+        let difficulty = pow_difficulty_for(state.pow_difficulty, state.store.fill_ratio().await);
         let epoch = pow::epoch_of(auth.timestamp_secs);
         let solved = header_str(&headers, HEADER_POW)
             .and_then(|v| v.parse::<u64>().ok())
-            .is_some_and(|n| pow::verify(&mailbox, epoch, n, state.pow_difficulty).is_ok());
+            .is_some_and(|n| pow::verify(&mailbox, epoch, n, difficulty).is_ok());
         if !solved {
-            return Err(ApiError::PowRequired(state.pow_difficulty));
+            return Err(ApiError::PowRequired(difficulty));
         }
     }
 
-    let declared = header_str(&headers, header::CONTENT_LENGTH.as_str())
-        .and_then(|v| v.parse::<usize>().ok())
-        .ok_or(ApiError::LengthRequired)?;
-    if declared > max_sealed_len() {
-        return Err(ApiError::TooLarge);
-    }
     let _mailbox_slot = state
         .uploads_per_mailbox
         .try_begin(mailbox)
@@ -296,31 +366,42 @@ async fn put(
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::Busy)?;
-    let bytes = tokio::time::timeout(
-        upload_deadline(declared),
-        axum::body::to_bytes(body, declared),
-    )
+    let bytes = read_body(body, declared).await?;
+    let (bytes, actual) = tokio::task::spawn_blocking(move || {
+        let hash = *blake3::hash(&bytes).as_bytes();
+        (bytes, hash)
+    })
     .await
-    .map_err(|_| ApiError::Timeout)?
-    .map_err(|_| ApiError::TooLarge)?;
-    if blake3::hash(&bytes).as_bytes() != &body_hash {
+    .map_err(|_| ApiError::Internal)?;
+    if actual != body_hash {
         return Err(ApiError::BadRequest("body_hash_mismatch"));
     }
     if !is_well_formed(&bytes) {
         return Err(ApiError::BadRequest("bad_envelope"));
     }
 
+    // Expiry counts from the signed timestamp (never later than now), so a replay of a captured
+    // request cannot mint a fresh lifetime.
     let now = (state.clock)();
-
     let ttl = if ttl_secs == 0 {
         MAX_TTL_SECS
     } else {
         ttl_secs.clamp(MIN_TTL_SECS, MAX_TTL_SECS)
     };
-    let meta = state
-        .store
-        .put(mailbox, &bytes, now.saturating_add(ttl), now)
-        .await?;
+    let expires_at = auth.timestamp_secs.min(now).saturating_add(ttl);
+    if expires_at <= now {
+        return Err(ApiError::BadRequest("already_expired"));
+    }
+    // Commit in a detached task: a client hanging up mid-write cannot leave a half-applied
+    // reservation or an untracked file behind.
+    let store = state.store.clone();
+    let meta = tokio::spawn(async move {
+        store
+            .put_hashed(mailbox, body_hash, &bytes, expires_at, now)
+            .await
+    })
+    .await
+    .map_err(|_| ApiError::Internal)??;
     Ok((StatusCode::CREATED, Json(meta)))
 }
 
@@ -338,10 +419,29 @@ async fn fetch(
     State(state): State<AppState>,
     Path((mailbox, id)): Path<(String, String)>,
     headers: HeaderMap,
-) -> Result<Vec<u8>, ApiError> {
+) -> Result<Response, ApiError> {
     let (mailbox, id) = (parse_mailbox(&mailbox)?, parse_id(&id)?);
     authorize(&state, &headers, &mailbox, SpoolMethod::Get, id)?;
-    Ok(state.store.get(&mailbox, &id, (state.clock)()).await?)
+    let permit = state
+        .download_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::Busy)?;
+    let (file, size) = state
+        .store
+        .open_envelope(&mailbox, &id, (state.clock)())
+        .await?;
+    // Stream in fixed chunks; the download slot is held until the body is fully sent or dropped.
+    let stream =
+        tokio_util::io::ReaderStream::with_capacity(file, DOWNLOAD_CHUNK).map(move |chunk| {
+            let _held = &permit;
+            chunk
+        });
+    Response::builder()
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_LENGTH, size)
+        .body(Body::from_stream(stream))
+        .map_err(|_| ApiError::Internal)
 }
 
 async fn remove(
@@ -351,7 +451,11 @@ async fn remove(
 ) -> Result<StatusCode, ApiError> {
     let (mailbox, id) = (parse_mailbox(&mailbox)?, parse_id(&id)?);
     authorize(&state, &headers, &mailbox, SpoolMethod::Delete, id)?;
-    state.store.delete(&mailbox, &id).await?;
+    let store = state.store.clone();
+    let now = (state.clock)();
+    tokio::spawn(async move { store.delete(&mailbox, &id, now).await })
+        .await
+        .map_err(|_| ApiError::Internal)??;
     Ok(StatusCode::NO_CONTENT)
 }
 

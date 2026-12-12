@@ -35,11 +35,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let addr: SocketAddr = env_or("SCRIP_SPOOL_ADDR", SocketAddr::from(([127, 0, 0, 1], 8787)))?;
     let dir: PathBuf = env_or("SCRIP_SPOOL_DIR", PathBuf::from("./spool-data"))?;
-    let audience: String = env_or("SCRIP_SPOOL_AUDIENCE", "localhost".to_owned())?;
+    // The audience is bound into every client signature; a shared default would let requests
+    // signed for one spool be replayed at another, so it must be set explicitly.
+    let audience = std::env::var("SCRIP_SPOOL_AUDIENCE")
+        .map_err(|_| "SCRIP_SPOOL_AUDIENCE must be set to this spool's public host name")?;
+    if audience.is_empty()
+        || audience.len() > 255
+        || audience
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(
+            "SCRIP_SPOOL_AUDIENCE must be 1-255 printable characters without spaces".into(),
+        );
+    }
     let limits = StoreLimits {
         max_mailbox_bytes: mib("SCRIP_SPOOL_MAILBOX_MIB", 200)?,
         max_mailbox_entries: env_or("SCRIP_SPOOL_MAILBOX_ENTRIES", 1000)?,
         max_total_bytes: mib("SCRIP_SPOOL_TOTAL_MIB", 10 * 1024)?,
+        max_total_entries: env_or("SCRIP_SPOOL_TOTAL_ENTRIES", 200_000)?,
     };
     let pow_difficulty = env_or("SCRIP_SPOOL_POW_BITS", NEW_MAILBOX_DIFFICULTY)?;
     if !(1..=MAX_CLIENT_DIFFICULTY).contains(&pow_difficulty) {
@@ -48,6 +62,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let upload_slots: usize = env_or("SCRIP_SPOOL_UPLOAD_SLOTS", 32)?;
+    let download_slots: usize = env_or("SCRIP_SPOOL_DOWNLOAD_SLOTS", 256)?;
+    if upload_slots == 0
+        || download_slots == 0
+        || limits.max_mailbox_entries == 0
+        || limits.max_total_entries == 0
+    {
+        return Err("slot and entry limits must be at least 1".into());
+    }
 
     let clock = system_clock();
     let store = Arc::new(Store::open(&dir, limits, clock()).await?);
@@ -64,6 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         audience: audience.clone().into(),
         upload_slots: Arc::new(Semaphore::new(upload_slots)),
         uploads_per_mailbox: UploadTracker::default(),
+        download_slots: Arc::new(Semaphore::new(download_slots)),
     });
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, %audience, dir = %dir.display(), "scrip-spool-server v{} listening", env!("CARGO_PKG_VERSION"));

@@ -3250,6 +3250,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "blake3",
+ "futures-util",
  "getrandom 0.4.4",
  "hex",
  "reqwest",
@@ -3260,6 +3261,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tower",
  "tower-http 0.7.1",
  "tracing",

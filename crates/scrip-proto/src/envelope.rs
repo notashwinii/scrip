@@ -263,7 +263,11 @@ mod tests {
     fn length_checks_never_overflow_or_accept_absurd_sizes() {
         assert!(!is_well_formed_len(usize::MAX));
         assert!(!is_well_formed_len(usize::MAX - 5));
-        assert_eq!(bucket_size(usize::MAX), usize::MAX, "saturates instead of overflowing");
+        assert_eq!(
+            bucket_size(usize::MAX),
+            usize::MAX,
+            "saturates instead of overflowing"
+        );
     }
 
     #[test]
