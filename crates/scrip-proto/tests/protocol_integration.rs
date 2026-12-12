@@ -1,4 +1,14 @@
-use scrip_proto::{SCRIP_PAIR_ALPN, SCRIP_SYNC_ALPN, derive_mailbox_id};
+//! Cross-module flows as two devices sharing a mesh and a spool would run them.
+
+use scrip_proto::envelope::{open, seal};
+use scrip_proto::frames::{PairFrame, decode_frame, encode_frame, frame_len};
+use scrip_proto::spool_auth::{SpoolAuth, SpoolMethod, sign_request, verify_request};
+use scrip_proto::ticket::PairingTicket;
+use scrip_proto::{
+    MailboxId, MeshSecret, ProtoError, Result, SCRIP_PAIR_ALPN, SCRIP_SYNC_ALPN, pow,
+};
+
+const NOW: u64 = 1_800_000_000;
 
 #[test]
 fn protocol_alpns_are_versioned_and_distinct() {
@@ -7,9 +17,101 @@ fn protocol_alpns_are_versioned_and_distinct() {
     assert!(SCRIP_PAIR_ALPN.starts_with(b"/scrip/"));
 }
 
+/// Device A pairs device B, then drops an item to the spool while B is asleep; the spool
+/// (which only sees headers and ciphertext) admits it; B later fetches and decrypts.
 #[test]
-fn different_verifying_keys_produce_unlinkable_mailbox_ids() {
-    let key_a = [0x11u8; 32];
-    let key_b = [0x22u8; 32];
-    assert_ne!(derive_mailbox_id(&key_a), derive_mailbox_id(&key_b));
+fn pair_then_async_spool_handoff() -> Result<()> {
+    // Pairing: A shows a QR ticket, B scans it and receives the mesh secret over the wire.
+    let mesh_a = MeshSecret::generate()?;
+    let ticket = PairingTicket {
+        node_id: [0xA1; 32],
+        token: [0x5E; 16],
+        direct_addrs: vec!["10.0.0.2:4000".into()],
+        relay_url: None,
+    };
+    let scanned = PairingTicket::decode(&ticket.encode()?)?;
+    let request = PairFrame::Request {
+        token: scanned.token,
+        device_name: "phone".into(),
+    };
+    let request_wire = encode_frame(&request)?;
+    let PairFrame::Request { token, .. } = decode_frame(&request_wire[4..])? else {
+        return Err(ProtoError::Decode("expected request".into()));
+    };
+    assert_eq!(token, ticket.token);
+    let accept = encode_frame(&PairFrame::Accept {
+        mesh_secret: *mesh_a.as_bytes(),
+        inviter_name: "laptop".into(),
+    })?;
+    let header: [u8; 4] = accept[..4]
+        .try_into()
+        .map_err(|_| ProtoError::MalformedEnvelope)?;
+    assert_eq!(frame_len(header)?, accept.len() - 4);
+    let PairFrame::Accept { mesh_secret, .. } = decode_frame(&accept[4..])? else {
+        return Err(ProtoError::Decode("expected accept".into()));
+    };
+    let mesh_b = MeshSecret::from_bytes(mesh_secret);
+    assert_eq!(mesh_a.mailbox_id(), mesh_b.mailbox_id());
+
+    // A seals and signs a PUT for the shared mailbox, including first-contact PoW.
+    let mailbox = mesh_a.mailbox_id();
+    let envelope = seal(
+        &mesh_a.envelope_key(),
+        &mailbox,
+        b"https://example.com/article",
+    )?;
+    let body_hash = *blake3::hash(&envelope).as_bytes();
+    let put = sign_request(
+        &mesh_a.mailbox_signing_key(),
+        SpoolMethod::Put,
+        &body_hash,
+        NOW,
+    );
+    let nonce = pow::solve(&mailbox, 8);
+
+    // Spool side: parse headers, verify statelessly, check PoW.
+    let parsed =
+        SpoolAuth::from_headers(&put.pubkey_hex(), &NOW.to_string(), &put.signature_hex())?;
+    let addressed = MailboxId::from_hex(&mailbox.to_hex())?;
+    verify_request(&parsed, SpoolMethod::Put, &addressed, &body_hash, NOW + 30)?;
+    pow::verify(&addressed, nonce, 8)?;
+
+    // B wakes up, lists with its own derived key, and decrypts.
+    let list = sign_request(
+        &mesh_b.mailbox_signing_key(),
+        SpoolMethod::List,
+        &[0; 32],
+        NOW + 60,
+    );
+    verify_request(&list, SpoolMethod::List, &addressed, &[0; 32], NOW + 60)?;
+    assert_eq!(
+        open(&mesh_b.envelope_key(), &addressed, &envelope)?,
+        b"https://example.com/article"
+    );
+    Ok(())
+}
+
+#[test]
+fn outsider_cannot_write_or_read_mesh_mailbox() -> Result<()> {
+    let mesh = MeshSecret::generate()?;
+    let outsider = MeshSecret::generate()?;
+    let mailbox = mesh.mailbox_id();
+
+    let forged = sign_request(
+        &outsider.mailbox_signing_key(),
+        SpoolMethod::Put,
+        &[1; 32],
+        NOW,
+    );
+    assert_eq!(
+        verify_request(&forged, SpoolMethod::Put, &mailbox, &[1; 32], NOW),
+        Err(ProtoError::MailboxMismatch)
+    );
+
+    let envelope = seal(&mesh.envelope_key(), &mailbox, b"private")?;
+    assert_eq!(
+        open(&outsider.envelope_key(), &mailbox, &envelope),
+        Err(ProtoError::Decrypt)
+    );
+    Ok(())
 }
