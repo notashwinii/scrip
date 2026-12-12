@@ -1,29 +1,26 @@
-//! The replicated mesh state: one `LoroDoc` holding the scratchpad text and the item shelf.
+//! The replicated mesh state: one `LoroDoc` holding the scratchpad text and item metadata.
 //!
 //! Every item is its own nested `LoroMap`, so concurrent edits to different fields (pin on one
-//! device, burn on another) merge field-by-field instead of one write clobbering the other.
+//! device, burn on another) merge field-by-field. Item content is deliberately absent (see
+//! [`crate::model`]). Burns are also recorded in a root `burned` map that is only ever added
+//! to, so a later `status` write cannot resurrect a burned item.
+//!
+//! Reads treat remote data as untrusted: entries with non-UUID keys or bad fields are skipped,
+//! and expiry is clamped to the default TTL.
 
 use loro::{
     ExportMode, LoroDoc, LoroMap, LoroValue, UpdateOptions, ValueOrContainer, VersionVector,
 };
 
+use crate::CoreError;
 use crate::error::{Result, crdt};
-use crate::model::{BlobRef, DEFAULT_TTL_MS, Item, ItemKind, ItemStatus, MAX_INLINE_TEXT, NewItem};
-use crate::{CoreError, url_clean};
+use crate::model::{DEFAULT_TTL_MS, ItemKind, ItemMeta, ItemStatus};
 
 const SCRATCHPAD: &str = "scratchpad";
 const ITEMS: &str = "items";
-
-/// Fields wiped from an item when it is burned. The tombstone (id, kind, status, timestamps)
-/// stays so the burn wins over stale offline copies.
-const CONTENT_FIELDS: [&str; 6] = [
-    "inline_text",
-    "raw_url",
-    "title",
-    "mime",
-    "blob_hash",
-    "blob_size",
-];
+const BURNED: &str = "burned";
+/// The scratchpad is a quick shared note, not a document store.
+pub const MAX_SCRATCHPAD: usize = 256 * 1024;
 
 pub struct ScripDoc {
     doc: LoroDoc,
@@ -60,9 +57,16 @@ impl ScripDoc {
         self.doc.oplog_vv().encode()
     }
 
-    /// Updates the holder of `their_vv` is missing. An empty/garbled vector exports everything.
+    /// Updates the holder of `their_vv` is missing. An empty slice explicitly requests a full
+    /// sync; anything else must decode, so a corrupt or hostile vector is an error rather than
+    /// a silent full export.
     pub fn updates_since(&self, their_vv: &[u8]) -> Result<Vec<u8>> {
-        let vv = VersionVector::decode(their_vv).unwrap_or_default();
+        let vv = if their_vv.is_empty() {
+            VersionVector::default()
+        } else {
+            VersionVector::decode(their_vv)
+                .map_err(|e| CoreError::Invalid(format!("version vector: {e}")))?
+        };
         self.doc.export(ExportMode::updates(&vv)).map_err(crdt)
     }
 
@@ -82,6 +86,12 @@ impl ScripDoc {
     /// Replaces the scratchpad with `text` by diffing, so concurrent remote edits to untouched
     /// regions survive.
     pub fn set_scratchpad(&self, text: &str) -> Result<()> {
+        if text.len() > MAX_SCRATCHPAD {
+            return Err(CoreError::InlineTooLarge {
+                len: text.len(),
+                max: MAX_SCRATCHPAD,
+            });
+        }
         self.doc
             .get_text(SCRATCHPAD)
             .update(text, UpdateOptions::default())
@@ -105,136 +115,117 @@ impl ScripDoc {
         }
     }
 
-    /// Adds an item and returns it as stored.
-    pub fn add_item(&self, new: NewItem, author: &str, now_ms: i64) -> Result<Item> {
-        let id = uuid::Uuid::now_v7().to_string();
-        let mut item = Item {
-            id: id.clone(),
-            kind: ItemKind::Text,
+    /// Records metadata for a new item whose content is stored locally under `content_id`.
+    pub fn add_item(
+        &self,
+        kind: ItemKind,
+        content_id: &str,
+        author: &str,
+        now_ms: i64,
+    ) -> Result<ItemMeta> {
+        let meta = ItemMeta {
+            id: uuid::Uuid::now_v7().to_string(),
+            kind,
             created_at_ms: now_ms,
             author: author.to_owned(),
             status: ItemStatus::Active,
             pinned: false,
             expires_at_ms: now_ms.saturating_add(DEFAULT_TTL_MS),
-            inline_text: None,
-            raw_url: None,
-            title: None,
-            mime: None,
-            blob: None,
+            content_id: content_id.to_owned(),
         };
-        match new {
-            NewItem::Text { text } => {
-                if text.len() > MAX_INLINE_TEXT {
-                    return Err(CoreError::InlineTooLarge {
-                        len: text.len(),
-                        max: MAX_INLINE_TEXT,
-                    });
-                }
-                item.inline_text = Some(text);
-            }
-            NewItem::Link { url, title } => {
-                let trimmed = url.trim();
-                let parsed =
-                    url::Url::parse(trimmed).map_err(|e| CoreError::Invalid(e.to_string()))?;
-                if !matches!(parsed.scheme(), "http" | "https") {
-                    return Err(CoreError::Invalid(format!(
-                        "unsupported URL scheme {}",
-                        parsed.scheme()
-                    )));
-                }
-                item.kind = ItemKind::Link;
-                item.inline_text = Some(
-                    url_clean::clean_tracking_url(trimmed)
-                        .map_or_else(|| trimmed.to_owned(), |c| c.cleaned),
-                );
-                item.raw_url = Some(trimmed.to_owned());
-                item.title = title;
-            }
-            NewItem::File { name, mime, blob } => {
-                item.kind = ItemKind::File;
-                item.title = Some(name);
-                item.mime = mime;
-                item.blob = Some(blob);
-            }
-        }
-
         let map = self
             .items()
-            .insert_container(&id, LoroMap::new())
+            .insert_container(&meta.id, LoroMap::new())
             .map_err(crdt)?;
-        write_item(&map, &item)?;
+        map.insert("kind", meta.kind.as_str()).map_err(crdt)?;
+        map.insert("created_at_ms", meta.created_at_ms)
+            .map_err(crdt)?;
+        map.insert("author", meta.author.as_str()).map_err(crdt)?;
+        map.insert("status", meta.status.as_str()).map_err(crdt)?;
+        map.insert("pinned", meta.pinned).map_err(crdt)?;
+        map.insert("expires_at_ms", meta.expires_at_ms)
+            .map_err(crdt)?;
+        map.insert("content_id", meta.content_id.as_str())
+            .map_err(crdt)?;
         self.doc.commit();
-        Ok(item)
+        Ok(meta)
     }
 
     pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
         let map = self.item_map(id)?;
+        if self.is_burned(id) {
+            return Err(CoreError::Invalid("cannot pin a burned item".into()));
+        }
         map.insert("pinned", pinned).map_err(crdt)?;
         self.doc.commit();
         Ok(())
     }
 
-    /// Tombstones an item and strips its content from the live state.
+    /// Tombstones an item permanently. The caller deletes its local content.
     pub fn burn(&self, id: &str) -> Result<()> {
         let map = self.item_map(id)?;
         map.insert("status", ItemStatus::Burned.as_str())
             .map_err(crdt)?;
         map.insert("pinned", false).map_err(crdt)?;
-        for field in CONTENT_FIELDS {
-            map.delete(field).map_err(crdt)?;
-        }
+        self.doc.get_map(BURNED).insert(id, true).map_err(crdt)?;
         self.doc.commit();
         Ok(())
     }
 
-    pub fn item(&self, id: &str) -> Result<Item> {
-        read_item(id, &self.item_map(id)?).ok_or_else(|| CoreError::ItemNotFound(id.to_owned()))
+    fn is_burned(&self, id: &str) -> bool {
+        self.doc.get_map(BURNED).get(id).is_some()
     }
 
-    /// Every well-formed item, including burned tombstones. Malformed entries (e.g. written by a
-    /// future schema) are skipped rather than failing the whole read.
-    pub fn all_items(&self) -> Vec<Item> {
+    pub fn item(&self, id: &str) -> Result<ItemMeta> {
+        self.read_item(id, &self.item_map(id)?)
+            .ok_or_else(|| CoreError::ItemNotFound(id.to_owned()))
+    }
+
+    /// Every well-formed item, including burned tombstones. Malformed entries (bad key,
+    /// missing or mistyped fields, or a future schema) are skipped.
+    pub fn all_items(&self) -> Vec<ItemMeta> {
         let items = self.items();
         let mut out = Vec::with_capacity(items.len());
         items.for_each(|key, value| {
             if let ValueOrContainer::Container(c) = value
                 && let Ok(map) = c.into_map()
-                && let Some(item) = read_item(key, &map)
+                && let Some(item) = self.read_item(key, &map)
             {
                 out.push(item);
             }
         });
         out
     }
-}
 
-fn write_item(map: &LoroMap, item: &Item) -> Result<()> {
-    map.insert("kind", item.kind.as_str()).map_err(crdt)?;
-    map.insert("created_at_ms", item.created_at_ms)
-        .map_err(crdt)?;
-    map.insert("author", item.author.as_str()).map_err(crdt)?;
-    map.insert("status", item.status.as_str()).map_err(crdt)?;
-    map.insert("pinned", item.pinned).map_err(crdt)?;
-    map.insert("expires_at_ms", item.expires_at_ms)
-        .map_err(crdt)?;
-    let optional = [
-        ("inline_text", &item.inline_text),
-        ("raw_url", &item.raw_url),
-        ("title", &item.title),
-        ("mime", &item.mime),
-    ];
-    for (key, value) in optional {
-        if let Some(v) = value {
-            map.insert(key, v.as_str()).map_err(crdt)?;
+    fn read_item(&self, id: &str, map: &LoroMap) -> Option<ItemMeta> {
+        uuid::Uuid::parse_str(id).ok()?;
+        let content_id = string(map, "content_id")?;
+        if content_id.len() != 64 || !content_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
         }
+        let created_at_ms = int(map, "created_at_ms")?;
+        let status = if self.is_burned(id) {
+            ItemStatus::Burned
+        } else {
+            ItemStatus::parse(&string(map, "status")?)?
+        };
+        let max_expiry = created_at_ms.saturating_add(DEFAULT_TTL_MS);
+        Some(ItemMeta {
+            id: id.to_owned(),
+            kind: ItemKind::parse(&string(map, "kind")?)?,
+            created_at_ms,
+            author: string(map, "author")
+                .unwrap_or_default()
+                .chars()
+                .take(64)
+                .collect(),
+            status,
+            pinned: status == ItemStatus::Active
+                && matches!(value(map, "pinned"), Some(LoroValue::Bool(true))),
+            expires_at_ms: int(map, "expires_at_ms")?.min(max_expiry),
+            content_id,
+        })
     }
-    if let Some(blob) = &item.blob {
-        map.insert("blob_hash", blob.hash.as_str()).map_err(crdt)?;
-        let size =
-            i64::try_from(blob.size).map_err(|_| CoreError::Invalid("blob too large".into()))?;
-        map.insert("blob_size", size).map_err(crdt)?;
-    }
-    Ok(())
 }
 
 fn value(map: &LoroMap, key: &str) -> Option<LoroValue> {
@@ -258,38 +249,14 @@ fn int(map: &LoroMap, key: &str) -> Option<i64> {
     }
 }
 
-fn read_item(id: &str, map: &LoroMap) -> Option<Item> {
-    let blob = match (string(map, "blob_hash"), int(map, "blob_size")) {
-        (Some(hash), Some(size)) => Some(BlobRef {
-            hash,
-            size: u64::try_from(size).ok()?,
-        }),
-        _ => None,
-    };
-    Some(Item {
-        id: id.to_owned(),
-        kind: ItemKind::parse(&string(map, "kind")?)?,
-        created_at_ms: int(map, "created_at_ms")?,
-        author: string(map, "author").unwrap_or_default(),
-        status: ItemStatus::parse(&string(map, "status")?)?,
-        pinned: matches!(value(map, "pinned"), Some(LoroValue::Bool(true))),
-        expires_at_ms: int(map, "expires_at_ms")?,
-        inline_text: string(map, "inline_text"),
-        raw_url: string(map, "raw_url"),
-        title: string(map, "title"),
-        mime: string(map, "mime"),
-        blob,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const NOW: i64 = 1_800_000_000_000;
 
-    fn text(s: &str) -> NewItem {
-        NewItem::Text { text: s.into() }
+    fn cid(n: u8) -> String {
+        hex::encode([n; 32])
     }
 
     /// Full bidirectional sync between two docs via version vectors.
@@ -300,78 +267,80 @@ mod tests {
     }
 
     #[test]
-    fn add_and_read_items_of_each_kind() -> Result<()> {
+    fn add_and_read_metadata() -> Result<()> {
         let doc = ScripDoc::new();
-        let t = doc.add_item(text("hello"), "dev-a", NOW)?;
-        let l = doc.add_item(
-            NewItem::Link {
-                url: " https://x.com/a?utm_source=t&id=1 ".into(),
-                title: None,
-            },
-            "dev-a",
-            NOW,
-        )?;
-        let f = doc.add_item(
-            NewItem::File {
-                name: "a.png".into(),
-                mime: Some("image/png".into()),
-                blob: BlobRef {
-                    hash: "ab".into(),
-                    size: 9,
-                },
-            },
-            "dev-a",
-            NOW,
-        )?;
-        assert_eq!(doc.item(&t.id)?, t);
-        assert_eq!(
-            doc.item(&l.id)?.inline_text.as_deref(),
-            Some("https://x.com/a?id=1")
-        );
-        assert_eq!(
-            doc.item(&l.id)?.raw_url.as_deref(),
-            Some("https://x.com/a?utm_source=t&id=1")
-        );
-        assert_eq!(doc.item(&f.id)?, f);
-        assert_eq!(t.expires_at_ms, NOW + DEFAULT_TTL_MS);
-        assert_eq!(doc.all_items().len(), 3);
+        let meta = doc.add_item(ItemKind::Link, &cid(1), "dev-a", NOW)?;
+        assert_eq!(doc.item(&meta.id)?, meta);
+        assert_eq!(meta.expires_at_ms, NOW + DEFAULT_TTL_MS);
+        assert_eq!(doc.all_items(), [meta]);
         Ok(())
     }
 
     #[test]
-    fn rejects_oversized_text_and_non_http_links() {
+    fn burn_is_final_and_unknown_ids_error() -> Result<()> {
         let doc = ScripDoc::new();
-        assert!(matches!(
-            doc.add_item(text(&"x".repeat(MAX_INLINE_TEXT + 1)), "a", NOW),
-            Err(CoreError::InlineTooLarge { .. })
-        ));
-        for bad in ["javascript:alert(1)", "file:///etc/passwd", "not a url"] {
-            assert!(
-                doc.add_item(
-                    NewItem::Link {
-                        url: bad.into(),
-                        title: None
-                    },
-                    "a",
-                    NOW
-                )
-                .is_err(),
-                "{bad}"
-            );
-        }
-    }
-
-    #[test]
-    fn burn_strips_content_and_unknown_ids_error() -> Result<()> {
-        let doc = ScripDoc::new();
-        let item = doc.add_item(text("secret"), "a", NOW)?;
+        let item = doc.add_item(ItemKind::Text, &cid(1), "a", NOW)?;
         doc.set_pinned(&item.id, true)?;
         doc.burn(&item.id)?;
         let burned = doc.item(&item.id)?;
         assert_eq!(burned.status, ItemStatus::Burned);
         assert!(!burned.pinned);
-        assert_eq!(burned.inline_text, None);
+        assert!(doc.set_pinned(&item.id, true).is_err());
         assert!(matches!(doc.burn("nope"), Err(CoreError::ItemNotFound(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn forged_status_write_cannot_resurrect_a_burn() -> Result<()> {
+        let honest = ScripDoc::new();
+        let item = honest.add_item(ItemKind::Text, &cid(1), "a", NOW)?;
+        let rogue = ScripDoc::new();
+        sync(&honest, &rogue)?;
+        honest.burn(&item.id)?;
+        sync(&honest, &rogue)?;
+        // A buggy or hostile peer rewrites status after seeing the burn.
+        rogue
+            .item_map(&item.id)?
+            .insert("status", "active")
+            .map_err(crdt)?;
+        rogue
+            .item_map(&item.id)?
+            .insert("pinned", true)
+            .map_err(crdt)?;
+        rogue.doc.commit();
+        sync(&honest, &rogue)?;
+        let seen = honest.item(&item.id)?;
+        assert_eq!(seen.status, ItemStatus::Burned);
+        assert!(!seen.pinned);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_remote_entries_are_skipped_and_expiry_clamped() -> Result<()> {
+        let rogue = ScripDoc::new();
+        let good = rogue.add_item(ItemKind::Text, &cid(1), "a", NOW)?;
+        let map = rogue.item_map(&good.id)?;
+        map.insert("expires_at_ms", i64::MAX).map_err(crdt)?;
+        // Non-UUID key, bad content id, and a scalar where an item map belongs.
+        let bad = rogue
+            .items()
+            .insert_container("not-a-uuid", LoroMap::new())
+            .map_err(crdt)?;
+        bad.insert("kind", "text").map_err(crdt)?;
+        let bad_cid = rogue.add_item(ItemKind::Text, "../../x", "a", NOW)?;
+        rogue
+            .items()
+            .insert(&uuid::Uuid::now_v7().to_string(), 5)
+            .map_err(crdt)?;
+        rogue.doc.commit();
+
+        let honest = ScripDoc::new();
+        sync(&rogue, &honest)?;
+        let items = honest.all_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, good.id);
+        assert_eq!(items[0].expires_at_ms, NOW + DEFAULT_TTL_MS);
+        assert!(honest.item(&bad_cid.id).is_err());
         Ok(())
     }
 
@@ -380,20 +349,19 @@ mod tests {
         let a = ScripDoc::new();
         let b = ScripDoc::new();
         a.set_scratchpad("hello world")?;
-        let shared = a.add_item(text("shared"), "a", NOW)?;
+        let shared = a.add_item(ItemKind::Text, &cid(1), "a", NOW)?;
         sync(&a, &b)?;
 
-        // Offline: A appends to the scratchpad and pins; B prepends and adds an item.
         a.set_scratchpad("hello world!")?;
         a.set_pinned(&shared.id, true)?;
         b.set_scratchpad(">> hello world")?;
-        let from_b = b.add_item(text("from b"), "b", NOW + 1)?;
+        let from_b = b.add_item(ItemKind::Text, &cid(2), "b", NOW + 1)?;
 
         sync(&a, &b)?;
         assert_eq!(a.scratchpad(), b.scratchpad());
         assert_eq!(a.scratchpad(), ">> hello world!");
         assert!(b.item(&shared.id)?.pinned);
-        assert_eq!(a.item(&from_b.id)?.inline_text.as_deref(), Some("from b"));
+        assert_eq!(a.item(&from_b.id)?.content_id, cid(2));
         Ok(())
     }
 
@@ -401,30 +369,40 @@ mod tests {
     fn burn_beats_concurrent_pin() -> Result<()> {
         let a = ScripDoc::new();
         let b = ScripDoc::new();
-        let item = a.add_item(text("x"), "a", NOW)?;
+        let item = a.add_item(ItemKind::Text, &cid(1), "a", NOW)?;
         sync(&a, &b)?;
         a.burn(&item.id)?;
         b.set_pinned(&item.id, true)?;
         sync(&a, &b)?;
-        // Status is only ever set to burned, so it wins regardless of the pin race.
-        assert_eq!(a.item(&item.id)?.status, ItemStatus::Burned);
-        assert_eq!(b.item(&item.id)?.status, ItemStatus::Burned);
-        assert!(!a.item(&item.id)?.is_visible(NOW));
+        for doc in [&a, &b] {
+            let seen = doc.item(&item.id)?;
+            assert_eq!(seen.status, ItemStatus::Burned);
+            assert!(!seen.pinned);
+        }
         Ok(())
+    }
+
+    #[test]
+    fn scratchpad_is_capped() {
+        let doc = ScripDoc::new();
+        assert!(doc.set_scratchpad(&"x".repeat(MAX_SCRATCHPAD + 1)).is_err());
     }
 
     #[test]
     fn snapshot_round_trip_and_garbage_input() -> Result<()> {
         let doc = ScripDoc::new();
         doc.set_scratchpad("persist me")?;
-        let item = doc.add_item(text("x"), "a", NOW)?;
+        let item = doc.add_item(ItemKind::Text, &cid(1), "a", NOW)?;
         let restored = ScripDoc::from_snapshot(&doc.snapshot()?)?;
         assert_eq!(restored.scratchpad(), "persist me");
         assert_eq!(restored.item(&item.id)?, item);
         assert!(ScripDoc::from_snapshot(b"garbage").is_err());
         assert!(doc.apply_updates(b"garbage").is_err());
-        // Unknown version vector bytes fall back to a full export.
-        assert!(ScripDoc::new().apply_updates(&doc.updates_since(b"\xff")?)?);
+        assert!(matches!(
+            doc.updates_since(b"\xff"),
+            Err(CoreError::Invalid(_))
+        ));
+        assert!(ScripDoc::new().apply_updates(&doc.updates_since(&[])?)?);
         Ok(())
     }
 
@@ -432,7 +410,7 @@ mod tests {
     fn apply_reports_no_change_for_duplicate_updates() -> Result<()> {
         let a = ScripDoc::new();
         let b = ScripDoc::new();
-        a.add_item(text("x"), "a", NOW)?;
+        a.add_item(ItemKind::Text, &cid(1), "a", NOW)?;
         let updates = a.updates_since(&b.version_vector())?;
         assert!(b.apply_updates(&updates)?);
         assert!(!b.apply_updates(&updates)?);

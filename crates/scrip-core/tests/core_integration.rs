@@ -1,6 +1,10 @@
 //! Multi-device engine tests with real on-disk state in temp directories.
 
-use scrip_core::{APP_BUNDLE_ID, Engine, ItemStatus, NewItem, Result, clean_tracking_url};
+use std::path::Path;
+
+use scrip_core::{
+    APP_BUNDLE_ID, Engine, ItemContent, ItemStatus, NewItem, Result, clean_tracking_url,
+};
 
 const NOW: i64 = 1_800_000_000_000;
 
@@ -12,13 +16,28 @@ fn bundle_id_and_url_cleaning_end_to_end() {
     assert!(out.is_some_and(|o| o.cleaned == oauth_magic && o.stripped_params.is_empty()));
 }
 
-/// Bidirectional exchange of missing updates, as the sync ALPN will do over QUIC.
-fn sync(a: &mut Engine, b: &mut Engine) -> Result<()> {
+/// Both halves of a sync, as the network layer will run them over the sync ALPN.
+fn sync(a: &mut Engine, b: &mut Engine, now: i64) -> Result<()> {
     let to_b = a.updates_since(&b.version_vector())?;
     let to_a = b.updates_since(&a.version_vector())?;
-    b.apply_remote(&to_b)?;
-    a.apply_remote(&to_a)?;
+    b.apply_remote(&to_b, now)?;
+    a.apply_remote(&to_a, now)?;
+    let want_b = b.missing_content()?;
+    b.import_content(a.export_content(&want_b)?, now)?;
+    let want_a = a.missing_content()?;
+    a.import_content(b.export_content(&want_a)?, now)?;
     Ok(())
+}
+
+fn text_of(item: &scrip_core::Item) -> Option<&str> {
+    item.content.as_ref().and_then(|c| c.inline_text.as_deref())
+}
+
+fn feed_ids(e: &Engine, now: i64) -> Result<Vec<String>> {
+    Ok(e.feed(now, None, 50, 0)?
+        .into_iter()
+        .map(|i| i.id)
+        .collect())
 }
 
 #[test]
@@ -36,8 +55,12 @@ fn two_devices_edit_offline_converge_and_survive_restart() -> Result<()> {
         },
         NOW,
     )?;
-    sync(&mut laptop, &mut phone)?;
+    sync(&mut laptop, &mut phone, NOW)?;
     assert_eq!(phone.scratchpad(), "todo:\n- milk");
+    assert_eq!(
+        text_of(&phone.item(&link.id)?),
+        Some("https://news.example/a?id=7")
+    );
 
     // Both go offline and edit concurrently.
     laptop.set_scratchpad("todo:\n- milk\n- eggs")?;
@@ -50,45 +73,170 @@ fn two_devices_edit_offline_converge_and_survive_restart() -> Result<()> {
         NOW + 1_000,
     )?;
     phone.burn(&note.id)?;
-    let photo = phone.add(
+    let snippet = phone.add(
         NewItem::Text {
             text: "snippet".into(),
         },
         NOW + 2_000,
     )?;
 
-    sync(&mut laptop, &mut phone)?;
+    sync(&mut laptop, &mut phone, NOW + 2_500)?;
     assert_eq!(laptop.scratchpad(), phone.scratchpad());
     assert_eq!(laptop.scratchpad(), "TODO:\n- milk\n- eggs");
-
-    let feed_ids = |e: &Engine| -> Result<Vec<String>> {
-        Ok(e.feed(NOW + 3_000, None, 50, 0)?
-            .into_iter()
-            .map(|i| i.id)
-            .collect())
-    };
-    // Pinned link first, then the newest active item; the burned note is gone everywhere.
-    assert_eq!(feed_ids(&laptop)?, [link.id.clone(), photo.id.clone()]);
-    assert_eq!(feed_ids(&phone)?, feed_ids(&laptop)?);
+    assert_eq!(
+        feed_ids(&laptop, NOW + 3_000)?,
+        [link.id.clone(), snippet.id.clone()]
+    );
+    assert_eq!(
+        feed_ids(&phone, NOW + 3_000)?,
+        feed_ids(&laptop, NOW + 3_000)?
+    );
+    assert_eq!(text_of(&laptop.item(&snippet.id)?), Some("snippet"));
     assert_eq!(laptop.item(&note.id)?.status, ItemStatus::Burned);
-    assert_eq!(laptop.item(&note.id)?.inline_text, None);
+    assert_eq!(laptop.item(&note.id)?.content, None);
 
-    // Restart both devices from disk: state and view are intact, and syncing is a no-op.
+    // Restart both from disk: state and view intact, and re-syncing is a no-op.
     drop(laptop);
     drop(phone);
     let mut laptop = Engine::open(laptop_dir.path(), "laptop")?;
     let mut phone = Engine::open(phone_dir.path(), "phone")?;
-    assert_eq!(feed_ids(&laptop)?, [link.id.clone(), photo.id]);
     assert_eq!(
-        laptop.item(&link.id)?.inline_text.as_deref(),
-        Some("https://news.example/a?id=7")
+        feed_ids(&laptop, NOW + 3_000)?,
+        [link.id.clone(), snippet.id]
     );
-    assert!(!laptop.apply_remote(&phone.updates_since(&laptop.version_vector())?)?);
+    assert!(!laptop.apply_remote(&phone.updates_since(&laptop.version_vector())?, NOW + 4_000)?);
+    assert!(laptop.missing_content()?.is_empty());
 
     // Edits after restart still merge (fresh peer ids never collide with old history).
     phone.set_scratchpad("TODO:\n- milk\n- eggs\n- bread")?;
-    sync(&mut laptop, &mut phone)?;
+    sync(&mut laptop, &mut phone, NOW + 5_000)?;
     assert_eq!(laptop.scratchpad(), "TODO:\n- milk\n- eggs\n- bread");
+    Ok(())
+}
+
+fn dir_contains(dir: &Path, needle: &[u8]) -> Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let bytes = std::fs::read(entry?.path())?;
+        if bytes.windows(needle.len()).any(|w| w == needle) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Burn is a purge: the secret never enters sync history, is destroyed on every device that
+/// held it, and a device paired afterwards cannot obtain it.
+#[test]
+fn burned_content_is_purged_from_history_disk_and_new_peers() -> Result<()> {
+    const SECRET: &[u8] = b"SECRETPASSWORD123";
+    let a_dir = tempfile::tempdir()?;
+    let b_dir = tempfile::tempdir()?;
+    let mut a = Engine::open(a_dir.path(), "a")?;
+    let mut b = Engine::open(b_dir.path(), "b")?;
+
+    let item = a.add(
+        NewItem::Text {
+            text: String::from_utf8_lossy(SECRET).into_owned(),
+        },
+        NOW,
+    )?;
+    sync(&mut a, &mut b, NOW)?;
+    assert_eq!(text_of(&b.item(&item.id)?).map(str::as_bytes), Some(SECRET));
+    // Content never travels inside CRDT history, even before the burn.
+    assert!(
+        !a.updates_since(&[])?
+            .windows(SECRET.len())
+            .any(|w| w == SECRET)
+    );
+
+    a.burn(&item.id)?;
+    sync(&mut a, &mut b, NOW + 1)?;
+    assert_eq!(b.item(&item.id)?.content, None);
+
+    // A device paired later gets the tombstone and nothing else.
+    let mut late = Engine::in_memory("late")?;
+    sync(&mut a, &mut late, NOW + 2)?;
+    assert_eq!(late.item(&item.id)?.status, ItemStatus::Burned);
+    assert!(
+        late.export_content(std::slice::from_ref(&item.id))?
+            .is_empty()
+    );
+
+    drop(a);
+    drop(b);
+    assert!(
+        !dir_contains(a_dir.path(), SECRET)?,
+        "secret left in a's files"
+    );
+    assert!(
+        !dir_contains(b_dir.path(), SECRET)?,
+        "secret left in b's files"
+    );
+    Ok(())
+}
+
+#[test]
+fn forged_or_unsolicited_content_is_rejected() -> Result<()> {
+    let mut a = Engine::in_memory("a")?;
+    let mut b = Engine::in_memory("b")?;
+    let link = a.add(
+        NewItem::Link {
+            url: "https://ok.example".into(),
+            title: None,
+        },
+        NOW,
+    )?;
+    b.apply_remote(&a.updates_since(&b.version_vector())?, NOW)?;
+    let wanted = b.missing_content()?;
+    assert_eq!(wanted.len(), 1);
+
+    let hostile = ItemContent {
+        raw_url: Some("javascript:alert(1)".into()),
+        inline_text: Some("javascript:alert(1)".into()),
+        ..Default::default()
+    };
+    let unsolicited = (
+        "cd".repeat(32),
+        ItemContent {
+            inline_text: Some("spam".into()),
+            ..Default::default()
+        },
+    );
+    let stored = b.import_content(vec![(wanted[0].clone(), hostile), unsolicited], NOW)?;
+    assert_eq!(stored, 0);
+    assert_eq!(b.item(&link.id)?.content, None);
+
+    assert_eq!(b.import_content(a.export_content(&wanted)?, NOW)?, 1);
+    assert_eq!(text_of(&b.item(&link.id)?), Some("https://ok.example/"));
+    Ok(())
+}
+
+#[test]
+fn local_input_is_validated() -> Result<()> {
+    let mut e = Engine::in_memory("dev")?;
+    for bad in ["javascript:alert(1)", "file:///etc/passwd", "not a url"] {
+        assert!(
+            e.add(
+                NewItem::Link {
+                    url: bad.into(),
+                    title: None
+                },
+                NOW
+            )
+            .is_err(),
+            "{bad}"
+        );
+    }
+    assert!(
+        e.add(
+            NewItem::Text {
+                text: "x".repeat(32 * 1024 + 1)
+            },
+            NOW
+        )
+        .is_err()
+    );
+    assert!(e.feed(NOW, None, 10, 0)?.is_empty());
     Ok(())
 }
 
@@ -110,9 +258,27 @@ fn ttl_expiry_hides_unpinned_items_and_search_filters() -> Result<()> {
     e.set_pinned(&keep.id, true)?;
     let week = 7 * 24 * 60 * 60 * 1000;
     assert_eq!(e.feed(NOW + week - 1, None, 10, 0)?.len(), 2);
-    let after = e.feed(NOW + week, None, 10, 0)?;
-    assert_eq!(after.len(), 1);
-    assert_eq!(after[0].id, keep.id);
+    assert_eq!(feed_ids(&e, NOW + week)?, [keep.id]);
     assert_eq!(e.feed(NOW, Some("EPHEM"), 10, 0)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn data_directory_is_private_and_single_owner() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().join("scrip");
+    let _owner = Engine::open(&dir, "a")?;
+    assert!(
+        Engine::open(&dir, "b").is_err(),
+        "second engine must not open the same directory"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&dir)?.permissions().mode() & 0o777, 0o700);
+        let db = std::fs::metadata(dir.join(scrip_core::engine::DB_FILE))?;
+        assert_eq!(db.permissions().mode() & 0o777, 0o600);
+    }
     Ok(())
 }

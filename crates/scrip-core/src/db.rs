@@ -1,21 +1,37 @@
-//! Local SQLite materialized view of the CRDT (spec §5.2) plus the persisted document snapshot.
+//! Local SQLite store: the persisted CRDT snapshot, the local-only content table, and a
+//! materialized feed view (spec §5.2).
 //!
-//! The `LoroDoc` is the source of truth; `items` is rebuilt from it after every change so the
-//! UI and CLI get indexed, paginated queries without walking the CRDT.
+//! The connection runs in exclusive locking mode, so only one engine (on Linux, `scripd`) can
+//! own a data directory. `secure_delete` overwrites freed pages, and burns truncate the WAL,
+//! so burned content does not linger on disk.
 
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
+use crate::CoreError;
 use crate::error::Result;
-use crate::model::{BlobRef, Item, ItemKind, ItemStatus};
+use crate::model::{DEFAULT_TTL_MS, Item, ItemContent, ItemKind, ItemStatus, MAX_CLOCK_SKEW_MS};
 
 const SCHEMA_VERSION: i64 = 1;
+/// Longest search string accepted; longer queries are truncated.
+pub const MAX_QUERY_LEN: usize = 256;
 
 const MIGRATION_1: &str = "
 CREATE TABLE meta (
     key   TEXT PRIMARY KEY,
     value BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE content (
+    id   TEXT PRIMARY KEY CHECK (length(id) = 64),
+    body TEXT NOT NULL
+) STRICT;
+
+-- When this device first saw each item. Caps how far a remote clock can push an item up.
+CREATE TABLE seen (
+    id            TEXT PRIMARY KEY,
+    first_seen_ms INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE items (
@@ -26,18 +42,26 @@ CREATE TABLE items (
     status        TEXT NOT NULL CHECK (status IN ('active', 'burned')),
     pinned        INTEGER NOT NULL CHECK (pinned IN (0, 1)),
     expires_at_ms INTEGER NOT NULL,
-    inline_text   TEXT,
-    raw_url       TEXT,
-    title         TEXT,
-    mime          TEXT,
-    blob_hash     TEXT,
-    blob_size     INTEGER CHECK (blob_size >= 0)
+    sort_ms       INTEGER NOT NULL,
+    content       TEXT,
+    search_text   TEXT
 ) STRICT;
 
-CREATE INDEX items_feed ON items (pinned DESC, created_at_ms DESC, id DESC) WHERE status = 'active';
+CREATE INDEX items_feed ON items (pinned DESC, sort_ms DESC, id DESC) WHERE status = 'active';
 ";
 
 const DOC_KEY: &str = "doc_snapshot";
+
+/// Changes to apply atomically with a snapshot save.
+#[derive(Default)]
+pub struct SaveSet<'a> {
+    /// Rebuild the feed view from these items; `None` leaves the view untouched.
+    pub view: Option<&'a [Item]>,
+    pub put_content: &'a [(String, ItemContent)],
+    pub delete_content: &'a [String],
+    /// Recorded as the first-seen time of items new to this device.
+    pub now_ms: i64,
+}
 
 pub struct Db {
     conn: Connection,
@@ -53,11 +77,18 @@ impl Db {
     }
 
     fn init(conn: Connection) -> Result<Self> {
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        configure(&conn).map_err(|e| match e.sqlite_error_code() {
+            Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                CoreError::Invalid("data directory is already open in another process".into())
+            }
+            _ => e.into(),
+        })?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(CoreError::Invalid(format!(
+                "database schema v{version} is newer than this build (v{SCHEMA_VERSION})"
+            )));
+        }
         if version < 1 {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(MIGRATION_1)?;
@@ -76,23 +107,60 @@ impl Db {
             .optional()?)
     }
 
-    /// Atomically persists the document snapshot and rebuilds the item view from `items`.
-    pub fn save(&mut self, snapshot: &[u8], items: &[Item]) -> Result<()> {
+    pub fn content(&self, id: &str) -> Result<Option<ItemContent>> {
+        let body: Option<String> = self
+            .conn
+            .query_row("SELECT body FROM content WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?;
+        body.map(|b| serde_json::from_str(&b).map_err(|e| CoreError::Invalid(e.to_string())))
+            .transpose()
+    }
+
+    pub fn content_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached("SELECT id FROM content")?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// Atomically persists the snapshot together with content and view changes.
+    pub fn save(&mut self, snapshot: &[u8], set: &SaveSet<'_>) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO meta (key, value) VALUES (?1, ?2)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             params![DOC_KEY, snapshot],
         )?;
-        tx.execute("DELETE FROM items", [])?;
-        {
+        for (id, content) in set.put_content {
+            let body =
+                serde_json::to_string(content).map_err(|e| CoreError::Invalid(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO content (id, body) VALUES (?1, ?2) ON CONFLICT (id) DO NOTHING",
+                params![id, body],
+            )?;
+        }
+        for id in set.delete_content {
+            tx.execute("DELETE FROM content WHERE id = ?1", [id])?;
+        }
+        if let Some(items) = set.view {
+            tx.execute("DELETE FROM items", [])?;
+            let mut seen = tx
+                .prepare_cached("INSERT OR IGNORE INTO seen (id, first_seen_ms) VALUES (?1, ?2)")?;
             let mut insert = tx.prepare_cached(
                 "INSERT INTO items (id, kind, created_at_ms, author, status, pinned, expires_at_ms,
-                                    inline_text, raw_url, title, mime, blob_hash, blob_size)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                                    sort_ms, content, search_text)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, MIN(?7, sort_ms + ?11), sort_ms, ?8, ?9
+                 FROM (SELECT MIN(?3, first_seen_ms + ?10) AS sort_ms FROM seen WHERE id = ?1)",
             )?;
             for item in items {
-                let blob_size = item.blob.as_ref().and_then(|b| i64::try_from(b.size).ok());
+                seen.execute(params![item.id, set.now_ms])?;
+                let content = item
+                    .content
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(|e| CoreError::Invalid(e.to_string()))?;
                 insert.execute(params![
                     item.id,
                     item.kind.as_str(),
@@ -101,12 +169,10 @@ impl Db {
                     item.status.as_str(),
                     item.pinned,
                     item.expires_at_ms,
-                    item.inline_text,
-                    item.raw_url,
-                    item.title,
-                    item.mime,
-                    item.blob.as_ref().map(|b| b.hash.as_str()),
-                    blob_size,
+                    content,
+                    item.content.as_ref().map(search_text),
+                    MAX_CLOCK_SKEW_MS,
+                    DEFAULT_TTL_MS,
                 ])?;
             }
         }
@@ -114,8 +180,17 @@ impl Db {
         Ok(())
     }
 
-    /// Visible items, pinned first then newest first. `query` filters text, title, and URL
-    /// with a case-insensitive substring match.
+    /// Forces freed pages out of the WAL file after a burn.
+    pub fn scrub(&self) -> Result<()> {
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(())
+    }
+
+    /// Visible items, pinned first then newest first. An item sorts by its creation time, capped
+    /// at [`MAX_CLOCK_SKEW_MS`] after this device first saw it, so a remote clock cannot pin an
+    /// item to the top. `query` is an ASCII-case-insensitive substring match over text, title,
+    /// and URL.
     pub fn feed(
         &self,
         now_ms: i64,
@@ -123,16 +198,17 @@ impl Db {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<Item>> {
-        let pattern = query.map(|q| format!("%{}%", escape_like(q)));
+        let pattern = query.map(|q| {
+            let q: String = q.chars().take(MAX_QUERY_LEN).collect();
+            format!("%{}%", escape_like(&q))
+        });
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, kind, created_at_ms, author, status, pinned, expires_at_ms,
-                    inline_text, raw_url, title, mime, blob_hash, blob_size
+            "SELECT id, kind, created_at_ms, author, status, pinned, expires_at_ms, content
              FROM items
              WHERE status = 'active'
                AND (pinned = 1 OR expires_at_ms > ?1)
-               AND (?2 IS NULL OR inline_text LIKE ?2 ESCAPE '\\'
-                    OR title LIKE ?2 ESCAPE '\\' OR raw_url LIKE ?2 ESCAPE '\\')
-             ORDER BY pinned DESC, created_at_ms DESC, id DESC
+               AND (?2 IS NULL OR search_text LIKE ?2 ESCAPE '\\')
+             ORDER BY pinned DESC, sort_ms DESC, id DESC
              LIMIT ?3 OFFSET ?4",
         )?;
         let rows = stmt.query_map(params![now_ms, pattern, limit, offset], row_to_item)?;
@@ -144,6 +220,27 @@ impl Db {
         }
         Ok(out)
     }
+}
+
+/// Connection settings, then an immediate exclusive transaction so the lock is taken now
+/// rather than at the first write.
+fn configure(conn: &Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(std::time::Duration::from_millis(250))?;
+    conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.execute_batch("BEGIN EXCLUSIVE; COMMIT;")
+}
+
+fn search_text(c: &ItemContent) -> String {
+    [&c.inline_text, &c.title, &c.raw_url]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn escape_like(q: &str) -> String {
@@ -160,14 +257,9 @@ fn escape_like(q: &str) -> String {
 fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Item>> {
     let kind: String = r.get(1)?;
     let status: String = r.get(4)?;
-    let blob_hash: Option<String> = r.get(11)?;
-    let blob_size: Option<i64> = r.get(12)?;
+    let content: Option<String> = r.get(7)?;
     let (Some(kind), Some(status)) = (ItemKind::parse(&kind), ItemStatus::parse(&status)) else {
         return Ok(None);
-    };
-    let blob = match (blob_hash, blob_size.and_then(|s| u64::try_from(s).ok())) {
-        (Some(hash), Some(size)) => Some(BlobRef { hash, size }),
-        _ => None,
     };
     Ok(Some(Item {
         id: r.get(0)?,
@@ -177,11 +269,7 @@ fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<Option<Item>> {
         status,
         pinned: r.get(5)?,
         expires_at_ms: r.get(6)?,
-        inline_text: r.get(7)?,
-        raw_url: r.get(8)?,
-        title: r.get(9)?,
-        mime: r.get(10)?,
-        blob,
+        content: content.and_then(|c| serde_json::from_str(&c).ok()),
     }))
 }
 
@@ -198,12 +286,25 @@ mod tests {
             status: ItemStatus::Active,
             pinned,
             expires_at_ms: created + 100,
-            inline_text: Some(text.into()),
-            raw_url: None,
-            title: None,
-            mime: None,
-            blob: None,
+            content: Some(ItemContent {
+                inline_text: Some(text.into()),
+                ..Default::default()
+            }),
         }
+    }
+
+    fn view(db: &mut Db, items: &[Item]) -> Result<()> {
+        db.save(
+            b"snap",
+            &SaveSet {
+                view: Some(items),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn ids(items: Vec<Item>) -> Vec<String> {
+        items.into_iter().map(|i| i.id).collect()
     }
 
     #[test]
@@ -211,8 +312,8 @@ mod tests {
         let mut db = Db::open_in_memory()?;
         let mut burned = item("d", 40, false, "burned");
         burned.status = ItemStatus::Burned;
-        db.save(
-            b"snap",
+        view(
+            &mut db,
             &[
                 item("a", 10, false, "old"),
                 item("b", 20, true, "pinned"),
@@ -220,61 +321,125 @@ mod tests {
                 burned,
             ],
         )?;
-        let ids: Vec<_> = db
-            .feed(50, None, 10, 0)?
-            .into_iter()
-            .map(|i| i.id)
-            .collect();
-        assert_eq!(ids, ["b", "c", "a"]);
-        // At t=125 only the pinned and the newest (expires 130) remain.
-        let ids: Vec<_> = db
-            .feed(125, None, 10, 0)?
-            .into_iter()
-            .map(|i| i.id)
-            .collect();
-        assert_eq!(ids, ["b", "c"]);
+        assert_eq!(ids(db.feed(50, None, 10, 0)?), ["b", "c", "a"]);
+        assert_eq!(ids(db.feed(125, None, 10, 0)?), ["b", "c"]);
         assert_eq!(db.feed(50, None, 1, 1)?.len(), 1);
         Ok(())
     }
 
     #[test]
-    fn search_is_substring_and_escapes_wildcards() -> Result<()> {
+    fn far_future_created_times_are_capped_at_first_seen_plus_skew() -> Result<()> {
         let mut db = Db::open_in_memory()?;
+        let t0 = 1_000_000;
+        let liar = item("liar", i64::MAX - 1_000, false, "x");
         db.save(
             b"s",
+            &SaveSet {
+                view: Some(std::slice::from_ref(&liar)),
+                now_ms: t0,
+                ..Default::default()
+            },
+        )?;
+        // An hour later an honest item arrives; it must outrank the liar.
+        let honest = item("honest", t0 + 3_600_000, false, "y");
+        db.save(
+            b"s",
+            &SaveSet {
+                view: Some(&[liar, honest]),
+                now_ms: t0 + 3_600_000,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(ids(db.feed(0, None, 10, 0)?), ["honest", "liar"]);
+        // ...and it still expires a TTL after it was first seen.
+        let expiry = t0 + MAX_CLOCK_SKEW_MS + DEFAULT_TTL_MS;
+        assert!(ids(db.feed(expiry - 1, None, 10, 0)?).contains(&"liar".to_owned()));
+        assert!(!ids(db.feed(expiry, None, 10, 0)?).contains(&"liar".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn search_is_substring_escapes_wildcards_and_caps_length() -> Result<()> {
+        let mut db = Db::open_in_memory()?;
+        view(
+            &mut db,
             &[
                 item("a", 1, false, "100% done"),
                 item("b", 2, false, "100 items"),
                 item("c", 3, false, "a_b"),
             ],
         )?;
-        let hits = |q| -> Result<Vec<String>> {
-            Ok(db
-                .feed(0, Some(q), 10, 0)?
-                .into_iter()
-                .map(|i| i.id)
-                .collect())
-        };
-        assert_eq!(hits("100%")?, ["a"]);
-        assert_eq!(hits("_")?, ["c"]);
-        assert_eq!(hits("ITEMS")?, ["b"]);
+        assert_eq!(ids(db.feed(0, Some("100%"), 10, 0)?), ["a"]);
+        assert_eq!(ids(db.feed(0, Some("_"), 10, 0)?), ["c"]);
+        assert_eq!(ids(db.feed(0, Some("ITEMS"), 10, 0)?), ["b"]);
+        assert!(db.feed(0, Some(&"x".repeat(100_000)), 10, 0)?.is_empty());
         Ok(())
     }
 
     #[test]
-    fn save_replaces_view_and_snapshot_persists_across_reopen() -> Result<()> {
+    fn content_put_is_insert_once_and_delete_removes() -> Result<()> {
+        let mut db = Db::open_in_memory()?;
+        let id = "ab".repeat(32);
+        let first = ItemContent {
+            inline_text: Some("one".into()),
+            ..Default::default()
+        };
+        let second = ItemContent {
+            inline_text: Some("two".into()),
+            ..Default::default()
+        };
+        db.save(
+            b"s",
+            &SaveSet {
+                put_content: &[(id.clone(), first.clone())],
+                ..Default::default()
+            },
+        )?;
+        db.save(
+            b"s",
+            &SaveSet {
+                put_content: &[(id.clone(), second)],
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(db.content(&id)?, Some(first));
+        db.save(
+            b"s",
+            &SaveSet {
+                delete_content: std::slice::from_ref(&id),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(db.content(&id)?, None);
+        db.scrub()?;
+        Ok(())
+    }
+
+    #[test]
+    fn persists_across_reopen_and_locks_out_a_second_opener() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("scrip.sqlite");
         {
             let mut db = Db::open(&path)?;
             assert_eq!(db.load_snapshot()?, None);
-            db.save(b"v1", &[item("a", 1, false, "x")])?;
-            db.save(b"v2", &[item("b", 2, false, "y")])?;
+            view(&mut db, &[item("a", 1, false, "x")])?;
+            assert!(matches!(Db::open(&path), Err(CoreError::Invalid(_))));
         }
         let db = Db::open(&path)?;
-        assert_eq!(db.load_snapshot()?, Some(b"v2".to_vec()));
-        let ids: Vec<_> = db.feed(0, None, 10, 0)?.into_iter().map(|i| i.id).collect();
-        assert_eq!(ids, ["b"]);
+        assert_eq!(db.load_snapshot()?, Some(b"snap".to_vec()));
+        assert_eq!(ids(db.feed(0, None, 10, 0)?), ["a"]);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_newer_schema() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scrip.sqlite");
+        {
+            let conn = Connection::open(&path)?;
+            conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)?;
+        }
+        assert!(matches!(Db::open(&path), Err(CoreError::Invalid(_))));
         Ok(())
     }
 }
