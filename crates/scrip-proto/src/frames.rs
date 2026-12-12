@@ -37,8 +37,9 @@ impl std::fmt::Debug for ContentWire {
 
 /// Messages on the sync stream. A sync runs a fixed exchange (see `scrip_core::net`):
 /// `Hello` both ways, CRDT `Updates` both ways (chunked), `Want` both ways, `Content` both ways
-/// (chunked), then `Bye`. `Debug` never prints user content.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// (chunked), then `Bye`. `Debug` never prints user content (CRDT updates contain scratchpad
+/// text), only frame kinds and sizes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncFrame {
     /// Opening message: sender's encoded Loro `VersionVector`.
     Hello { version_vector: Vec<u8> },
@@ -66,6 +67,37 @@ pub enum SyncFrame {
     /// Graceful close, carrying a canonical digest of the sender's document state so the two
     /// sides can detect silent divergence (e.g. forged operations).
     Bye { state_digest: [u8; 32] },
+}
+
+impl std::fmt::Debug for SyncFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Hello { version_vector } => f
+                .debug_struct("Hello")
+                .field("vv_len", &version_vector.len())
+                .finish(),
+            Self::Updates { data, more } => f
+                .debug_struct("Updates")
+                .field("len", &data.len())
+                .field("more", more)
+                .finish(),
+            Self::Want { item_ids } => f
+                .debug_struct("Want")
+                .field("count", &item_ids.len())
+                .finish(),
+            Self::Content { records, more } => f
+                .debug_struct("Content")
+                .field("count", &records.len())
+                .field("more", more)
+                .finish(),
+            Self::Burned { item_ids, more } => f
+                .debug_struct("Burned")
+                .field("count", &item_ids.len())
+                .field("more", more)
+                .finish(),
+            Self::Bye { .. } => f.write_str("Bye"),
+        }
+    }
 }
 
 /// Deserializes a sequence, refusing more than `N` elements as they are read.
@@ -387,6 +419,16 @@ mod tests {
         let wire = encode_frame(&evil)?;
         assert!(decode_pair_frame(&wire[4..]).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn sync_frame_debug_never_prints_payloads() {
+        let frame = SyncFrame::Updates {
+            data: b"wifi password hunter2".to_vec(),
+            more: false,
+        };
+        let text = format!("{frame:?}");
+        assert!(!text.contains("104") && !text.contains("hunter2"), "{text}");
     }
 
     #[test]

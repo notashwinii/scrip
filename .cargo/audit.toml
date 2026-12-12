@@ -1,0 +1,18 @@
+# Accepted RustSec advisories. Each entry is reachable only through an upstream crate we cannot
+# change yet, through an API we do not use. Re-check on every dependency update and remove
+# entries as soon as upstream releases a fix.
+[advisories]
+ignore = [
+    # heapless 0.8 (via loro-delta) / 0.7 (via loro's serde_columnar -> postcard defaults):
+    # unsoundness in IndexMap, Deque, Spsc, the Treiber stack, SortedLinkedList, FindMutView and
+    # panicking Drop. Loro uses only `heapless::Vec`, which none of these advisories cover.
+    # Fixed in heapless 0.9.4; waiting on a Loro release that upgrades.
+    "RUSTSEC-2026-0574", "RUSTSEC-2026-0575", "RUSTSEC-2026-0576", "RUSTSEC-2026-0577",
+    "RUSTSEC-2026-0578", "RUSTSEC-2026-0579", "RUSTSEC-2026-0580", "RUSTSEC-2026-0581",
+    "RUSTSEC-2026-0582",
+    # atomic-polyfill: unmaintained, pulled in only by heapless 0.7 inside Loro (see above).
+    "RUSTSEC-2023-0089",
+    # chrono: unmaintained, reachable only via the Windows-only `wmi` crate under iroh's netwatch;
+    # not compiled for Linux, Android or iOS.
+    "RUSTSEC-2026-0543",
+]

@@ -173,7 +173,7 @@ pub struct MeshNode {
 impl MeshNode {
     pub async fn spawn(engine: SharedEngine, mut config: NetConfig) -> Result<Self> {
         config.device_name = clamp_device_name(&config.device_name);
-        let secret = with_engine(&engine, Engine::node_secret).await?;
+        let secret = zeroize::Zeroizing::new(with_engine(&engine, Engine::node_secret).await?);
         let mut builder =
             Endpoint::builder(presets::Minimal).secret_key(SecretKey::from_bytes(&secret));
         builder = if config.offline {
@@ -257,7 +257,15 @@ impl MeshNode {
         let addr = self.addr();
         let addrs: Vec<String> = addr
             .ip_addrs()
-            .filter(|a| !a.ip().is_unspecified())
+            // Loopback and link-local addresses only make sense for local testing; never put them
+            // in an invite that might be screenshotted or shared.
+            .filter(|a| {
+                let ip = a.ip();
+                !ip.is_unspecified()
+                    && (self.config.offline || !ip.is_loopback())
+                    && !matches!(ip, std::net::IpAddr::V4(v4) if v4.is_link_local())
+                    && !matches!(ip, std::net::IpAddr::V6(v6) if v6.is_unicast_link_local())
+            })
             .map(ToString::to_string)
             .take(scrip_proto::ticket::MAX_DIRECT_ADDRS)
             .collect();

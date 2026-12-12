@@ -15,7 +15,8 @@ export function parseGuestFragment(hash: string): GuestFragmentParams | null {
   if (!mailboxId || !/^[0-9a-f]{64}$/i.test(mailboxId)) {
     return null;
   }
-  if (!keyBase64Url || !/^[A-Za-z0-9_-]{43,44}$/.test(keyBase64Url)) {
+  // Exactly 32 bytes of unpadded base64url: 43 characters, the last carrying only 4 bits.
+  if (!keyBase64Url || !/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(keyBase64Url)) {
     return null;
   }
   return { mailboxId: mailboxId.toLowerCase(), keyBase64Url };

@@ -1,0 +1,10 @@
+# Changes to CI, build/hook scripts and the protocol crate need the maintainer's review.
+/.github/          @notashwinii
+/scripts/          @notashwinii
+/.cargo/           @notashwinii
+/Cargo.toml        @notashwinii
+/Cargo.lock        @notashwinii
+/package.json      @notashwinii
+/pnpm-lock.yaml    @notashwinii
+/pnpm-workspace.yaml @notashwinii
+/crates/scrip-proto/ @notashwinii

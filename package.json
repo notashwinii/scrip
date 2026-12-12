@@ -4,7 +4,7 @@
   "private": true,
   "packageManager": "pnpm@11.3.0",
   "scripts": {
-    "prepare": "git config core.hooksPath scripts/git-hooks || true",
+    "hooks:install": "./scripts/install-hooks.sh",
     "check": "./scripts/check.sh",
     "lint": "biome check .",
     "format": "biome check --write . && cargo fmt --all",
