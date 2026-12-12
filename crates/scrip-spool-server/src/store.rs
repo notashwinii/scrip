@@ -8,7 +8,7 @@
 //! lock, do disk I/O without it, then commit; deletes and sweeps unlink first and only forget
 //! an entry once its file is gone, so a failed unlink never leaks untracked bytes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use scrip_proto::MailboxId;
@@ -86,10 +86,12 @@ struct Index {
     writing: HashSet<Key>,
     /// Recently deleted envelopes and when their tombstone lapses.
     tombstones: HashMap<Key, u64>,
-    /// Live tombstones per mailbox. Each counts against its mailbox's entry budget and the
-    /// global entry total exactly like the envelope it replaced, until it lapses, so deletes are
-    /// budget-neutral and no mailbox's tombstones can crowd out another's uploads.
-    tomb_counts: HashMap<MailboxId, usize>,
+    /// The same tombstones ordered by expiry, so lapsed ones are popped without a scan.
+    tomb_queue: BTreeSet<(u64, Key)>,
+    /// Live tombstones per mailbox, ordered by expiry. Each counts against its mailbox's entry
+    /// budget and the global entry total exactly like the envelope it replaced, until it lapses,
+    /// so deletes are budget-neutral and no mailbox's tombstones crowd out another's uploads.
+    tomb_by_mailbox: HashMap<MailboxId, BTreeSet<(u64, [u8; 32])>>,
 }
 
 impl Index {
@@ -138,11 +140,12 @@ impl Index {
     }
 
     fn forget_tombstone(&mut self, key: &Key) {
-        if self.tombstones.remove(key).is_some() {
-            if let Some(n) = self.tomb_counts.get_mut(&key.0) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    self.tomb_counts.remove(&key.0);
+        if let Some(until) = self.tombstones.remove(key) {
+            self.tomb_queue.remove(&(until, *key));
+            if let Some(set) = self.tomb_by_mailbox.get_mut(&key.0) {
+                set.remove(&(until, key.1));
+                if set.is_empty() {
+                    self.tomb_by_mailbox.remove(&key.0);
                 }
             }
             self.total_entries = self.total_entries.saturating_sub(1);
@@ -150,44 +153,42 @@ impl Index {
     }
 
     /// Records a tombstone. A mailbox keeps at most `per_mailbox` of them; eviction (soonest
-    /// lapsing first) only ever touches the deleting mailbox's own tombstones.
+    /// lapsing first) only ever touches the deleting mailbox's own tombstones. O(log n).
     fn add_tombstone(&mut self, key: Key, now: u64, per_mailbox: usize) {
-        if let Some(until) = self.tombstones.get_mut(&key) {
-            *until = now.saturating_add(TOMBSTONE_SECS);
-            return;
-        }
-        if self.tomb_counts.get(&key.0).copied().unwrap_or(0) >= per_mailbox {
+        let until = now.saturating_add(TOMBSTONE_SECS);
+        if self.tombstones.contains_key(&key) {
+            // Refresh: re-file under the new expiry without changing any counts.
+            self.forget_tombstone(&key);
+        } else if self.mailbox_tombstones(&key.0) >= per_mailbox {
             let oldest = self
-                .tombstones
-                .iter()
-                .filter(|(k, _)| k.0 == key.0)
-                .min_by_key(|(_, until)| **until)
-                .map(|(k, _)| *k);
-            if let Some(oldest) = oldest {
-                self.forget_tombstone(&oldest);
+                .tomb_by_mailbox
+                .get(&key.0)
+                .and_then(|set| set.first().copied());
+            if let Some((_, id)) = oldest {
+                self.forget_tombstone(&(key.0, id));
             }
         }
-        self.tombstones
-            .insert(key, now.saturating_add(TOMBSTONE_SECS));
-        *self.tomb_counts.entry(key.0).or_default() += 1;
+        self.tombstones.insert(key, until);
+        self.tomb_queue.insert((until, key));
+        self.tomb_by_mailbox
+            .entry(key.0)
+            .or_default()
+            .insert((until, key.1));
         self.total_entries += 1;
     }
 
-    /// Drops lapsed tombstones, returning their budget.
+    /// Drops lapsed tombstones, returning their budget. O(lapsed · log n).
     fn prune_tombstones(&mut self, now: u64) {
-        let lapsed: Vec<Key> = self
-            .tombstones
-            .iter()
-            .filter(|(_, until)| **until <= now)
-            .map(|(k, _)| *k)
-            .collect();
-        for key in lapsed {
+        while let Some(&(until, key)) = self.tomb_queue.first() {
+            if until > now {
+                break;
+            }
             self.forget_tombstone(&key);
         }
     }
 
     fn mailbox_tombstones(&self, mailbox: &MailboxId) -> usize {
-        self.tomb_counts.get(mailbox).copied().unwrap_or(0)
+        self.tomb_by_mailbox.get(mailbox).map_or(0, BTreeSet::len)
     }
 
     fn is_tombstoned(&self, key: &Key, now: u64) -> bool {
@@ -308,12 +309,9 @@ impl Store {
             if index.is_tombstoned(&key, now) {
                 return Err(StoreError::Deleted);
             }
-            if index.total_entries >= self.limits.max_total_entries
-                || index.mailbox_tombstones(&mailbox) > 0
-            {
-                // Return lapsed tombstones' budget before judging the limits below.
-                index.prune_tombstones(now);
-            }
+            // Return lapsed tombstones' budget before judging the limits below (cheap: pops only
+            // what has lapsed).
+            index.prune_tombstones(now);
             if index.writing.contains(&key) {
                 return Err(StoreError::InProgress);
             }
