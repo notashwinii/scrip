@@ -813,7 +813,6 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 #[cfg(unix)]
 fn check_data_dir(dir: &Path) -> Result<()> {
     use rustix::fs::{Mode, OFlags};
-    use std::os::unix::fs::MetadataExt;
     let not_real =
         || CoreError::Invalid("data directory must be a real directory, not a symlink".into());
     let fd = rustix::fs::open(
@@ -840,37 +839,57 @@ fn check_data_dir(dir: &Path) -> Result<()> {
             "data directory is writable by all users; chmod it to 0700".into(),
         ));
     }
-    let ours: Vec<std::ffi::OsString> = ["", "-wal", "-shm", "-journal"]
-        .iter()
-        .map(|suffix| {
-            let mut name = std::ffi::OsString::from(DB_FILE);
-            name.push(suffix);
-            name
-        })
-        .collect();
-    for name in &ours {
-        if let Ok(m) = std::fs::symlink_metadata(dir.join(name)) {
-            if m.file_type().is_symlink() {
-                return Err(CoreError::Invalid("database path is a symlink".into()));
-            }
-            if m.uid() != uid {
-                return Err(CoreError::Invalid(
-                    "database file is owned by another user".into(),
-                ));
-            }
-        }
+    let open_to_others = mode & 0o077 != 0;
+    check_dir_entries(&fd, uid, open_to_others)?;
+    if open_to_others {
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(std::io::Error::from)?;
+        // Something may have been planted between the scan and the chmod; nothing can be added
+        // after it, so a second scan settles the question.
+        check_dir_entries(&fd, uid, true)?;
     }
-    if mode & 0o077 != 0 {
-        for entry in std::fs::read_dir(dir)? {
-            if !ours.contains(&entry?.file_name()) {
+    Ok(())
+}
+
+/// Checks the directory open at `fd` (never by path, so it cannot be swapped underneath): the
+/// database files, if present, are regular files of this user; with `only_ours`, the directory
+/// holds nothing else.
+#[cfg(unix)]
+fn check_dir_entries(fd: &rustix::fd::OwnedFd, uid: u32, only_ours: bool) -> Result<()> {
+    use rustix::fs::{AtFlags, FileType};
+    let io = |e: rustix::io::Errno| CoreError::Io(e.into());
+    let ours: Vec<String> = ["", "-wal", "-shm", "-journal"]
+        .iter()
+        .map(|suffix| format!("{DB_FILE}{suffix}"))
+        .collect();
+    let mut dir = rustix::fs::Dir::read_from(fd).map_err(io)?;
+    while let Some(entry) = dir.read() {
+        let entry = entry.map_err(io)?;
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        let is_ours = name.to_str().is_ok_and(|n| ours.iter().any(|o| o == n));
+        if !is_ours {
+            if only_ours {
                 return Err(CoreError::Invalid(
                     "data directory is shared with other files and open to other users; use a \
                      dedicated directory or chmod it to 0700"
                         .into(),
                 ));
             }
+            continue;
         }
-        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(std::io::Error::from)?;
+        let stat = rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Err(CoreError::Invalid(
+                "database path is a symlink or not a regular file".into(),
+            ));
+        }
+        if stat.st_uid != uid {
+            return Err(CoreError::Invalid(
+                "database file is owned by another user".into(),
+            ));
+        }
     }
     Ok(())
 }
