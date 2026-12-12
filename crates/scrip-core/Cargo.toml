@@ -8,5 +8,13 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+loro.workspace = true
+rusqlite.workspace = true
 scrip-proto = { path = "../scrip-proto" }
+serde.workspace = true
+thiserror.workspace = true
 url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

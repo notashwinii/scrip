@@ -1,7 +1,15 @@
 //! Core Tauri-free P2P + CRDT + SQLite engine for Scrip.
 
+pub mod db;
+pub mod doc;
+pub mod engine;
+pub mod error;
+pub mod model;
 pub mod url_clean;
 
+pub use engine::{Engine, now_ms};
+pub use error::{CoreError, Result};
+pub use model::{BlobRef, Item, ItemKind, ItemStatus, NewItem};
 pub use scrip_proto::{SCRIP_PAIR_ALPN, SCRIP_SYNC_ALPN};
 pub use url_clean::{CleanedUrl, clean_tracking_url};
 
