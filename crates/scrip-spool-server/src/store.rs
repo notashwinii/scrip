@@ -462,7 +462,7 @@ impl Store {
             .map(|mb| {
                 mb.entries
                     .values()
-                    .filter(|m| m.expires_at > now)
+                    .filter(|m| m.expires_at > now && !index.is_tombstoned(&(*mailbox, m.id), now))
                     .copied()
                     .collect()
             })
@@ -575,11 +575,16 @@ impl Store {
     ) -> Result<(), StoreError> {
         let dir = self.mailbox_dir(mailbox);
         tokio::fs::create_dir_all(&dir).await?;
-        tokio::fs::File::create(self.marker_path(mailbox, id, until))
-            .await?
-            .sync_all()
-            .await?;
-        tokio::fs::File::open(&dir).await?.sync_all().await?;
+        let path = self.marker_path(mailbox, id, until);
+        let written = async {
+            tokio::fs::File::create(&path).await?.sync_all().await?;
+            tokio::fs::File::open(&dir).await?.sync_all().await
+        }
+        .await;
+        if let Err(e) = written {
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(e.into());
+        }
         Ok(())
     }
 
@@ -697,6 +702,22 @@ async fn scan_mailbox(
             }
             None => index.insert(mailbox, meta),
         }
+    }
+    // A crash after a delete wrote its marker but before it unlinked the envelope: finish it.
+    let deleted: Vec<EnvelopeMeta> = index
+        .mailboxes
+        .get(&mailbox)
+        .map(|mb| {
+            mb.entries
+                .values()
+                .filter(|m| index.is_tombstoned(&(mailbox, m.id), now))
+                .copied()
+                .collect()
+        })
+        .unwrap_or_default();
+    for meta in deleted {
+        remove_logged(&dir.join(format!("{}.{}", hex::encode(meta.id), meta.expires_at))).await;
+        index.remove_if(&mailbox, &meta);
     }
     Ok(())
 }
@@ -1167,6 +1188,28 @@ mod tests {
             store.get(&MB_A, &meta.id, 100).await,
             Err(StoreError::NotFound)
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_finishes_a_delete_interrupted_after_its_marker() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let id = {
+            let store = Store::open(dir.path(), limits(10, 10, 10), 0).await?;
+            let meta = store.put(MB_A, &env(1), 1000, 0).await?;
+            // The marker is durable but the envelope was never unlinked.
+            store
+                .write_marker(&MB_A, &meta.id, 100 + TOMBSTONE_SECS)
+                .await?;
+            meta.id
+        };
+        let store = Store::open(dir.path(), limits(10, 10, 10), 120).await?;
+        assert!(store.list(&MB_A, 120).await.is_empty());
+        assert!(matches!(
+            store.get(&MB_A, &id, 120).await,
+            Err(StoreError::NotFound)
+        ));
+        assert_eq!(store.total_entries().await, 1, "only the tombstone remains");
         Ok(())
     }
 }
