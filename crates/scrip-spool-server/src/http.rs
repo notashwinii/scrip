@@ -7,10 +7,11 @@
 //! | GET    | `/v1/mailbox/{mailbox}/{id}` | `Get`             | envelope id           |
 //! | DELETE | `/v1/mailbox/{mailbox}/{id}` | `Delete`          | envelope id           |
 //!
-//! PUT is ordered so that the cheap checks (headers, ownership, freshness, first-contact proof
-//! of work, a required `Content-Length`, a free per-mailbox and global upload slot) all pass
-//! before a single body byte is read. The body must then arrive within a deadline scaled to
-//! its declared length, so slow-trickle uploads cannot pin slots.
+//! PUT is ordered so that every check that needs no body passes before a single body byte is
+//! read or an upload slot is taken: headers, ownership, freshness, the full signature over the
+//! declared `x-scrip-body-hash`, first-contact proof of work, and a required `Content-Length`.
+//! The body must then arrive within a deadline scaled to its declared length and match the
+//! declared hash.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -38,6 +39,8 @@ use crate::store::{EnvelopeMeta, Store, StoreError};
 
 pub const HEADER_POW: &str = "x-scrip-pow";
 pub const HEADER_TTL: &str = "x-scrip-ttl";
+/// Hex BLAKE3 of the body, declared up front so the signature is verified before upload.
+pub const HEADER_BODY_HASH: &str = "x-scrip-body-hash";
 pub const MIN_TTL_SECS: u64 = 60;
 pub const MAX_TTL_SECS: u64 = 48 * 60 * 60;
 
@@ -256,6 +259,18 @@ async fn put(
             .map_err(|_| ApiError::BadRequest("bad_ttl"))?,
     };
 
+    let mut body_hash = [0u8; 32];
+    header_str(&headers, HEADER_BODY_HASH)
+        .and_then(|v| hex::decode_to_slice(v, &mut body_hash).ok())
+        .ok_or(ApiError::BadRequest("bad_body_hash"))?;
+    let scope = RequestScope {
+        audience: &state.audience,
+        method: SpoolMethod::Put,
+        subject: body_hash,
+        ttl_secs,
+    };
+    verify_request(&auth, &scope, &mailbox, (state.clock)()).map_err(|_| ApiError::Unauthorized)?;
+
     if !state.store.mailbox_exists(&mailbox).await {
         let epoch = pow::epoch_of(auth.timestamp_secs);
         let solved = header_str(&headers, HEADER_POW)
@@ -288,18 +303,14 @@ async fn put(
     .await
     .map_err(|_| ApiError::Timeout)?
     .map_err(|_| ApiError::TooLarge)?;
+    if blake3::hash(&bytes).as_bytes() != &body_hash {
+        return Err(ApiError::BadRequest("body_hash_mismatch"));
+    }
     if !is_well_formed(&bytes) {
         return Err(ApiError::BadRequest("bad_envelope"));
     }
 
     let now = (state.clock)();
-    let scope = RequestScope {
-        audience: &state.audience,
-        method: SpoolMethod::Put,
-        subject: *blake3::hash(&bytes).as_bytes(),
-        ttl_secs,
-    };
-    verify_request(&auth, &scope, &mailbox, now).map_err(|_| ApiError::Unauthorized)?;
 
     let ttl = if ttl_secs == 0 {
         MAX_TTL_SECS

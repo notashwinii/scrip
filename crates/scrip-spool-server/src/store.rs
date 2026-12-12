@@ -211,19 +211,26 @@ impl Store {
                     previous: old,
                 },
                 stale => {
-                    // An expired duplicate no longer counts against quota.
-                    if let Some(old) = stale {
-                        index.remove_if(&mailbox, &old);
-                    }
-                    if index.total_bytes + size > self.limits.max_total_bytes {
+                    // An expired duplicate is being replaced, so it does not count against the
+                    // checks. It is only dropped from the index once they pass; on rejection it
+                    // stays tracked until the sweeper deletes it.
+                    let stale_size = stale.map_or(0, |m| m.size);
+                    if index.total_bytes - stale_size.min(index.total_bytes) + size
+                        > self.limits.max_total_bytes
+                    {
                         return Err(StoreError::DiskFull);
                     }
                     let fits = index.mailboxes.get(&mailbox).is_none_or(|mb| {
-                        mb.entries.len() + mb.reserved_entries < self.limits.max_mailbox_entries
-                            && mb.bytes + mb.reserved_bytes + size <= self.limits.max_mailbox_bytes
+                        let entries = mb.entries.len() - usize::from(stale.is_some());
+                        entries + mb.reserved_entries < self.limits.max_mailbox_entries
+                            && mb.bytes - stale_size.min(mb.bytes) + mb.reserved_bytes + size
+                                <= self.limits.max_mailbox_bytes
                     });
                     if !fits {
                         return Err(StoreError::MailboxFull);
+                    }
+                    if let Some(old) = stale {
+                        index.remove_if(&mailbox, &old);
                     }
                     let mb = index.mailboxes.entry(mailbox).or_default();
                     mb.reserved_bytes += size;
@@ -545,6 +552,26 @@ mod tests {
         assert_eq!(store.put(MB_A, &env(1), 400, 250).await?.expires_at, 500);
         assert_eq!(store.get(&MB_A, &again.id, 450).await?, env(1));
         assert_eq!(store.total_bytes().await, u64::try_from(sealed_len(0))?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_replacement_keeps_expired_duplicate_tracked() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path(), limits(10, 2, 10), 0).await?;
+        store.put(MB_A, &env(1), 100, 0).await?;
+        store.put(MB_B, &env(2), 1000, 0).await?;
+        // Disk is full; a different body for MB_A at t=200 is refused even though MB_A's
+        // first envelope has expired, and that expired file stays accounted for.
+        assert!(matches!(
+            store.put(MB_A, &env(3), 900, 200).await,
+            Err(StoreError::DiskFull)
+        ));
+        assert_eq!(store.total_bytes().await, 2 * u64::try_from(sealed_len(0))?);
+        // Retrying the expired body itself replaces it in place within quota.
+        assert_eq!(store.put(MB_A, &env(1), 900, 200).await?.expires_at, 900);
+        assert_eq!(store.total_bytes().await, 2 * u64::try_from(sealed_len(0))?);
+        assert_eq!(store.sweep_expired(200).await, 0);
         Ok(())
     }
 

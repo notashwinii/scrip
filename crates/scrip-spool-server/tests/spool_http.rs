@@ -11,7 +11,9 @@ use scrip_proto::spool_auth::{
     HEADER_PUBKEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, RequestScope, SpoolMethod, sign_request,
 };
 use scrip_proto::{MeshSecret, pow};
-use scrip_spool_server::http::{HEADER_POW, HEADER_TTL, MAX_TTL_SECS, UploadTracker};
+use scrip_spool_server::http::{
+    HEADER_BODY_HASH, HEADER_POW, HEADER_TTL, MAX_TTL_SECS, UploadTracker,
+};
 use scrip_spool_server::{AppState, Store, StoreLimits, router};
 use serde_json::Value;
 use tokio::sync::Semaphore;
@@ -101,7 +103,9 @@ impl Harness {
             subject: *blake3::hash(&body).as_bytes(),
             ttl_secs: ttl.unwrap_or(0),
         };
-        let mut req = self.signed(self.http.put(self.url(mesh, None)), mesh, &scope)?;
+        let mut req = self
+            .signed(self.http.put(self.url(mesh, None)), mesh, &scope)?
+            .header(HEADER_BODY_HASH, hex::encode(scope.subject));
         if let Some(t) = ttl {
             req = req.header(HEADER_TTL, t.to_string());
         }
@@ -127,6 +131,15 @@ fn list_scope() -> RequestScope<'static> {
         audience: AUDIENCE,
         method: SpoolMethod::List,
         subject: [0; 32],
+        ttl_secs: 0,
+    }
+}
+
+fn put_scope(body: &[u8]) -> RequestScope<'static> {
+    RequestScope {
+        audience: AUDIENCE,
+        method: SpoolMethod::Put,
+        subject: *blake3::hash(body).as_bytes(),
         ttl_secs: 0,
     }
 }
@@ -248,7 +261,8 @@ async fn rejects_unsigned_forged_replayed_and_tampered_requests() -> TestResult 
         .await?;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
-    // Body swapped after signing, and TTL header rewritten after signing.
+    // Body swapped after signing (declared hash = signed hash, or = the swapped body's hash),
+    // and TTL header rewritten after signing.
     let nonce = h.solve(&mesh)?;
     let signed_body = sealed(&mesh, b"signed")?;
     let scope = RequestScope {
@@ -257,16 +271,33 @@ async fn rejects_unsigned_forged_replayed_and_tampered_requests() -> TestResult 
         subject: *blake3::hash(&signed_body).as_bytes(),
         ttl_secs: 3600,
     };
+    let swapped_body = sealed(&mesh, b"swapped")?;
     let swapped = h
         .signed(h.http.put(h.url(&mesh, None)), &mesh, &scope)?
+        .header(HEADER_BODY_HASH, hex::encode(scope.subject))
         .header(HEADER_POW, nonce.to_string())
         .header(HEADER_TTL, "3600")
-        .body(sealed(&mesh, b"swapped")?)
+        .body(swapped_body.clone())
         .send()
         .await?;
-    assert_eq!(swapped.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(swapped.status(), StatusCode::BAD_REQUEST);
+    let body: Value = swapped.json().await?;
+    assert_eq!(body["error"], "body_hash_mismatch");
+    let rehashed = h
+        .signed(h.http.put(h.url(&mesh, None)), &mesh, &scope)?
+        .header(
+            HEADER_BODY_HASH,
+            hex::encode(blake3::hash(&swapped_body).as_bytes()),
+        )
+        .header(HEADER_POW, nonce.to_string())
+        .header(HEADER_TTL, "3600")
+        .body(swapped_body)
+        .send()
+        .await?;
+    assert_eq!(rehashed.status(), StatusCode::UNAUTHORIZED);
     let ttl_tampered = h
         .signed(h.http.put(h.url(&mesh, None)), &mesh, &scope)?
+        .header(HEADER_BODY_HASH, hex::encode(scope.subject))
         .header(HEADER_POW, nonce.to_string())
         .header(HEADER_TTL, "60")
         .body(signed_body)
@@ -413,10 +444,13 @@ async fn rejects_malformed_oversized_and_over_quota_uploads() -> TestResult {
     }
 
     // Declared length beyond the maximum is refused with the JSON contract.
+    let oversized = vec![1u8; max_sealed_len() + 1];
+    let scope = put_scope(&oversized);
     let resp = h
-        .signed(h.http.put(h.url(&mesh, None)), &mesh, &list_scope())?
+        .signed(h.http.put(h.url(&mesh, None)), &mesh, &scope)?
+        .header(HEADER_BODY_HASH, hex::encode(scope.subject))
         .header(HEADER_POW, nonce.to_string())
-        .body(vec![1u8; max_sealed_len() + 1])
+        .body(oversized)
         .send()
         .await?;
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
@@ -492,18 +526,20 @@ async fn put_without_declared_length_is_refused() -> TestResult {
 
     let (h, _dir) = harness(LIMITS).await?;
     let mesh = MeshSecret::generate()?;
-    let auth = sign_request(&mesh.mailbox_signing_key(), &list_scope(), h.now())?;
+    let scope = put_scope(b"x");
+    let auth = sign_request(&mesh.mailbox_signing_key(), &scope, h.now())?;
     let addr = h.base.trim_start_matches("http://");
     let mut sock = tokio::net::TcpStream::connect(addr).await?;
     let request = format!(
         "PUT /v1/mailbox/{} HTTP/1.1\r\nHost: {addr}\r\n{HEADER_PUBKEY}: {}\r\n{HEADER_TIMESTAMP}: {}\r\n\
-         {HEADER_SIGNATURE}: {}\r\n{HEADER_POW}: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+         {HEADER_SIGNATURE}: {}\r\n{HEADER_POW}: {}\r\n{HEADER_BODY_HASH}: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
          1\r\nx\r\n0\r\n\r\n",
         mesh.mailbox_id().to_hex(),
         auth.pubkey_hex(),
         auth.timestamp_secs,
         auth.signature_hex(),
         h.solve(&mesh)?,
+        hex::encode(scope.subject),
     );
     sock.write_all(request.as_bytes()).await?;
     let mut response = String::new();
