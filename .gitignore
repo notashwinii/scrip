@@ -1,0 +1,29 @@
+# Rust
+/target/
+
+# Node / Frontend
+node_modules/
+dist/
+.turbo/
+*.tsbuildinfo
+
+# Tauri / Mobile Artifacts
+*.ipa
+*.apk
+*.aab
+apps/app/src-tauri/gen/android/**/build/
+apps/app/src-tauri/gen/android/local.properties
+xtool/
+
+# Environment & Local Data
+.env
+.env.*
+!.env.example
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# OS / Editor
+.DS_Store
+.idea/
+*.swp

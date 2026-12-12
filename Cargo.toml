@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/scrip-proto",
+    "crates/scrip-core",
+    "crates/scrip-spool-server",
+    "apps/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/notashwinii/scrip"
+authors = ["Ashwini Subedi <144588358+notashwinii@users.noreply.github.com>"]
+
+[workspace.dependencies]
+blake3 = "1.8"

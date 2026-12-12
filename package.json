@@ -1,0 +1,10 @@
+{
+  "name": "scrip-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@11.3.0",
+  "scripts": {
+    "check:rust": "cargo check --workspace",
+    "test:rust": "cargo test --workspace"
+  }
+}
