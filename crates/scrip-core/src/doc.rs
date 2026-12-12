@@ -23,8 +23,23 @@ const SCRATCHPAD: &str = "scratchpad";
 const ITEMS: &str = "items";
 const BURNED: &str = "burned";
 const DEVICES: &str = "devices";
-/// Longest device name kept from the CRDT.
-pub const MAX_DEVICE_NAME: usize = 64;
+/// Longest device name in bytes (the same bound pairing frames enforce).
+pub const MAX_DEVICE_NAME: usize = scrip_proto::frames::MAX_DEVICE_NAME;
+/// Most CRDT operations one import may add (bounds the burn scan and memory per sync).
+pub const MAX_IMPORT_OPS: usize = 1_000_000;
+
+/// Truncates `name` to at most [`MAX_DEVICE_NAME`] bytes on a char boundary.
+pub fn clamp_device_name(name: &str) -> &str {
+    let mut cut = name.len().min(MAX_DEVICE_NAME);
+    while !name.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &name[..cut]
+}
+
+fn is_lower_hex_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 /// A mesh member: any device listed here may sync with any other.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,7 +105,26 @@ impl ScripDoc {
     /// the merged end state would let a peer hide an honest burn behind its own un-burn.
     pub fn apply_updates_tracking_burns(&self, bytes: &[u8]) -> Result<(bool, Vec<String>)> {
         let before = self.doc.oplog_vv();
-        self.doc.import(bytes).map_err(crdt)?;
+        let ops_before = self.doc.len_ops();
+        let status = self.doc.import(bytes).map_err(crdt)?;
+        // Causally incomplete updates would sit in Loro's pending queue in RAM forever, and a
+        // shallow snapshot would hide the history a burn scan needs; refuse both (the engine
+        // rolls the document back).
+        if status.pending.is_some() {
+            return Err(CoreError::Invalid(
+                "update depends on history this device lacks".into(),
+            ));
+        }
+        if self.doc.is_shallow() {
+            return Err(CoreError::Invalid(
+                "shallow snapshots are not accepted".into(),
+            ));
+        }
+        if self.doc.len_ops().saturating_sub(ops_before) > MAX_IMPORT_OPS {
+            return Err(CoreError::Invalid(
+                "update contains too many operations".into(),
+            ));
+        }
         let after = self.doc.oplog_vv();
         if after == before {
             return Ok((false, Vec::new()));
@@ -246,16 +280,21 @@ impl ScripDoc {
 
     /// Adds (or renames) a mesh member.
     pub fn add_device(&self, node_id: &str, name: &str, now_ms: i64) -> Result<()> {
-        if node_id.len() != 64 || !node_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let node_id = node_id.to_ascii_lowercase();
+        if !is_lower_hex_id(&node_id) {
             return Err(CoreError::Invalid("device id must be 32-byte hex".into()));
         }
-        let name: String = name.chars().take(MAX_DEVICE_NAME).collect();
-        let map = self
-            .doc
-            .get_map(DEVICES)
-            .ensure_mergeable_map(node_id)
-            .map_err(crdt)?;
-        map.insert("name", name.as_str()).map_err(crdt)?;
+        let devices = self.doc.get_map(DEVICES);
+        // A peer may have written a scalar or a non-mergeable map into this slot; replace it
+        // rather than letting it block this device forever.
+        let map = match devices.ensure_mergeable_map(&node_id) {
+            Ok(map) => map,
+            Err(_) => {
+                devices.delete(&node_id).map_err(crdt)?;
+                devices.ensure_mergeable_map(&node_id).map_err(crdt)?
+            }
+        };
+        map.insert("name", clamp_device_name(name)).map_err(crdt)?;
         if map.get("added_at_ms").is_none() {
             map.insert("added_at_ms", now_ms).map_err(crdt)?;
         }
@@ -263,22 +302,17 @@ impl ScripDoc {
         Ok(())
     }
 
-    /// Well-formed mesh members (lowercase hex ids), sorted by id.
+    /// Mesh members, sorted by id. Only canonical lowercase-hex keys holding a map count.
     pub fn devices(&self) -> Vec<Device> {
         let mut out = Vec::new();
         self.doc.get_map(DEVICES).for_each(|key, value| {
-            if key.len() == 64
-                && key.bytes().all(|b| b.is_ascii_hexdigit())
+            if is_lower_hex_id(key)
                 && let ValueOrContainer::Container(c) = value
                 && let Ok(map) = c.into_map()
             {
                 out.push(Device {
-                    node_id: key.to_ascii_lowercase(),
-                    name: string(&map, "name")
-                        .unwrap_or_default()
-                        .chars()
-                        .take(MAX_DEVICE_NAME)
-                        .collect(),
+                    node_id: key.to_owned(),
+                    name: clamp_device_name(&string(&map, "name").unwrap_or_default()).to_owned(),
                     added_at_ms: int(&map, "added_at_ms").unwrap_or(0),
                 });
             }
@@ -287,10 +321,18 @@ impl ScripDoc {
         out
     }
 
+    /// O(1) membership check.
     pub fn is_device(&self, node_id: &str) -> bool {
-        self.devices()
-            .iter()
-            .any(|d| d.node_id.eq_ignore_ascii_case(node_id))
+        let node_id = node_id.to_ascii_lowercase();
+        is_lower_hex_id(&node_id)
+            && matches!(self.doc.get_map(DEVICES).get(&node_id), Some(ValueOrContainer::Container(c)) if c.is_map())
+    }
+
+    /// Every key in the raw `items` map, well-formed or not.
+    pub fn raw_item_ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        self.items().for_each(|key, _| ids.push(key.to_owned()));
+        ids
     }
 
     /// Every item id the document marks as burned, read from the raw CRDT: all keys of the
@@ -575,6 +617,51 @@ mod tests {
         let updates = a.updates_since(&b.version_vector())?;
         assert!(b.apply_updates(&updates)?);
         assert!(!b.apply_updates(&updates)?);
+        Ok(())
+    }
+
+    #[test]
+    fn poisoned_device_slot_is_replaced_and_case_variants_ignored() -> Result<()> {
+        let honest = ScripDoc::new();
+        let rogue = ScripDoc::new();
+        let id = hex::encode([0xAB; 32]);
+        // The rogue writes a scalar where the device map belongs, plus an uppercase variant.
+        rogue.doc.get_map(DEVICES).insert(&id, 7).map_err(crdt)?;
+        rogue
+            .doc
+            .get_map(DEVICES)
+            .insert(&id.to_ascii_uppercase(), LoroValue::Null)
+            .map_err(crdt)?;
+        rogue.doc.commit();
+        sync(&rogue, &honest)?;
+        assert!(!honest.is_device(&id));
+        honest.add_device(&id.to_ascii_uppercase(), "me", NOW)?;
+        assert!(honest.is_device(&id));
+        assert_eq!(honest.devices().len(), 1);
+        assert_eq!(honest.devices()[0].node_id, id);
+        Ok(())
+    }
+
+    #[test]
+    fn long_device_names_are_cut_on_a_char_boundary() -> Result<()> {
+        let doc = ScripDoc::new();
+        let id = hex::encode([1; 32]);
+        doc.add_device(&id, &"é".repeat(100), NOW)?;
+        let name = &doc.devices()[0].name;
+        assert!(name.len() <= MAX_DEVICE_NAME && name.chars().all(|c| c == 'é'));
+        Ok(())
+    }
+
+    #[test]
+    fn causally_incomplete_updates_are_rejected() -> Result<()> {
+        let source = ScripDoc::new();
+        source.set_scratchpad("one")?;
+        let after_first = source.version_vector();
+        source.set_scratchpad("one two")?;
+        // Only the second change, without the first it depends on.
+        let gap = source.updates_since(&after_first)?;
+        let fresh = ScripDoc::new();
+        assert!(fresh.apply_updates_tracking_burns(&gap).is_err());
         Ok(())
     }
 }

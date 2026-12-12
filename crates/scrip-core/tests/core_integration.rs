@@ -10,6 +10,17 @@ use scrip_core::{
 };
 
 const NOW: i64 = 1_800_000_000_000;
+
+/// `export_content` without a byte budget, for tests.
+trait ExportAll {
+    fn export_all(&self, ids: &[String], now: i64) -> Result<Vec<(String, ContentRecord)>>;
+}
+
+impl ExportAll for Engine {
+    fn export_all(&self, ids: &[String], now: i64) -> Result<Vec<(String, ContentRecord)>> {
+        self.export_content(ids, now, usize::MAX)
+    }
+}
 const WEEK: i64 = 7 * 24 * 60 * 60 * 1000;
 
 #[test]
@@ -27,9 +38,9 @@ fn sync(a: &mut Engine, b: &mut Engine, now: i64) -> Result<()> {
     b.apply_remote(&to_b, now)?;
     a.apply_remote(&to_a, now)?;
     let want_b = b.missing_content(now)?;
-    b.import_content(a.export_content(&want_b, now)?, now)?;
+    b.import_content(a.export_all(&want_b, now)?, now)?;
     let want_a = a.missing_content(now)?;
-    a.import_content(b.export_content(&want_a, now)?, now)?;
+    a.import_content(b.export_all(&want_a, now)?, now)?;
     Ok(())
 }
 
@@ -168,7 +179,7 @@ fn burned_content_is_purged_from_history_disk_and_new_peers() -> Result<()> {
     sync(&mut a, &mut late, NOW + 2)?;
     assert_eq!(late.item(&item.id)?.status, ItemStatus::Burned);
     assert!(
-        late.export_content(std::slice::from_ref(&item.id), NOW + 2)?
+        late.export_all(std::slice::from_ref(&item.id), NOW + 2)?
             .is_empty()
     );
 
@@ -216,7 +227,7 @@ fn forged_or_unsolicited_content_is_rejected() -> Result<()> {
     );
     assert_eq!(b.item(&link.id)?.content, None);
 
-    assert_eq!(b.import_content(a.export_content(&wanted, NOW)?, NOW)?, 1);
+    assert_eq!(b.import_content(a.export_all(&wanted, NOW)?, NOW)?, 1);
     assert_eq!(text_of(&b.item(&link.id)?), Some("https://ok.example/"));
     Ok(())
 }
@@ -234,7 +245,7 @@ fn aliased_item_cannot_revive_burned_content() -> Result<()> {
         NOW,
     )?;
     sync(&mut victim, &mut rogue, NOW)?;
-    let stolen = rogue.export_content(std::slice::from_ref(&secret.id), NOW)?;
+    let stolen = rogue.export_all(std::slice::from_ref(&secret.id), NOW)?;
     assert_eq!(stolen.len(), 1);
 
     victim.burn(&secret.id)?;
@@ -252,7 +263,7 @@ fn aliased_item_cannot_revive_burned_content() -> Result<()> {
     assert_eq!(text_of(&victim.item(&alias.id)?), Some("decoy"));
     assert!(
         victim
-            .export_content(std::slice::from_ref(&secret.id), NOW + 3)?
+            .export_all(std::slice::from_ref(&secret.id), NOW + 3)?
             .is_empty()
     );
     Ok(())
@@ -333,7 +344,7 @@ fn burn_hidden_behind_a_malformed_item_still_purges() -> Result<()> {
     honest.apply_remote(&rogue.updates_since(&honest.version_vector())?, NOW + 1)?;
     assert!(
         honest
-            .export_content(std::slice::from_ref(&item.id), NOW + 1)?
+            .export_all(std::slice::from_ref(&item.id), NOW + 1)?
             .is_empty()
     );
     assert!(honest.missing_content(NOW + 1)?.is_empty());
@@ -496,7 +507,7 @@ fn expired_and_purged_content_is_never_refetched() -> Result<()> {
     assert!(b.missing_content(after_expiry)?.is_empty());
     assert_eq!(
         b.import_content(
-            a.export_content(std::slice::from_ref(&item.id), after_expiry)?,
+            a.export_all(std::slice::from_ref(&item.id), after_expiry)?,
             after_expiry
         )?,
         0
@@ -519,11 +530,68 @@ fn import_never_overwrites_stored_content_and_export_dedupes() -> Result<()> {
         NOW,
     )?;
     sync(&mut a, &mut b, NOW)?;
-    let records = a.export_content(&[item.id.clone(), item.id.clone(), item.id.clone()], NOW)?;
+    let records = a.export_all(&[item.id.clone(), item.id.clone(), item.id.clone()], NOW)?;
     assert_eq!(records.len(), 1);
     assert_eq!(b.import_content(records, NOW)?, 0, "already stored");
     let feed = b.feed(NOW, None, 10, 0)?;
     assert_eq!(text_of(&feed[0]), Some("original"));
     assert_eq!(text_of(&b.item(&item.id)?), Some("original"));
+    Ok(())
+}
+
+#[test]
+fn unfulfilled_content_requests_move_to_the_back() -> Result<()> {
+    let mut a = Engine::in_memory("a")?;
+    let mut b = Engine::in_memory("b")?;
+    let old = a.add(NewItem::Text { text: "old".into() }, NOW)?;
+    let new = a.add(NewItem::Text { text: "new".into() }, NOW + 1_000)?;
+    b.apply_remote(&a.updates_since(&b.version_vector())?, NOW + 2_000)?;
+    assert_eq!(
+        b.missing_content(NOW + 2_000)?,
+        [new.id.clone(), old.id.clone()]
+    );
+    b.note_unfulfilled(std::slice::from_ref(&new.id));
+    assert_eq!(b.missing_content(NOW + 2_000)?, [old.id, new.id]);
+    Ok(())
+}
+
+#[test]
+fn export_respects_the_byte_budget() -> Result<()> {
+    let mut a = Engine::in_memory("a")?;
+    let x = a.add(
+        NewItem::Text {
+            text: "x".repeat(1_000),
+        },
+        NOW,
+    )?;
+    let y = a.add(
+        NewItem::Text {
+            text: "y".repeat(1_000),
+        },
+        NOW,
+    )?;
+    let ids = [x.id, y.id];
+    assert_eq!(a.export_content(&ids, NOW, usize::MAX)?.len(), 2);
+    assert_eq!(a.export_content(&ids, NOW, 1_500)?.len(), 1);
+    assert!(a.export_content(&ids, NOW, 10)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn purged_items_leave_the_feed_and_cannot_be_pinned() -> Result<()> {
+    let mut e = Engine::in_memory("dev")?;
+    let item = e.add(
+        NewItem::Text {
+            text: "gone soon".into(),
+        },
+        NOW,
+    )?;
+    let after_grace = NOW + WEEK + GC_GRACE_MS + 1;
+    assert_eq!(e.collect_garbage(after_grace)?, 1);
+    assert!(e.set_pinned(&item.id, true).is_err());
+    assert!(
+        e.feed(NOW, None, 10, 0)?.is_empty(),
+        "no contentless ghost card, even if the clock steps back"
+    );
     Ok(())
 }

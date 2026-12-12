@@ -153,3 +153,26 @@ async fn burns_propagate_and_purge_over_the_network() -> Result<()> {
     assert_eq!(text(&b, &secret.id).await?, None);
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn joins_are_refused_when_paired_self_or_uninvited() -> Result<()> {
+    let a = peer("a").await?;
+    let b = peer("b").await?;
+    let c = peer("c").await?;
+    b.node.join(&a.node.invite()?).await?;
+    let a_secret = mesh_secret(&a).await?;
+
+    // Already paired: b cannot be pulled into c's mesh.
+    assert!(b.node.join(&c.node.invite()?).await.is_err());
+    assert_eq!(mesh_secret(&b).await?, a_secret);
+    // Self-join is refused.
+    assert!(c.node.join(&c.node.invite()?).await.is_err());
+
+    // A forged ticket for a node with no open invite is refused before any token check.
+    let mut forged = a.node.invite()?;
+    let d = peer("d").await?;
+    forged.token = [0x42; 16];
+    assert!(d.node.join(&forged).await.is_err());
+    assert_ne!(mesh_secret(&d).await?, a_secret);
+    Ok(())
+}

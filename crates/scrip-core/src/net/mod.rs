@@ -26,15 +26,18 @@ mod wire;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+
 use std::time::Duration;
+use tokio::sync::Semaphore;
 
 use iroh::endpoint::{Connection, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
-use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr};
-use scrip_proto::frames::{MAX_WANT_IDS, PairFrame, SyncFrame};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
+use scrip_proto::frames::{MAX_SYNC_CONTENT, MAX_WANT_IDS, PairFrame, SyncFrame};
 use scrip_proto::ticket::PairingTicket;
 use scrip_proto::{MeshSecret, SCRIP_PAIR_ALPN, SCRIP_SYNC_ALPN};
 
+use crate::doc::clamp_device_name;
 use crate::engine::{Engine, now_ms};
 use crate::error::{CoreError, Result};
 use wire::{FrameReader, FrameWriter, content_from_wire, content_to_wire};
@@ -42,6 +45,9 @@ use wire::{FrameReader, FrameWriter, content_from_wire, content_to_wire};
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 pub const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
+/// Concurrent inbound connections served per ALPN; extra ones are closed immediately.
+const MAX_INBOUND_SYNC: usize = 8;
+const MAX_INBOUND_PAIR: usize = 4;
 
 pub type SharedEngine = Arc<Mutex<Engine>>;
 
@@ -97,7 +103,8 @@ pub struct MeshNode {
 }
 
 impl MeshNode {
-    pub async fn spawn(engine: SharedEngine, config: NetConfig) -> Result<Self> {
+    pub async fn spawn(engine: SharedEngine, mut config: NetConfig) -> Result<Self> {
+        config.device_name = clamp_device_name(&config.device_name).to_owned();
         let secret = with_engine(&engine, Engine::node_secret).await?;
         let mut builder =
             Endpoint::builder(presets::Minimal).secret_key(SecretKey::from_bytes(&secret));
@@ -128,6 +135,7 @@ impl MeshNode {
                 SCRIP_SYNC_ALPN,
                 SyncHandler {
                     engine: engine.clone(),
+                    slots: Arc::new(Semaphore::new(MAX_INBOUND_SYNC)),
                 },
             )
             .accept(
@@ -136,6 +144,7 @@ impl MeshNode {
                     engine: engine.clone(),
                     invites: invites.clone(),
                     name: config.device_name.clone(),
+                    slots: Arc::new(Semaphore::new(MAX_INBOUND_PAIR)),
                 },
             )
             .spawn();
@@ -161,16 +170,19 @@ impl MeshNode {
         addr
     }
 
-    /// Mints a single-use invite valid for [`scrip_proto::ticket::TICKET_TTL_SECS`].
+    /// Mints a single-use invite valid for [`scrip_proto::ticket::TICKET_TTL_SECS`]. It carries
+    /// this device's direct addresses and, when relays are enabled, its home relay, so pairing
+    /// also works across NATs.
     pub fn invite(&self) -> Result<PairingTicket> {
-        let addrs: Vec<String> = self
-            .addr()
+        let addr = self.addr();
+        let addrs: Vec<String> = addr
             .ip_addrs()
             .filter(|a| !a.ip().is_unspecified())
             .map(ToString::to_string)
             .take(scrip_proto::ticket::MAX_DIRECT_ADDRS)
             .collect();
-        let ticket = PairingTicket::new(*self.id().as_bytes(), now_secs(), addrs, None)?;
+        let relay = addr.relay_urls().next().map(ToString::to_string);
+        let ticket = PairingTicket::new(*self.id().as_bytes(), now_secs(), addrs, relay)?;
         let mut invites = self
             .invites
             .lock()
@@ -181,11 +193,23 @@ impl MeshNode {
         Ok(ticket)
     }
 
-    /// Joins the mesh behind `ticket`: proves the token, adopts the mesh secret, records the
-    /// inviter as a member, and runs a first full sync.
+    /// Joins the mesh behind `ticket`: proves the token, then atomically adopts the mesh secret
+    /// and records the inviter, then runs a first full sync. Refused for this device's own
+    /// invite and when this device is already paired. If only the first sync fails, membership
+    /// is already committed and a later [`MeshNode::sync_with`] completes it.
     pub async fn join(&self, ticket: &PairingTicket) -> Result<SyncReport> {
         if ticket.is_expired(now_secs()) {
             return Err(CoreError::Invalid("invite has expired".into()));
+        }
+        if ticket.node_id == *self.id().as_bytes() {
+            return Err(CoreError::Invalid(
+                "cannot join this device's own invite".into(),
+            ));
+        }
+        if with_engine(&self.engine, |e| Ok(e.is_paired())).await? {
+            return Err(CoreError::Invalid(
+                "this device is already paired; reset it before joining another mesh".into(),
+            ));
         }
         let inviter = iroh::PublicKey::from_bytes(&ticket.node_id).map_err(net)?;
         let mut addr = EndpointAddr::new(inviter);
@@ -196,14 +220,20 @@ impl MeshNode {
         {
             addr = addr.with_ip_addr(a);
         }
+        if let Some(relay) = ticket
+            .relay_url
+            .as_deref()
+            .and_then(|u| u.parse::<RelayUrl>().ok())
+        {
+            addr = addr.with_relay_url(relay);
+        }
         let (secret, inviter_name) =
             tokio::time::timeout(PAIR_TIMEOUT, self.pair_exchange(&addr, ticket.token))
                 .await
                 .map_err(|_| CoreError::Net("pairing timed out".into()))??;
         let inviter_hex = hex::encode(ticket.node_id);
         with_engine(&self.engine, move |e| {
-            e.adopt_mesh_secret(&secret)?;
-            e.add_device(&inviter_hex, &inviter_name, now_ms())
+            e.join_mesh(&secret, &inviter_hex, &inviter_name, now_ms())
         })
         .await?;
         self.sync_with(addr).await
@@ -227,10 +257,10 @@ impl MeshNode {
             device_name: self.config.device_name.clone(),
         })
         .await?;
-        let reply = rx.recv_pair().await?;
+        let reply = rx.recv_pair().await;
         tx.finish();
         conn.close(0u32.into(), b"paired");
-        match reply {
+        match reply? {
             PairFrame::Accept {
                 mesh_secret,
                 inviter_name,
@@ -289,15 +319,14 @@ async fn initiate_sync(
 
     let for_them = with_engine(engine, move |e| e.updates_since(&their_vv)).await?;
     tx.send_updates(&for_them).await?;
-    let mut want = with_engine(engine, |e| e.missing_content(now_ms())).await?;
-    want.truncate(MAX_WANT_IDS);
+    let want = wanted(engine).await?;
     tx.send(&SyncFrame::Want {
         item_ids: want.clone(),
     })
     .await?;
 
     let records = rx.recv_content(&want).await?;
-    report.content_received = import_content(engine, records).await?;
+    report.content_received = import_content(engine, &want, records).await?;
     let their_want = rx.recv_want().await?;
     report.content_sent = send_content(engine, &mut tx, their_want).await?;
     tx.send(&SyncFrame::Bye).await?;
@@ -324,19 +353,25 @@ async fn respond_sync(
     report.crdt_changed = apply_updates(engine, updates).await?;
     let their_want = rx.recv_want().await?;
     report.content_sent = send_content(engine, &mut tx, their_want).await?;
-    let mut want = with_engine(engine, |e| e.missing_content(now_ms())).await?;
-    want.truncate(MAX_WANT_IDS);
+    let want = wanted(engine).await?;
     tx.send(&SyncFrame::Want {
         item_ids: want.clone(),
     })
     .await?;
 
     let records = rx.recv_content(&want).await?;
-    report.content_received = import_content(engine, records).await?;
+    report.content_received = import_content(engine, &want, records).await?;
     rx.recv_bye().await?;
     tx.send(&SyncFrame::Bye).await?;
     tx.finish();
     Ok(report)
+}
+
+/// The ids to ask the peer for, capped at what the peer will accept.
+async fn wanted(engine: &SharedEngine) -> Result<Vec<String>> {
+    let mut want = with_engine(engine, |e| e.missing_content(now_ms())).await?;
+    want.truncate(MAX_WANT_IDS);
+    Ok(want)
 }
 
 async fn apply_updates(engine: &SharedEngine, updates: Vec<u8>) -> Result<bool> {
@@ -346,15 +381,30 @@ async fn apply_updates(engine: &SharedEngine, updates: Vec<u8>) -> Result<bool> 
     with_engine(engine, move |e| e.apply_remote(&updates, now_ms())).await
 }
 
+/// Imports what arrived and records which requested ids did not, so later syncs ask for
+/// other items first.
 async fn import_content(
     engine: &SharedEngine,
+    requested: &[String],
     records: Vec<scrip_proto::frames::ContentWire>,
 ) -> Result<usize> {
+    let received: std::collections::HashSet<String> =
+        records.iter().map(|r| r.item_id.clone()).collect();
+    let unfulfilled: Vec<String> = requested
+        .iter()
+        .filter(|id| !received.contains(*id))
+        .cloned()
+        .collect();
     let records: Vec<_> = records.into_iter().filter_map(content_from_wire).collect();
-    if records.is_empty() {
-        return Ok(0);
-    }
-    with_engine(engine, move |e| e.import_content(records, now_ms())).await
+    with_engine(engine, move |e| {
+        e.note_unfulfilled(&unfulfilled);
+        if records.is_empty() {
+            Ok(0)
+        } else {
+            e.import_content(records, now_ms())
+        }
+    })
+    .await
 }
 
 async fn send_content(
@@ -363,42 +413,65 @@ async fn send_content(
     mut ids: Vec<String>,
 ) -> Result<usize> {
     ids.truncate(MAX_WANT_IDS);
-    let records = with_engine(engine, move |e| e.export_content(&ids, now_ms())).await?;
+    let records = with_engine(engine, move |e| {
+        e.export_content(&ids, now_ms(), MAX_SYNC_CONTENT)
+    })
+    .await?;
     let wire: Vec<_> = records
-        .iter()
-        .filter_map(|(id, rec)| content_to_wire(id, rec))
+        .into_iter()
+        .filter_map(|(id, rec)| content_to_wire(&id, &rec))
         .collect();
     tx.send_content(wire).await
+}
+
+/// Closes a connection that misbehaved or was refused, without waiting on the peer.
+fn refuse(connection: &Connection, reason: &[u8]) {
+    connection.close(1u32.into(), reason);
 }
 
 #[derive(Debug, Clone)]
 struct SyncHandler {
     engine: SharedEngine,
+    slots: Arc<Semaphore>,
 }
 
 impl ProtocolHandler for SyncHandler {
     async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
+        let Ok(_slot) = self.slots.clone().try_acquire_owned() else {
+            refuse(&connection, b"busy");
+            return Err(AcceptError::from_err(CoreError::Net(
+                "too many inbound syncs".into(),
+            )));
+        };
         let peer = hex::encode(connection.remote_id().as_bytes());
-        let member = with_engine(&self.engine, move |e| Ok(e.is_device(&peer)))
-            .await
-            .map_err(AcceptError::from_err)?;
-        if !member {
-            connection.close(1u32.into(), b"not a mesh member");
-            return Err(AcceptError::from_err(CoreError::NotAMember(hex::encode(
-                connection.remote_id().as_bytes(),
-            ))));
-        }
-        let (send, recv) = connection.accept_bi().await?;
-        tokio::time::timeout(
-            SYNC_TIMEOUT,
-            respond_sync(&self.engine, FrameWriter(send), FrameReader(recv)),
-        )
+        let member = with_engine(&self.engine, {
+            let peer = peer.clone();
+            move |e| Ok(e.is_device(&peer))
+        })
         .await
-        .map_err(AcceptError::from_err)?
         .map_err(AcceptError::from_err)?;
-        // Let the peer read our last frame, but never wait on it forever.
-        let _ = tokio::time::timeout(CLOSE_GRACE, connection.closed()).await;
-        Ok(())
+        if !member {
+            refuse(&connection, b"not a mesh member");
+            return Err(AcceptError::from_err(CoreError::NotAMember(peer)));
+        }
+        let outcome = tokio::time::timeout(SYNC_TIMEOUT, async {
+            let (send, recv) = connection.accept_bi().await.map_err(net)?;
+            respond_sync(&self.engine, FrameWriter(send), FrameReader(recv)).await
+        })
+        .await
+        .map_err(|_| CoreError::Net("sync timed out".into()))
+        .and_then(|r| r);
+        match outcome {
+            Ok(_) => {
+                // Let the peer read our last frame, but never wait on it forever.
+                let _ = tokio::time::timeout(CLOSE_GRACE, connection.closed()).await;
+                Ok(())
+            }
+            Err(e) => {
+                refuse(&connection, b"sync failed");
+                Err(AcceptError::from_err(e))
+            }
+        }
     }
 }
 
@@ -407,9 +480,17 @@ struct PairHandler {
     engine: SharedEngine,
     invites: Invites,
     name: String,
+    slots: Arc<Semaphore>,
 }
 
 impl PairHandler {
+    fn has_open_invite(&self) -> bool {
+        let now = now_secs();
+        self.invites
+            .lock()
+            .is_ok_and(|i| i.iter().any(|t| !t.is_expired(now)))
+    }
+
     /// Consumes the invite matching `token` if it is still valid.
     fn redeem(&self, token: &[u8; 16]) -> bool {
         let Ok(mut invites) = self.invites.lock() else {
@@ -425,10 +506,23 @@ impl PairHandler {
 
 impl ProtocolHandler for PairHandler {
     async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
+        // Without an outstanding invite there is nothing to pair with: refuse before reading.
+        if !self.has_open_invite() {
+            refuse(&connection, b"no open invite");
+            return Err(AcceptError::from_err(CoreError::Invalid(
+                "pairing refused".into(),
+            )));
+        }
+        let Ok(_slot) = self.slots.clone().try_acquire_owned() else {
+            refuse(&connection, b"busy");
+            return Err(AcceptError::from_err(CoreError::Invalid(
+                "pairing refused".into(),
+            )));
+        };
         let joiner = hex::encode(connection.remote_id().as_bytes());
-        let (send, recv) = connection.accept_bi().await?;
-        let (mut tx, mut rx) = (FrameWriter(send), FrameReader(recv));
         let outcome = tokio::time::timeout(PAIR_TIMEOUT, async {
+            let (send, recv) = connection.accept_bi().await.map_err(net)?;
+            let (mut tx, mut rx) = (FrameWriter(send), FrameReader(recv));
             let PairFrame::Request { token, device_name } = rx.recv_pair().await? else {
                 return Err(CoreError::Net("unexpected pairing frame".into()));
             };
@@ -437,7 +531,8 @@ impl ProtocolHandler for PairHandler {
                     reason: "invalid or expired invite".into(),
                 })
                 .await?;
-                return Err(CoreError::Invalid("invalid or expired invite".into()));
+                tx.finish();
+                return Ok(false);
             }
             let secret = with_engine(&self.engine, move |e| {
                 e.add_device(&joiner, &device_name, now_ms())?;
@@ -450,14 +545,27 @@ impl ProtocolHandler for PairHandler {
             })
             .await?;
             tx.finish();
-            Ok(())
+            Ok(true)
         })
-        .await;
-        let result = outcome
-            .map_err(AcceptError::from_err)?
-            .map_err(AcceptError::from_err);
-        // Let the peer read our last frame, but never wait on it forever.
-        let _ = tokio::time::timeout(CLOSE_GRACE, connection.closed()).await;
-        result
+        .await
+        .map_err(|_| CoreError::Net("pairing timed out".into()))
+        .and_then(|r| r);
+        match outcome {
+            // A reply was sent: give the joiner a moment to read it.
+            Ok(accepted) => {
+                let _ = tokio::time::timeout(CLOSE_GRACE, connection.closed()).await;
+                if accepted {
+                    Ok(())
+                } else {
+                    Err(AcceptError::from_err(CoreError::Invalid(
+                        "pairing refused".into(),
+                    )))
+                }
+            }
+            Err(e) => {
+                refuse(&connection, b"pairing failed");
+                Err(AcceptError::from_err(e))
+            }
+        }
     }
 }

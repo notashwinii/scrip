@@ -45,6 +45,8 @@ pub struct Engine {
     burned: HashSet<String>,
     /// Mirror of the `purged` table (content garbage-collected here).
     purged: HashSet<String>,
+    /// Per item: how many syncs asked for its content without receiving it (in memory only).
+    fetch_misses: HashMap<String, u32>,
 }
 
 /// Content and bookkeeping changes saved atomically with a snapshot.
@@ -54,6 +56,7 @@ struct Changes<'a> {
     delete: &'a [String],
     burned: &'a [String],
     purged: &'a [String],
+    meta: &'a [(&'a str, &'a [u8])],
 }
 
 impl std::fmt::Debug for Engine {
@@ -90,6 +93,7 @@ impl Engine {
             author,
             burned,
             purged,
+            fetch_misses: HashMap::new(),
         })
     }
 
@@ -149,10 +153,11 @@ impl Engine {
         let view = if rebuild_view {
             // Burned items can never be shown again, so they are left out of the view entirely.
             let mut items = Vec::new();
+            // Purged items have no content and never will again, so they are left out too.
             for meta in self
                 .metas()
                 .into_iter()
-                .filter(|m| m.status == ItemStatus::Active)
+                .filter(|m| m.status == ItemStatus::Active && !self.purged.contains(&m.id))
             {
                 let content = self.stored_content(&meta.id, changes.put)?;
                 items.push(Item::from_parts(&meta, content));
@@ -167,6 +172,7 @@ impl Engine {
             delete_content: changes.delete,
             burned: changes.burned,
             purged: changes.purged,
+            meta: changes.meta,
             now_ms,
         };
         self.db.save(&snapshot, &set)?;
@@ -200,8 +206,10 @@ impl Engine {
     }
 
     pub fn set_pinned(&mut self, id: &str, pinned: bool) -> Result<()> {
-        if self.burned.contains(id) {
-            return Err(CoreError::Invalid("cannot pin a burned item".into()));
+        if self.burned.contains(id) || self.purged.contains(id) {
+            return Err(CoreError::Invalid(
+                "cannot pin an item whose content is gone".into(),
+            ));
         }
         self.doc.set_pinned(id, pinned)?;
         self.persist(now_ms(), true, &Changes::default())
@@ -225,7 +233,8 @@ impl Engine {
     }
 
     pub fn item(&self, id: &str) -> Result<Item> {
-        let meta = self.effective(self.doc.item(id)?);
+        let mut meta = self.effective(self.doc.item(id)?);
+        meta.expires_at_ms = Self::clamped_expiry(&meta, &self.db.first_seen()?, now_ms());
         let content = if meta.status == ItemStatus::Burned {
             None
         } else {
@@ -267,9 +276,36 @@ impl Engine {
             .map(MeshSecret::from_bytes)
     }
 
-    /// Adopts the inviter's mesh secret after a successful pairing.
-    pub fn adopt_mesh_secret(&mut self, secret: &MeshSecret) -> Result<()> {
-        self.db.meta_put(MESH_SECRET_KEY, secret.as_bytes())
+    /// Whether this device already belongs to a mesh with other devices.
+    pub fn is_paired(&self) -> bool {
+        self.doc.devices().len() > 1
+    }
+
+    /// Joins the inviter's mesh: adopts its secret and records it as a member, atomically.
+    /// Refused if this device is already paired (switching meshes would merge two meshes'
+    /// data and membership; that requires an explicit reset).
+    pub fn join_mesh(
+        &mut self,
+        secret: &MeshSecret,
+        inviter_id: &str,
+        inviter_name: &str,
+        now_ms: i64,
+    ) -> Result<()> {
+        if self.is_paired() {
+            return Err(CoreError::Invalid(
+                "this device is already paired; reset it before joining another mesh".into(),
+            ));
+        }
+        self.doc.add_device(inviter_id, inviter_name, now_ms)?;
+        let meta = [(MESH_SECRET_KEY, secret.as_bytes().as_slice())];
+        self.persist(
+            now_ms,
+            false,
+            &Changes {
+                meta: &meta,
+                ..Changes::default()
+            },
+        )
     }
 
     fn secret_or_generate(&mut self, key: &str) -> Result<[u8; 32]> {
@@ -329,7 +365,7 @@ impl Engine {
         let mut newly_burned: Vec<String> = burned_in_batch
             .into_iter()
             .chain(self.doc.burned_ids_raw())
-            .filter(|id| !self.burned.contains(id))
+            .filter(|id| uuid::Uuid::parse_str(id).is_ok() && !self.burned.contains(id))
             .collect();
         newly_burned.sort();
         newly_burned.dedup();
@@ -382,34 +418,66 @@ impl Engine {
             .collect())
     }
 
-    /// Item ids this device should fetch content for: visible items only (never expired ones).
+    /// Item ids this device should fetch content for: visible items only (never expired ones),
+    /// newest first by the same clamped sort time the feed uses, with ids that recent syncs
+    /// failed to obtain moved to the back so unfillable ids cannot starve the rest.
     pub fn missing_content(&self, now_ms: i64) -> Result<Vec<String>> {
         let stored = self.db.content_ids()?;
-        let mut missing: Vec<String> = self
+        let first_seen = self.db.first_seen()?;
+        let mut missing: Vec<(u32, i64, String)> = self
             .live_items(now_ms, 0)?
-            .into_keys()
-            .filter(|id| !stored.contains(id))
+            .into_values()
+            .filter(|m| !stored.contains(&m.id))
+            .map(|m| {
+                let seen = first_seen.get(&m.id).copied().unwrap_or(now_ms);
+                let sort = m.created_at_ms.min(seen.saturating_add(MAX_CLOCK_SKEW_MS));
+                (
+                    self.fetch_misses.get(&m.id).copied().unwrap_or(0),
+                    sort,
+                    m.id,
+                )
+            })
             .collect();
-        missing.sort();
-        Ok(missing)
+        missing.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+        Ok(missing.into_iter().map(|(_, _, id)| id).collect())
     }
 
-    /// Content a peer asked for, while this device still retains it (TTL + grace). Burned,
-    /// purged, unknown, and duplicate ids are skipped.
+    /// Records that a sync asked for these ids and did not receive them.
+    pub fn note_unfulfilled(&mut self, ids: &[String]) {
+        for id in ids {
+            *self.fetch_misses.entry(id.clone()).or_default() += 1;
+        }
+    }
+
+    /// Content a peer asked for, while this device still retains it (TTL + grace), stopping
+    /// before the serialized total would exceed `budget_bytes`. Burned, purged, unknown, and
+    /// duplicate ids are skipped.
     pub fn export_content(
         &self,
         ids: &[String],
         now_ms: i64,
+        budget_bytes: usize,
     ) -> Result<Vec<(String, ContentRecord)>> {
         let retained = self.live_items(now_ms, GC_GRACE_MS)?;
-        let unique: HashSet<&String> = ids.iter().filter(|id| retained.contains_key(*id)).collect();
+        let mut seen: HashSet<&String> = HashSet::new();
         let mut out = Vec::new();
-        for id in unique {
-            if let Some(rec) = self.db.content(id)? {
-                out.push((id.clone(), rec));
+        let mut used = 0usize;
+        for id in ids {
+            if !retained.contains_key(id) || !seen.insert(id) {
+                continue;
             }
+            let Some(rec) = self.db.content(id)? else {
+                continue;
+            };
+            let size = id.len()
+                + rec.salt.len()
+                + serde_json::to_vec(&rec.content).map_or(usize::MAX, |b| b.len());
+            if used.saturating_add(size) > budget_bytes {
+                break;
+            }
+            used += size;
+            out.push((id.clone(), rec));
         }
-        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
     }
 
@@ -431,6 +499,9 @@ impl Engine {
             if valid && have.insert(id.clone()) {
                 accepted.push((id, rec));
             }
+        }
+        for (id, _) in &accepted {
+            self.fetch_misses.remove(id);
         }
         if !accepted.is_empty() {
             self.persist(
@@ -464,11 +535,13 @@ impl Engine {
             };
             self.persist(now_ms, true, &changes)?;
         }
+        // Keep first-seen times for every item still in the document, even malformed ones, so
+        // temporarily corrupting an item cannot reset its clock.
         let live: HashSet<String> = self
-            .metas()
+            .doc
+            .raw_item_ids()
             .into_iter()
-            .filter(|m| m.status == ItemStatus::Active)
-            .map(|m| m.id)
+            .filter(|id| !self.burned.contains(id))
             .collect();
         self.db.prune_seen(&live)?;
         Ok(stale.len())

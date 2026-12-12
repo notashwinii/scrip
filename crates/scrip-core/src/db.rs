@@ -80,6 +80,8 @@ pub struct SaveSet<'a> {
     pub burned: &'a [String],
     /// Item ids whose content was garbage-collected; recorded forever.
     pub purged: &'a [String],
+    /// Local-only `meta` values written in the same transaction (e.g. a newly adopted secret).
+    pub meta: &'a [(&'a str, &'a [u8])],
     /// Recorded as the first-seen time of items new to this device.
     pub now_ms: i64,
 }
@@ -254,6 +256,13 @@ impl Db {
             tx.execute(
                 "INSERT OR IGNORE INTO burned (item_id) VALUES (?1)",
                 [item_id],
+            )?;
+        }
+        for (key, value) in set.meta {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![key, value],
             )?;
         }
         for item_id in set.purged {

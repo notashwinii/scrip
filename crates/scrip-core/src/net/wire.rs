@@ -4,13 +4,20 @@ use std::collections::HashSet;
 
 use iroh::endpoint::{RecvStream, SendStream};
 use scrip_proto::frames::{
-    ContentWire, MAX_SYNC_CONTENT, MAX_SYNC_UPDATES, MAX_WANT_IDS, PairFrame, SYNC_CHUNK,
-    SyncFrame, decode_frame, decode_pair_frame, encode_frame, frame_len,
+    ContentWire, MAX_FRAME_LEN, MAX_SYNC_CONTENT, MAX_SYNC_UPDATES, MAX_WANT_IDS, PairFrame,
+    SYNC_CHUNK, SyncFrame, decode_frame, decode_pair_frame, encode_frame, frame_len,
 };
 use serde::Serialize;
 
 use crate::error::{CoreError, Result};
 use crate::model::{ContentRecord, ItemContent, MAX_CONTENT_RECORD};
+
+/// Bytes read per step while filling a frame body.
+const READ_STEP: usize = 64 * 1024;
+/// Pairing frames are tiny (a token, a name, or a secret); anything larger is hostile.
+const MAX_PAIR_FRAME: usize = 256;
+/// Most chunks one chunked message may use (honest peers stay far below this).
+const MAX_CHUNKS: usize = 1024;
 
 fn net<E: std::fmt::Display>(e: E) -> CoreError {
     CoreError::Net(e.to_string())
@@ -90,21 +97,34 @@ impl FrameWriter {
 pub struct FrameReader(pub RecvStream);
 
 impl FrameReader {
-    async fn read_body(&mut self) -> Result<Vec<u8>> {
+    /// Reads one frame body of at most `max` bytes. Memory grows only as bytes actually
+    /// arrive, so a peer cannot make us allocate a large buffer by announcing a large length.
+    async fn read_body(&mut self, max: usize) -> Result<Vec<u8>> {
         let mut header = [0u8; 4];
         self.0.read_exact(&mut header).await.map_err(net)?;
-        let mut body = vec![0u8; frame_len(header)?];
-        self.0.read_exact(&mut body).await.map_err(net)?;
+        let len = frame_len(header)?;
+        if len > max {
+            return Err(CoreError::Net(format!(
+                "frame of {len} bytes exceeds {max}"
+            )));
+        }
+        let mut body = Vec::with_capacity(len.min(READ_STEP));
+        let mut chunk = vec![0u8; READ_STEP.min(len)];
+        while body.len() < len {
+            let want = (len - body.len()).min(READ_STEP);
+            self.0.read_exact(&mut chunk[..want]).await.map_err(net)?;
+            body.extend_from_slice(&chunk[..want]);
+        }
         Ok(body)
     }
 
     async fn recv(&mut self) -> Result<SyncFrame> {
-        let body = self.read_body().await?;
+        let body = self.read_body(MAX_FRAME_LEN).await?;
         decode_frame(&body).map_err(Into::into)
     }
 
     pub async fn recv_pair(&mut self) -> Result<PairFrame> {
-        let body = self.read_body().await?;
+        let body = self.read_body(MAX_PAIR_FRAME).await?;
         decode_pair_frame(&body).map_err(Into::into)
     }
 
@@ -117,9 +137,14 @@ impl FrameReader {
 
     pub async fn recv_updates(&mut self) -> Result<Vec<u8>> {
         let mut all = Vec::new();
+        let mut chunks = 0usize;
         loop {
             match self.recv().await? {
                 SyncFrame::Updates { data, more } => {
+                    chunks += 1;
+                    if (more && data.is_empty()) || chunks > MAX_CHUNKS {
+                        return Err(CoreError::Net("malformed update stream".into()));
+                    }
                     if all.len() + data.len() > MAX_SYNC_UPDATES {
                         return Err(CoreError::Net("sync updates exceed limit".into()));
                     }
@@ -148,9 +173,14 @@ impl FrameReader {
         let mut outstanding: HashSet<&str> = requested.iter().map(String::as_str).collect();
         let mut all = Vec::new();
         let mut bytes = 0usize;
+        let mut chunks = 0usize;
         loop {
             match self.recv().await? {
                 SyncFrame::Content { records, more } => {
+                    chunks += 1;
+                    if (more && records.is_empty()) || chunks > MAX_CHUNKS {
+                        return Err(CoreError::Net("malformed content stream".into()));
+                    }
                     for record in records {
                         let size = wire_size(&record);
                         if size > MAX_CONTENT_RECORD || !outstanding.remove(record.item_id.as_str())
