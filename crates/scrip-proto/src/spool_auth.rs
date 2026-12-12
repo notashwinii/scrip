@@ -1,4 +1,4 @@
-//! Stateless, self-certifying request authentication for the Blind Spool (spec §5.3).
+//! Stateless, self-certifying request authentication for the Blind Spool.
 //!
 //! The signer proves it owns `mailbox_id` because `mailbox_id == derive(pubkey)`. The signature
 //! binds the spool audience, method, mailbox, subject, requested TTL, and timestamp, so a

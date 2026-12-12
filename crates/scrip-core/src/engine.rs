@@ -29,7 +29,7 @@ const NODE_SECRET_KEY: &str = "node_secret";
 const MESH_SECRET_KEY: &str = "mesh_secret";
 const PAIRED_KEY: &str = "paired";
 /// Content of an expired, unpinned item is kept this long so a late pin can still save it
-/// (spec §6 edge case 4), then destroyed by [`Engine::collect_garbage`].
+/// (an offline Pin always beats auto-expiry), then destroyed by [`Engine::collect_garbage`].
 pub const GC_GRACE_MS: i64 = 72 * 60 * 60 * 1000;
 
 pub fn now_ms() -> i64 {

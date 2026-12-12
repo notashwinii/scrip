@@ -5,7 +5,7 @@ export interface GuestFragmentParams {
 
 /**
  * Parses `#m=<64-hex-mailbox>&k=<base64url-key>` strictly from a URL hash fragment
- * so room keys are never transmitted in HTTP query strings (`spec.md` §6.8).
+ * so room keys are never transmitted in HTTP query strings.
  */
 export function parseGuestFragment(hash: string): GuestFragmentParams | null {
   const raw = hash.startsWith("#") ? hash.slice(1) : hash;

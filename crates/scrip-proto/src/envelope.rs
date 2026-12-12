@@ -15,7 +15,7 @@ use crate::keys::{EnvelopeKey, MailboxId, random_bytes};
 use crate::{ProtoError, Result};
 
 pub const ENVELOPE_VERSION: u8 = 1;
-/// Hard cap on a single envelope's payload (spec §5.3).
+/// Hard cap on a single envelope's payload.
 pub const MAX_ENVELOPE_PAYLOAD: usize = 25 * 1024 * 1024;
 
 const NONCE_LEN: usize = 24;

@@ -1,4 +1,4 @@
-//! Axum routes for the Blind Spool API (spec §5.3).
+//! Axum routes for the Blind Spool API.
 //!
 //! | Method | Path                         | Signed method tag | Signed subject        |
 //! |--------|------------------------------|-------------------|-----------------------|
@@ -112,7 +112,7 @@ pub struct AppState {
     pub store: Arc<Store>,
     pub pow_difficulty: u32,
     pub clock: Clock,
-    /// Identity clients bind into every signature (spec §5.3), e.g. the public host name.
+    /// Identity clients bind into every signature, e.g. the public host name.
     pub audience: Arc<str>,
     /// Bounds memory held by in-flight upload bodies (each up to ~26 MiB).
     pub upload_slots: Arc<Semaphore>,

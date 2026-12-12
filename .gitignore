@@ -27,3 +27,8 @@ xtool/
 .DS_Store
 .idea/
 *.swp
+
+# Private planning docs (kept locally, never pushed)
+/spec.md
+/decisions.md
+/reviews/

@@ -1,5 +1,5 @@
 //! Local SQLite store: the persisted CRDT snapshot, the local-only content table, and a
-//! materialized feed view (spec §5.2).
+//! materialized feed view.
 //!
 //! The connection runs in exclusive locking mode, so only one engine (on Linux, `scripd`) can
 //! own a data directory. `secure_delete` overwrites freed pages, and burns (and every open)

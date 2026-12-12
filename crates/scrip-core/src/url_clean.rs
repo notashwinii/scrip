@@ -1,4 +1,4 @@
-//! Safe tracker parameter stripping (`spec.md` §6.5).
+//! Safe tracker parameter stripping.
 //!
 //! Strips only an explicit allowlist of known ad/social tracking parameters and
 //! bypasses mutation entirely whenever cryptographic signature or auth parameters

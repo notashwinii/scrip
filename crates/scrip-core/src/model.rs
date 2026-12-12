@@ -1,4 +1,4 @@
-//! Drop-shelf item model (spec §5.1).
+//! Drop-shelf item model.
 //!
 //! An item is split in two. Metadata (kind, timestamps, pin/burn state, and a salted commitment
 //! to the content) lives in the replicated CRDT. Content (text, URLs, titles, file references)
@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Items expire from the feed after this long unless pinned (spec §3.1).
+/// Items expire from the feed after this long unless pinned.
 pub const DEFAULT_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// Text larger than this must travel as a blob, not inline.
 pub const MAX_INLINE_TEXT: usize = 32 * 1024;
