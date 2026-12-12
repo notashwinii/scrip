@@ -126,6 +126,22 @@ impl Db {
         Ok(Self { conn })
     }
 
+    /// Reads a local-only value (identity keys, mesh secret) from `meta`.
+    pub fn meta_get(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn meta_put(&self, key: &str, value: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
     pub fn load_snapshot(&self) -> Result<Option<Vec<u8>>> {
         Ok(self
             .conn

@@ -1,0 +1,455 @@
+//! Mesh networking over iroh: pairing (`/scrip/pair/1`) and sync (`/scrip/sync/1`).
+//!
+//! Membership is the CRDT `devices` map. Any listed device may sync with any other, and any
+//! member may admit a new device by pairing, so a mesh is one trust domain (revocation is v0.2).
+//! Every inbound sync is checked against the map using the peer's TLS-authenticated
+//! `EndpointId`; every outbound sync refuses non-members.
+//!
+//! Sync is a fixed exchange on one bi-directional stream, initiator `I`, responder `R`:
+//!
+//! ```text
+//! I → R  Hello{vv_I}
+//! R → I  Hello{vv_R}, Updates*(what I lacks)
+//! I → R  Updates*(what R lacks), Want{ids I lacks content for}
+//! R → I  Content*(for I), Want{ids R lacks content for}
+//! I → R  Content*(for R), Bye
+//! R → I  Bye                      (after R has stored everything)
+//! ```
+//!
+//! The closing `Bye` from `R` means a completed `sync_with` guarantees the peer has durably
+//! applied every update and content record it was sent.
+//!
+//! `*` marks chunked frames (`more: true` until the last). Sizes are bounded by
+//! [`scrip_proto::frames`] limits and the whole exchange by [`SYNC_TIMEOUT`].
+
+mod wire;
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use iroh::endpoint::{Connection, presets};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, SecretKey, TransportAddr};
+use scrip_proto::frames::{MAX_WANT_IDS, PairFrame, SyncFrame};
+use scrip_proto::ticket::PairingTicket;
+use scrip_proto::{MeshSecret, SCRIP_PAIR_ALPN, SCRIP_SYNC_ALPN};
+
+use crate::engine::{Engine, now_ms};
+use crate::error::{CoreError, Result};
+use wire::{FrameReader, FrameWriter, content_from_wire, content_to_wire};
+
+pub const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
+pub const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
+const CLOSE_GRACE: Duration = Duration::from_secs(5);
+
+pub type SharedEngine = Arc<Mutex<Engine>>;
+
+/// Runs `f` against the engine on a blocking thread (engine calls do SQLite fsyncs).
+pub async fn with_engine<T, F>(engine: &SharedEngine, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Engine) -> Result<T> + Send + 'static,
+{
+    let engine = engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut guard = engine
+            .lock()
+            .map_err(|_| CoreError::Invalid("engine lock poisoned".into()))?;
+        f(&mut guard)
+    })
+    .await
+    .map_err(|e| CoreError::Net(e.to_string()))?
+}
+
+fn net<E: std::fmt::Display>(e: E) -> CoreError {
+    CoreError::Net(e.to_string())
+}
+
+fn now_secs() -> u64 {
+    u64::try_from(now_ms() / 1000).unwrap_or(0)
+}
+
+#[derive(Clone, Debug)]
+pub struct NetConfig {
+    pub device_name: String,
+    /// Disable relays and address lookup: direct addresses only (tests, offline LAN).
+    pub offline: bool,
+    pub bind: SocketAddr,
+}
+
+/// What one sync moved, for logging and tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    pub crdt_changed: bool,
+    pub content_received: usize,
+    pub content_sent: usize,
+}
+
+/// Outstanding invites, keyed by nothing: tokens are compared in constant time on use.
+type Invites = Arc<Mutex<Vec<PairingTicket>>>;
+
+pub struct MeshNode {
+    router: Router,
+    engine: SharedEngine,
+    invites: Invites,
+    config: NetConfig,
+}
+
+impl MeshNode {
+    pub async fn spawn(engine: SharedEngine, config: NetConfig) -> Result<Self> {
+        let secret = with_engine(&engine, Engine::node_secret).await?;
+        let mut builder =
+            Endpoint::builder(presets::Minimal).secret_key(SecretKey::from_bytes(&secret));
+        builder = if config.offline {
+            builder
+                .relay_mode(RelayMode::Disabled)
+                .clear_address_lookup()
+        } else {
+            builder.relay_mode(RelayMode::Default)
+        };
+        let endpoint = builder
+            .bind_addr(config.bind)
+            .map_err(net)?
+            .bind()
+            .await
+            .map_err(net)?;
+
+        let invites: Invites = Arc::default();
+        let own_id = hex::encode(endpoint.id().as_bytes());
+        with_engine(&engine, {
+            let (id, name) = (own_id, config.device_name.clone());
+            move |e| e.add_device(&id, &name, now_ms())
+        })
+        .await?;
+
+        let router = Router::builder(endpoint)
+            .accept(
+                SCRIP_SYNC_ALPN,
+                SyncHandler {
+                    engine: engine.clone(),
+                },
+            )
+            .accept(
+                SCRIP_PAIR_ALPN,
+                PairHandler {
+                    engine: engine.clone(),
+                    invites: invites.clone(),
+                    name: config.device_name.clone(),
+                },
+            )
+            .spawn();
+        Ok(Self {
+            router,
+            engine,
+            invites,
+            config,
+        })
+    }
+
+    pub fn id(&self) -> EndpointId {
+        self.router.endpoint().id()
+    }
+
+    /// Dialable address: the endpoint's known addresses plus every bound socket.
+    pub fn addr(&self) -> EndpointAddr {
+        let endpoint = self.router.endpoint();
+        let mut addr = endpoint.addr();
+        for socket in endpoint.bound_sockets() {
+            addr.addrs.insert(TransportAddr::Ip(socket));
+        }
+        addr
+    }
+
+    /// Mints a single-use invite valid for [`scrip_proto::ticket::TICKET_TTL_SECS`].
+    pub fn invite(&self) -> Result<PairingTicket> {
+        let addrs: Vec<String> = self
+            .addr()
+            .ip_addrs()
+            .filter(|a| !a.ip().is_unspecified())
+            .map(ToString::to_string)
+            .take(scrip_proto::ticket::MAX_DIRECT_ADDRS)
+            .collect();
+        let ticket = PairingTicket::new(*self.id().as_bytes(), now_secs(), addrs, None)?;
+        let mut invites = self
+            .invites
+            .lock()
+            .map_err(|_| CoreError::Invalid("invite lock poisoned".into()))?;
+        let now = now_secs();
+        invites.retain(|t| !t.is_expired(now));
+        invites.push(ticket.clone());
+        Ok(ticket)
+    }
+
+    /// Joins the mesh behind `ticket`: proves the token, adopts the mesh secret, records the
+    /// inviter as a member, and runs a first full sync.
+    pub async fn join(&self, ticket: &PairingTicket) -> Result<SyncReport> {
+        if ticket.is_expired(now_secs()) {
+            return Err(CoreError::Invalid("invite has expired".into()));
+        }
+        let inviter = iroh::PublicKey::from_bytes(&ticket.node_id).map_err(net)?;
+        let mut addr = EndpointAddr::new(inviter);
+        for a in ticket
+            .direct_addrs
+            .iter()
+            .filter_map(|a| a.parse::<SocketAddr>().ok())
+        {
+            addr = addr.with_ip_addr(a);
+        }
+        let (secret, inviter_name) =
+            tokio::time::timeout(PAIR_TIMEOUT, self.pair_exchange(&addr, ticket.token))
+                .await
+                .map_err(|_| CoreError::Net("pairing timed out".into()))??;
+        let inviter_hex = hex::encode(ticket.node_id);
+        with_engine(&self.engine, move |e| {
+            e.adopt_mesh_secret(&secret)?;
+            e.add_device(&inviter_hex, &inviter_name, now_ms())
+        })
+        .await?;
+        self.sync_with(addr).await
+    }
+
+    async fn pair_exchange(
+        &self,
+        addr: &EndpointAddr,
+        token: [u8; 16],
+    ) -> Result<(MeshSecret, String)> {
+        let conn = self
+            .router
+            .endpoint()
+            .connect(addr.clone(), SCRIP_PAIR_ALPN)
+            .await
+            .map_err(net)?;
+        let (send, recv) = conn.open_bi().await.map_err(net)?;
+        let (mut tx, mut rx) = (FrameWriter(send), FrameReader(recv));
+        tx.send(&PairFrame::Request {
+            token,
+            device_name: self.config.device_name.clone(),
+        })
+        .await?;
+        let reply = rx.recv_pair().await?;
+        tx.finish();
+        conn.close(0u32.into(), b"paired");
+        match reply {
+            PairFrame::Accept {
+                mesh_secret,
+                inviter_name,
+            } => Ok((MeshSecret::from_bytes(mesh_secret), inviter_name)),
+            PairFrame::Reject { reason } => {
+                Err(CoreError::Invalid(format!("invite rejected: {reason}")))
+            }
+            PairFrame::Request { .. } => Err(CoreError::Net("unexpected pairing frame".into())),
+        }
+    }
+
+    /// Runs one full sync with a mesh member.
+    pub async fn sync_with(&self, addr: EndpointAddr) -> Result<SyncReport> {
+        let peer = hex::encode(addr.id.as_bytes());
+        let member = with_engine(&self.engine, {
+            let peer = peer.clone();
+            move |e| Ok(e.is_device(&peer))
+        })
+        .await?;
+        if !member {
+            return Err(CoreError::NotAMember(peer));
+        }
+        tokio::time::timeout(SYNC_TIMEOUT, async {
+            let conn = self
+                .router
+                .endpoint()
+                .connect(addr, SCRIP_SYNC_ALPN)
+                .await
+                .map_err(net)?;
+            let (send, recv) = conn.open_bi().await.map_err(net)?;
+            let report = initiate_sync(&self.engine, FrameWriter(send), FrameReader(recv)).await;
+            conn.close(0u32.into(), b"done");
+            report
+        })
+        .await
+        .map_err(|_| CoreError::Net("sync timed out".into()))?
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        self.router.shutdown().await.map_err(net)
+    }
+}
+
+async fn initiate_sync(
+    engine: &SharedEngine,
+    mut tx: FrameWriter,
+    mut rx: FrameReader,
+) -> Result<SyncReport> {
+    let mut report = SyncReport::default();
+    let vv = with_engine(engine, |e| Ok(e.version_vector())).await?;
+    tx.send(&SyncFrame::Hello { version_vector: vv }).await?;
+
+    let their_vv = rx.recv_hello().await?;
+    let updates = rx.recv_updates().await?;
+    report.crdt_changed = apply_updates(engine, updates).await?;
+
+    let for_them = with_engine(engine, move |e| e.updates_since(&their_vv)).await?;
+    tx.send_updates(&for_them).await?;
+    let want = with_engine(engine, |e| e.missing_content(now_ms())).await?;
+    tx.send(&SyncFrame::Want { item_ids: want }).await?;
+
+    let records = rx.recv_content().await?;
+    report.content_received = import_content(engine, records).await?;
+    let their_want = rx.recv_want().await?;
+    report.content_sent = send_content(engine, &mut tx, their_want).await?;
+    tx.send(&SyncFrame::Bye).await?;
+    tx.finish();
+    rx.recv_bye().await?;
+    Ok(report)
+}
+
+async fn respond_sync(
+    engine: &SharedEngine,
+    mut tx: FrameWriter,
+    mut rx: FrameReader,
+) -> Result<SyncReport> {
+    let mut report = SyncReport::default();
+    let their_vv = rx.recv_hello().await?;
+    let (vv, for_them) = with_engine(engine, move |e| {
+        Ok((e.version_vector(), e.updates_since(&their_vv)?))
+    })
+    .await?;
+    tx.send(&SyncFrame::Hello { version_vector: vv }).await?;
+    tx.send_updates(&for_them).await?;
+
+    let updates = rx.recv_updates().await?;
+    report.crdt_changed = apply_updates(engine, updates).await?;
+    let their_want = rx.recv_want().await?;
+    report.content_sent = send_content(engine, &mut tx, their_want).await?;
+    let want = with_engine(engine, |e| e.missing_content(now_ms())).await?;
+    tx.send(&SyncFrame::Want { item_ids: want }).await?;
+
+    let records = rx.recv_content().await?;
+    report.content_received = import_content(engine, records).await?;
+    rx.recv_bye().await?;
+    tx.send(&SyncFrame::Bye).await?;
+    tx.finish();
+    Ok(report)
+}
+
+async fn apply_updates(engine: &SharedEngine, updates: Vec<u8>) -> Result<bool> {
+    if updates.is_empty() {
+        return Ok(false);
+    }
+    with_engine(engine, move |e| e.apply_remote(&updates, now_ms())).await
+}
+
+async fn import_content(
+    engine: &SharedEngine,
+    records: Vec<scrip_proto::frames::ContentWire>,
+) -> Result<usize> {
+    let records: Vec<_> = records.into_iter().filter_map(content_from_wire).collect();
+    if records.is_empty() {
+        return Ok(0);
+    }
+    with_engine(engine, move |e| e.import_content(records, now_ms())).await
+}
+
+async fn send_content(
+    engine: &SharedEngine,
+    tx: &mut FrameWriter,
+    mut ids: Vec<String>,
+) -> Result<usize> {
+    ids.truncate(MAX_WANT_IDS);
+    let records = with_engine(engine, move |e| e.export_content(&ids, now_ms())).await?;
+    let wire: Vec<_> = records
+        .iter()
+        .filter_map(|(id, rec)| content_to_wire(id, rec))
+        .collect();
+    tx.send_content(wire).await
+}
+
+#[derive(Debug, Clone)]
+struct SyncHandler {
+    engine: SharedEngine,
+}
+
+impl ProtocolHandler for SyncHandler {
+    async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
+        let peer = hex::encode(connection.remote_id().as_bytes());
+        let member = with_engine(&self.engine, move |e| Ok(e.is_device(&peer)))
+            .await
+            .map_err(AcceptError::from_err)?;
+        if !member {
+            connection.close(1u32.into(), b"not a mesh member");
+            return Err(AcceptError::from_err(CoreError::NotAMember(hex::encode(
+                connection.remote_id().as_bytes(),
+            ))));
+        }
+        let (send, recv) = connection.accept_bi().await?;
+        tokio::time::timeout(
+            SYNC_TIMEOUT,
+            respond_sync(&self.engine, FrameWriter(send), FrameReader(recv)),
+        )
+        .await
+        .map_err(AcceptError::from_err)?
+        .map_err(AcceptError::from_err)?;
+        // Let the peer read our last frame, but never wait on it forever.
+        let _ = tokio::time::timeout(CLOSE_GRACE, connection.closed()).await;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PairHandler {
+    engine: SharedEngine,
+    invites: Invites,
+    name: String,
+}
+
+impl PairHandler {
+    /// Consumes the invite matching `token` if it is still valid.
+    fn redeem(&self, token: &[u8; 16]) -> bool {
+        let Ok(mut invites) = self.invites.lock() else {
+            return false;
+        };
+        let now = now_secs();
+        invites.retain(|t| !t.is_expired(now));
+        let before = invites.len();
+        invites.retain(|t| !t.token_matches(token));
+        invites.len() < before
+    }
+}
+
+impl ProtocolHandler for PairHandler {
+    async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
+        let joiner = hex::encode(connection.remote_id().as_bytes());
+        let (send, recv) = connection.accept_bi().await?;
+        let (mut tx, mut rx) = (FrameWriter(send), FrameReader(recv));
+        let outcome = tokio::time::timeout(PAIR_TIMEOUT, async {
+            let PairFrame::Request { token, device_name } = rx.recv_pair().await? else {
+                return Err(CoreError::Net("unexpected pairing frame".into()));
+            };
+            if !self.redeem(&token) {
+                tx.send(&PairFrame::Reject {
+                    reason: "invalid or expired invite".into(),
+                })
+                .await?;
+                return Err(CoreError::Invalid("invalid or expired invite".into()));
+            }
+            let secret = with_engine(&self.engine, move |e| {
+                e.add_device(&joiner, &device_name, now_ms())?;
+                e.mesh_secret()
+            })
+            .await?;
+            tx.send(&PairFrame::Accept {
+                mesh_secret: *secret.as_bytes(),
+                inviter_name: self.name.clone(),
+            })
+            .await?;
+            tx.finish();
+            Ok(())
+        })
+        .await;
+        let result = outcome
+            .map_err(AcceptError::from_err)?
+            .map_err(AcceptError::from_err);
+        // Let the peer read our last frame, but never wait on it forever.
+        let _ = tokio::time::timeout(CLOSE_GRACE, connection.closed()).await;
+        result
+    }
+}

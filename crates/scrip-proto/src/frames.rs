@@ -8,13 +8,47 @@ use crate::{ProtoError, Result};
 /// frames only ever carry CRDT deltas.
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 
-/// Messages on the persistent sync stream.
+/// Most item ids one `Want` frame may list.
+pub const MAX_WANT_IDS: usize = 10_000;
+/// Total CRDT update bytes accepted in one sync, across all `Updates` chunks.
+pub const MAX_SYNC_UPDATES: usize = 64 * 1024 * 1024;
+/// Payload size each `Updates` / `Content` chunk is filled to before `more` is set.
+pub const SYNC_CHUNK: usize = 1024 * 1024;
+
+/// One item's content on the wire. `body` is the canonical JSON of the content and `salt`
+/// (hex) opens the item's CRDT commitment; the receiver re-validates both.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentWire {
+    pub item_id: String,
+    pub salt: String,
+    pub body: String,
+}
+
+impl std::fmt::Debug for ContentWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContentWire")
+            .field("item_id", &self.item_id)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+/// Messages on the sync stream. A sync runs a fixed exchange (see `scrip_core::net`):
+/// `Hello` both ways, CRDT `Updates` both ways (chunked), `Want` both ways, `Content` both ways
+/// (chunked), then `Bye`. `Debug` never prints user content.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncFrame {
     /// Opening message: sender's encoded Loro `VersionVector`.
     Hello { version_vector: Vec<u8> },
-    /// Loro update bytes the receiver is missing (initial catch-up or a live delta).
-    Updates { data: Vec<u8> },
+    /// A chunk of Loro update bytes the receiver is missing; `more` marks further chunks.
+    Updates { data: Vec<u8>, more: bool },
+    /// Item ids whose content the sender lacks (at most [`MAX_WANT_IDS`]).
+    Want { item_ids: Vec<String> },
+    /// A chunk of requested content; `more` marks further chunks.
+    Content {
+        records: Vec<ContentWire>,
+        more: bool,
+    },
     /// Graceful close.
     Bye,
 }
@@ -188,6 +222,18 @@ mod tests {
             },
             SyncFrame::Updates {
                 data: vec![9; 1000],
+                more: true,
+            },
+            SyncFrame::Want {
+                item_ids: vec!["a".into()],
+            },
+            SyncFrame::Content {
+                records: vec![ContentWire {
+                    item_id: "a".into(),
+                    salt: "00".into(),
+                    body: "{}".into(),
+                }],
+                more: false,
             },
             SyncFrame::Bye,
         ];

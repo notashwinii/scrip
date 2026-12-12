@@ -20,6 +20,18 @@ use crate::model::{DEFAULT_TTL_MS, ItemKind, ItemMeta, ItemStatus};
 const SCRATCHPAD: &str = "scratchpad";
 const ITEMS: &str = "items";
 const BURNED: &str = "burned";
+const DEVICES: &str = "devices";
+/// Longest device name kept from the CRDT.
+pub const MAX_DEVICE_NAME: usize = 64;
+
+/// A mesh member: any device listed here may sync with any other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Device {
+    /// Hex iroh `EndpointId`.
+    pub node_id: String,
+    pub name: String,
+    pub added_at_ms: i64,
+}
 /// The scratchpad is a quick shared note, not a document store.
 pub const MAX_SCRATCHPAD: usize = 256 * 1024;
 
@@ -200,6 +212,57 @@ impl ScripDoc {
             .map_err(crdt)?;
         self.doc.commit();
         Ok(())
+    }
+
+    // ---- devices ---------------------------------------------------------------------
+
+    /// Adds (or renames) a mesh member.
+    pub fn add_device(&self, node_id: &str, name: &str, now_ms: i64) -> Result<()> {
+        if node_id.len() != 64 || !node_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(CoreError::Invalid("device id must be 32-byte hex".into()));
+        }
+        let name: String = name.chars().take(MAX_DEVICE_NAME).collect();
+        let map = self
+            .doc
+            .get_map(DEVICES)
+            .ensure_mergeable_map(node_id)
+            .map_err(crdt)?;
+        map.insert("name", name.as_str()).map_err(crdt)?;
+        if map.get("added_at_ms").is_none() {
+            map.insert("added_at_ms", now_ms).map_err(crdt)?;
+        }
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// Well-formed mesh members (lowercase hex ids), sorted by id.
+    pub fn devices(&self) -> Vec<Device> {
+        let mut out = Vec::new();
+        self.doc.get_map(DEVICES).for_each(|key, value| {
+            if key.len() == 64
+                && key.bytes().all(|b| b.is_ascii_hexdigit())
+                && let ValueOrContainer::Container(c) = value
+                && let Ok(map) = c.into_map()
+            {
+                out.push(Device {
+                    node_id: key.to_ascii_lowercase(),
+                    name: string(&map, "name")
+                        .unwrap_or_default()
+                        .chars()
+                        .take(MAX_DEVICE_NAME)
+                        .collect(),
+                    added_at_ms: int(&map, "added_at_ms").unwrap_or(0),
+                });
+            }
+        });
+        out.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        out
+    }
+
+    pub fn is_device(&self, node_id: &str) -> bool {
+        self.devices()
+            .iter()
+            .any(|d| d.node_id.eq_ignore_ascii_case(node_id))
     }
 
     /// Every item id the document marks as burned, read from the raw CRDT: all keys of the

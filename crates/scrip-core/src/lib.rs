@@ -5,6 +5,7 @@ pub mod doc;
 pub mod engine;
 pub mod error;
 pub mod model;
+pub mod net;
 pub mod url_clean;
 
 pub use engine::{Engine, now_ms};

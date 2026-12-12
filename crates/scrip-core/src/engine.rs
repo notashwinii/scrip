@@ -14,15 +14,19 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db::{Db, SaveSet};
-use crate::doc::ScripDoc;
+use crate::doc::{Device, ScripDoc};
 use crate::error::Result;
 use crate::model::{
     ContentRecord, Item, ItemContent, ItemKind, ItemMeta, ItemStatus, MAX_CONTENT_RECORD, NewItem,
     validate_content,
 };
+use scrip_proto::MeshSecret;
+
 use crate::{CoreError, url_clean};
 
 pub const DB_FILE: &str = "scrip.sqlite";
+const NODE_SECRET_KEY: &str = "node_secret";
+const MESH_SECRET_KEY: &str = "mesh_secret";
 /// Content of an expired, unpinned item is kept this long so a late pin can still save it
 /// (spec §6 edge case 4), then destroyed by [`Engine::collect_garbage`].
 pub const GC_GRACE_MS: i64 = 72 * 60 * 60 * 1000;
@@ -39,6 +43,14 @@ pub struct Engine {
     author: String,
     /// Mirror of the `burned` table.
     burned: HashSet<String>,
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Engine")
+            .field("author", &self.author)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Engine {
@@ -217,6 +229,48 @@ impl Engine {
         offset: u32,
     ) -> Result<Vec<Item>> {
         self.db.feed(now_ms, query, limit, offset)
+    }
+
+    // ---- identity & membership -------------------------------------------------------
+
+    /// This device's iroh secret key, generated and persisted on first use.
+    pub fn node_secret(&mut self) -> Result<[u8; 32]> {
+        self.secret_or_generate(NODE_SECRET_KEY)
+    }
+
+    /// The mesh root secret. A first device generates one; joining a mesh replaces it.
+    pub fn mesh_secret(&mut self) -> Result<MeshSecret> {
+        self.secret_or_generate(MESH_SECRET_KEY)
+            .map(MeshSecret::from_bytes)
+    }
+
+    /// Adopts the inviter's mesh secret after a successful pairing.
+    pub fn adopt_mesh_secret(&mut self, secret: &MeshSecret) -> Result<()> {
+        self.db.meta_put(MESH_SECRET_KEY, secret.as_bytes())
+    }
+
+    fn secret_or_generate(&mut self, key: &str) -> Result<[u8; 32]> {
+        if let Some(bytes) = self.db.meta_get(key)? {
+            return bytes
+                .try_into()
+                .map_err(|_| CoreError::Invalid(format!("corrupt {key}")));
+        }
+        let fresh: [u8; 32] = scrip_proto::keys::random_bytes()?;
+        self.db.meta_put(key, &fresh)?;
+        Ok(fresh)
+    }
+
+    pub fn add_device(&mut self, node_id: &str, name: &str, now_ms: i64) -> Result<()> {
+        self.doc.add_device(node_id, name, now_ms)?;
+        self.persist(now_ms, false, &[], &[], &[])
+    }
+
+    pub fn devices(&self) -> Vec<Device> {
+        self.doc.devices()
+    }
+
+    pub fn is_device(&self, node_id: &str) -> bool {
+        self.doc.is_device(node_id)
     }
 
     // ---- CRDT sync -------------------------------------------------------------------

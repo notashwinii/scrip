@@ -18,6 +18,10 @@ pub enum CoreError {
     Invalid(String),
     #[error(transparent)]
     Proto(#[from] scrip_proto::ProtoError),
+    #[error("network error: {0}")]
+    Net(String),
+    #[error("peer {0} is not a member of this mesh")]
+    NotAMember(String),
 }
 
 pub type Result<T, E = CoreError> = std::result::Result<T, E>;

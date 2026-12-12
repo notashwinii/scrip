@@ -13,9 +13,11 @@ rusqlite.workspace = true
 scrip-proto = { path = "../scrip-proto" }
 blake3.workspace = true
 hex.workspace = true
+iroh.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 url.workspace = true
 uuid.workspace = true
 

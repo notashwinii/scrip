@@ -29,6 +29,14 @@ const LIMITS: StoreLimits = StoreLimits {
     max_total_bytes: 1024 * 1024 * 1024,
 };
 
+/// iroh elsewhere in the workspace unifies reqwest onto provider-less rustls, so tests pick
+/// one. These tests speak plain HTTP over loopback, so the classic ring provider (deprecated
+/// only for lacking post-quantum key exchange) is fine here.
+#[allow(deprecated)]
+fn install_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 struct Harness {
     base: String,
     now: Arc<AtomicU64>,
@@ -41,6 +49,7 @@ impl Harness {
         limits: StoreLimits,
         now: Arc<AtomicU64>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        install_crypto_provider();
         let clock_now = now.clone();
         let store = Arc::new(Store::open(dir, limits, now.load(Ordering::SeqCst)).await?);
         let app = router(AppState {
