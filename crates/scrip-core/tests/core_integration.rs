@@ -595,3 +595,16 @@ fn purged_items_leave_the_feed_and_cannot_be_pinned() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn paired_flag_is_local_and_survives_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    {
+        let mut e = Engine::open(dir.path(), "a")?;
+        assert!(!e.is_paired());
+        e.admit(&hex::encode([7u8; 32]), "joiner", NOW)?;
+        assert!(e.is_paired());
+    }
+    assert!(Engine::open(dir.path(), "a")?.is_paired());
+    Ok(())
+}

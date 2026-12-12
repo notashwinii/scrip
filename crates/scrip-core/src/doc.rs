@@ -677,4 +677,30 @@ mod tests {
         assert!(fresh.apply_updates_tracking_burns(&gap).is_err());
         Ok(())
     }
+
+    #[test]
+    fn burn_scan_windows_cover_large_and_straddling_imports() -> Result<()> {
+        let source = ScripDoc::new();
+        let mut expected = Vec::new();
+        for round in 0..3 {
+            for n in 0..400 {
+                let item = source.add_item(&new_id(), ItemKind::Text, &cid(1), "a", NOW + n)?;
+                if n % 97 == 0 {
+                    source.burn(&item.id)?;
+                    expected.push(item.id);
+                }
+            }
+            // One large change that straddles 10 000-op window boundaries.
+            source.set_scratchpad(&"x".repeat(12_000 * (round + 1)))?;
+        }
+        let fresh = ScripDoc::new();
+        let (changed, mut burned) =
+            fresh.apply_updates_tracking_burns(&source.updates_since(&[])?)?;
+        assert!(changed);
+        burned.sort();
+        burned.dedup();
+        expected.sort();
+        assert_eq!(burned, expected);
+        Ok(())
+    }
 }

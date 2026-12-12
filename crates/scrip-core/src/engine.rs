@@ -287,6 +287,20 @@ impl Engine {
         self.db.meta_get(PAIRED_KEY).ok().flatten().is_some()
     }
 
+    /// Admits a joiner: records it as a member and marks this device paired, atomically.
+    pub fn admit(&mut self, node_id: &str, name: &str, now_ms: i64) -> Result<()> {
+        self.doc.add_device(node_id, name, now_ms)?;
+        let meta = [(PAIRED_KEY, [1u8].as_slice())];
+        self.persist(
+            now_ms,
+            false,
+            &Changes {
+                meta: &meta,
+                ..Changes::default()
+            },
+        )
+    }
+
     /// Records locally that this device belongs to a multi-device mesh.
     pub fn mark_paired(&mut self) -> Result<()> {
         self.db.meta_put(PAIRED_KEY, &[1])

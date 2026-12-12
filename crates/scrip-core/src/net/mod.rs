@@ -56,6 +56,11 @@ const PAIR_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const PAIR_ATTEMPTS: u32 = 3;
 /// How long `invite` waits for the relay connection so the invite can carry its URL.
 const RELAY_WAIT: Duration = Duration::from_secs(5);
+/// Pairing connections allowed to queue for a slot; beyond this they are refused at once.
+const MAX_PAIR_WAITERS: usize = 16;
+/// How long a joiner that was accepted may retry and receive the same acceptance again
+/// (covers an `Accept` frame lost in transit).
+const REDEEM_REPLAY: Duration = Duration::from_secs(30);
 
 pub type SharedEngine = Arc<Mutex<Engine>>;
 
@@ -154,6 +159,8 @@ impl MeshNode {
                     name: config.device_name.clone(),
                     slots: Arc::new(Semaphore::new(MAX_INBOUND_PAIR)),
                     in_flight: Arc::default(),
+                    waiters: Arc::new(Semaphore::new(MAX_PAIR_WAITERS)),
+                    recently_admitted: Arc::default(),
                 },
             )
             .spawn();
@@ -511,6 +518,18 @@ struct PairHandler {
     slots: Arc<Semaphore>,
     /// Remotes with a pairing connection in progress (one at a time per remote).
     in_flight: Arc<Mutex<std::collections::HashSet<EndpointId>>>,
+    /// Bounds connections parked waiting for a slot.
+    waiters: Arc<Semaphore>,
+    /// Joiners admitted moments ago, so a retry after a lost `Accept` is answered again.
+    recently_admitted: Arc<Mutex<Vec<Admitted>>>,
+}
+
+/// A joiner admitted recently: its id, a hash of the token it used, and when.
+#[derive(Debug)]
+struct Admitted {
+    remote: EndpointId,
+    token_hash: [u8; 32],
+    at: std::time::Instant,
 }
 
 impl PairHandler {
@@ -519,6 +538,35 @@ impl PairHandler {
         self.invites
             .lock()
             .is_ok_and(|i| i.iter().any(|t| !t.is_expired(now)))
+    }
+
+    /// Whether `remote` was admitted with `token` within [`REDEEM_REPLAY`].
+    fn was_just_admitted(&self, remote: EndpointId, token: &[u8; 16]) -> bool {
+        let hash = *blake3::hash(token).as_bytes();
+        let Ok(mut recent) = self.recently_admitted.lock() else {
+            return false;
+        };
+        recent.retain(|a| a.at.elapsed() < REDEEM_REPLAY);
+        recent
+            .iter()
+            .any(|a| a.remote == remote && a.token_hash == hash)
+    }
+
+    fn admitted_recently(&self, remote: EndpointId) -> bool {
+        self.recently_admitted.lock().is_ok_and(|r| {
+            r.iter()
+                .any(|a| a.remote == remote && a.at.elapsed() < REDEEM_REPLAY)
+        })
+    }
+
+    fn remember_admitted(&self, remote: EndpointId, token: &[u8; 16]) {
+        if let Ok(mut recent) = self.recently_admitted.lock() {
+            recent.push(Admitted {
+                remote,
+                token_hash: *blake3::hash(token).as_bytes(),
+                at: std::time::Instant::now(),
+            });
+        }
     }
 
     /// Consumes the invite matching `token` if it is still valid.
@@ -537,65 +585,80 @@ impl PairHandler {
 impl ProtocolHandler for PairHandler {
     async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
         // Without an outstanding invite there is nothing to pair with: refuse before reading.
-        if !self.has_open_invite() {
+        let remote = connection.remote_id();
+        if !self.has_open_invite() && !self.admitted_recently(remote) {
             refuse(&connection, b"no open invite");
             return Err(AcceptError::from_err(CoreError::Invalid(
                 "pairing refused".into(),
             )));
         }
-        let remote = connection.remote_id();
         let Some(_claim) = InFlight::claim(&self.in_flight, remote) else {
             refuse(&connection, b"pairing already in progress");
             return Err(AcceptError::from_err(CoreError::Invalid(
                 "pairing refused".into(),
             )));
         };
-        let Ok(Ok(_slot)) =
-            tokio::time::timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await
-        else {
+        // Bound how many connections may even queue for a slot.
+        let Ok(_waiting) = self.waiters.clone().try_acquire_owned() else {
             refuse(&connection, b"busy");
             return Err(AcceptError::from_err(CoreError::Invalid(
                 "pairing refused".into(),
             )));
         };
         let joiner = hex::encode(remote.as_bytes());
-        let outcome = tokio::time::timeout(PAIR_TIMEOUT, async {
-            // A stalled connection gives up its slot quickly: the request must arrive promptly.
-            let (mut tx, frame) = tokio::time::timeout(PAIR_REQUEST_TIMEOUT, async {
-                let (send, recv) = connection.accept_bi().await.map_err(net)?;
-                let mut rx = FrameReader(recv);
-                Ok::<_, CoreError>((FrameWriter(send), rx.recv_pair().await?))
-            })
-            .await
-            .map_err(|_| CoreError::Net("pairing request timed out".into()))??;
-            let PairFrame::Request { token, device_name } = frame else {
-                return Err(CoreError::Net("unexpected pairing frame".into()));
+        let outcome = async {
+            let Ok(Ok(_slot)) =
+                tokio::time::timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await
+            else {
+                return Err(CoreError::Net("pairing slots busy".into()));
             };
-            if !self.redeem(&token) {
-                tx.send(&PairFrame::Reject {
-                    reason: "invalid or expired invite".into(),
+            // The slot is held only for the handshake itself, never while waiting for the peer
+            // to close, so stalled or hostile connections cannot pin it.
+            tokio::time::timeout(PAIR_TIMEOUT, async {
+                // A stalled connection gives up its slot quickly: the request must arrive promptly.
+                let (mut tx, frame) = tokio::time::timeout(PAIR_REQUEST_TIMEOUT, async {
+                    let (send, recv) = connection.accept_bi().await.map_err(net)?;
+                    let mut rx = FrameReader(recv);
+                    Ok::<_, CoreError>((FrameWriter(send), rx.recv_pair().await?))
+                })
+                .await
+                .map_err(|_| CoreError::Net("pairing request timed out".into()))??;
+                let PairFrame::Request { token, device_name } = frame else {
+                    return Err(CoreError::Net("unexpected pairing frame".into()));
+                };
+                // A joiner whose earlier Accept was lost may retry with the same token.
+                let replay = self.was_just_admitted(remote, &token);
+                if !replay && !self.redeem(&token) {
+                    tx.send(&PairFrame::Reject {
+                        reason: "invalid or expired invite".into(),
+                    })
+                    .await?;
+                    tx.finish();
+                    return Ok(false);
+                }
+                let secret = with_engine(&self.engine, move |e| {
+                    if !replay {
+                        e.admit(&joiner, &device_name, now_ms())?;
+                    }
+                    e.mesh_secret()
+                })
+                .await?;
+                if !replay {
+                    self.remember_admitted(remote, &token);
+                }
+                tx.send(&PairFrame::Accept {
+                    mesh_secret: *secret.as_bytes(),
+                    inviter_name: self.name.clone(),
                 })
                 .await?;
                 tx.finish();
-                return Ok(false);
-            }
-            let secret = with_engine(&self.engine, move |e| {
-                e.add_device(&joiner, &device_name, now_ms())?;
-                e.mark_paired()?;
-                e.mesh_secret()
+                Ok(true)
             })
-            .await?;
-            tx.send(&PairFrame::Accept {
-                mesh_secret: *secret.as_bytes(),
-                inviter_name: self.name.clone(),
-            })
-            .await?;
-            tx.finish();
-            Ok(true)
-        })
-        .await
-        .map_err(|_| CoreError::Net("pairing timed out".into()))
-        .and_then(|r| r);
+            .await
+            .map_err(|_| CoreError::Net("pairing timed out".into()))
+            .and_then(|r| r)
+        }
+        .await;
         match outcome {
             // A reply was sent: give the joiner a moment to read it.
             Ok(accepted) => {
@@ -640,5 +703,47 @@ impl Drop for InFlight {
         if let Ok(mut set) = self.set.lock() {
             set.remove(&self.remote);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handler() -> Result<PairHandler> {
+        Ok(PairHandler {
+            engine: Arc::new(Mutex::new(Engine::in_memory("t")?)),
+            invites: Arc::default(),
+            name: "t".into(),
+            slots: Arc::new(Semaphore::new(1)),
+            in_flight: Arc::default(),
+            waiters: Arc::new(Semaphore::new(1)),
+            recently_admitted: Arc::default(),
+        })
+    }
+
+    #[test]
+    fn accepted_joiner_may_replay_only_its_own_token() -> Result<()> {
+        let h = handler()?;
+        let joiner = SecretKey::from_bytes(&[1; 32]).public();
+        let other = SecretKey::from_bytes(&[2; 32]).public();
+        assert!(!h.admitted_recently(joiner));
+        h.remember_admitted(joiner, &[9; 16]);
+        assert!(h.admitted_recently(joiner));
+        assert!(h.was_just_admitted(joiner, &[9; 16]));
+        assert!(!h.was_just_admitted(joiner, &[8; 16]));
+        assert!(!h.was_just_admitted(other, &[9; 16]));
+        Ok(())
+    }
+
+    #[test]
+    fn in_flight_claim_is_exclusive_and_released_on_drop() {
+        let set: Arc<Mutex<std::collections::HashSet<EndpointId>>> = Arc::default();
+        let remote = SecretKey::from_bytes(&[3; 32]).public();
+        let first = InFlight::claim(&set, remote);
+        assert!(first.is_some());
+        assert!(InFlight::claim(&set, remote).is_none());
+        drop(first);
+        assert!(InFlight::claim(&set, remote).is_some());
     }
 }
