@@ -1,7 +1,7 @@
 //! Cross-module flows as two devices sharing a mesh and a spool would run them.
 
 use scrip_proto::envelope::{open, seal};
-use scrip_proto::frames::{PairFrame, decode_frame, encode_frame, frame_len};
+use scrip_proto::frames::{PairFrame, decode_pair_frame, encode_frame, frame_len};
 use scrip_proto::spool_auth::{RequestScope, SpoolAuth, SpoolMethod, sign_request, verify_request};
 use scrip_proto::ticket::PairingTicket;
 use scrip_proto::{
@@ -46,10 +46,10 @@ fn pair_then_async_spool_handoff() -> Result<()> {
         device_name: "phone".into(),
     };
     let request_wire = encode_frame(&request)?;
-    let PairFrame::Request { token, .. } = decode_frame(&request_wire[4..])? else {
+    let PairFrame::Request { token, .. } = decode_pair_frame(&request_wire[4..])? else {
         return Err(ProtoError::Decode("expected request".into()));
     };
-    assert_eq!(token, ticket.token);
+    assert!(ticket.token_matches(&token));
     let accept = encode_frame(&PairFrame::Accept {
         mesh_secret: *mesh_a.as_bytes(),
         inviter_name: "laptop".into(),
@@ -58,7 +58,7 @@ fn pair_then_async_spool_handoff() -> Result<()> {
         .try_into()
         .map_err(|_| ProtoError::MalformedEnvelope)?;
     assert_eq!(frame_len(header)?, accept.len() - 4);
-    let PairFrame::Accept { mesh_secret, .. } = decode_frame(&accept[4..])? else {
+    let PairFrame::Accept { mesh_secret, .. } = decode_pair_frame(&accept[4..])? else {
         return Err(ProtoError::Decode("expected accept".into()));
     };
     let mesh_b = MeshSecret::from_bytes(mesh_secret);

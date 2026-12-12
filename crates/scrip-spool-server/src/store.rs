@@ -114,14 +114,7 @@ pub struct Store {
 
 enum PutPlan {
     Done(EnvelopeMeta),
-    Extend {
-        from: PathBuf,
-        meta: EnvelopeMeta,
-        previous: EnvelopeMeta,
-    },
-    Write {
-        stale: Option<EnvelopeMeta>,
-    },
+    Write { stale: Option<EnvelopeMeta> },
 }
 
 impl Store {
@@ -177,8 +170,9 @@ impl Store {
         self.index.lock().await.mailboxes.contains_key(mailbox)
     }
 
-    /// Stores `body` under its BLAKE3 hash. Re-uploading live identical bytes is idempotent and
-    /// extends the expiry if the new one is later; an expired duplicate is replaced.
+    /// Stores `body` under its BLAKE3 hash. Re-uploading bytes that are still live is a no-op
+    /// that returns the existing entry (the 48 h TTL is never extended); re-uploading bytes whose
+    /// copy has expired but not yet been swept stores them afresh.
     pub async fn put(
         &self,
         mailbox: MailboxId,
@@ -202,18 +196,11 @@ impl Store {
                 .and_then(|mb| mb.entries.get(&id))
                 .copied();
             match existing {
-                Some(old) if old.expires_at > now && old.expires_at >= expires_at => {
-                    PutPlan::Done(old)
-                }
-                Some(old) if old.expires_at > now => PutPlan::Extend {
-                    from: self.envelope_path(&mailbox, &old),
-                    meta,
-                    previous: old,
-                },
+                Some(live) if live.expires_at > now => PutPlan::Done(live),
                 stale => {
-                    // An expired duplicate is being replaced, so it does not count against the
-                    // checks. It is only dropped from the index once they pass; on rejection it
-                    // stays tracked until the sweeper deletes it.
+                    // An expired duplicate is about to be replaced, so it does not count against
+                    // the checks. It stays indexed until the new copy commits, so any failure
+                    // leaves it tracked for the sweeper rather than orphaned on disk.
                     let stale_size = stale.map_or(0, |m| m.size);
                     if index.total_bytes - stale_size.min(index.total_bytes) + size
                         > self.limits.max_total_bytes
@@ -229,9 +216,6 @@ impl Store {
                     if !fits {
                         return Err(StoreError::MailboxFull);
                     }
-                    if let Some(old) = stale {
-                        index.remove_if(&mailbox, &old);
-                    }
                     let mb = index.mailboxes.entry(mailbox).or_default();
                     mb.reserved_bytes += size;
                     mb.reserved_entries += 1;
@@ -241,48 +225,43 @@ impl Store {
             }
         };
 
-        match plan {
-            PutPlan::Done(old) => Ok(old),
-            PutPlan::Extend {
-                from,
-                meta,
-                previous,
-            } => {
-                let to = self.envelope_path(&mailbox, &meta);
-                tokio::fs::rename(&from, &to).await?;
-                let mut index = self.index.lock().await;
-                if index.remove_if(&mailbox, &previous) {
-                    index.insert(mailbox, meta);
-                }
-                Ok(meta)
+        let stale = match plan {
+            PutPlan::Done(live) => return Ok(live),
+            PutPlan::Write { stale } => stale,
+        };
+
+        let io = async {
+            if let Some(old) = &stale {
+                remove_file_if_present(&self.envelope_path(&mailbox, old)).await?;
             }
-            PutPlan::Write { stale } => {
-                if let Some(old) = stale {
-                    remove_file_if_present(&self.envelope_path(&mailbox, &old)).await?;
+            self.write_durably(&mailbox, &meta, body).await
+        }
+        .await;
+
+        let mut index = self.index.lock().await;
+        // Every path below releases the reservation exactly once.
+        index.release(&mailbox, size);
+        io?;
+        if let Some(old) = &stale {
+            index.remove_if(&mailbox, old);
+        }
+        let current = index
+            .mailboxes
+            .get(&mailbox)
+            .and_then(|mb| mb.entries.get(&id))
+            .copied();
+        match current {
+            // A concurrent identical upload committed first; keep its file, drop ours if distinct.
+            Some(other) => {
+                drop(index);
+                if other != meta {
+                    remove_file_if_present(&self.envelope_path(&mailbox, &meta)).await?;
                 }
-                let written = self.write_durably(&mailbox, &meta, body).await;
-                let mut index = self.index.lock().await;
-                index.release(&mailbox, size);
-                written?;
-                let current = index
-                    .mailboxes
-                    .get(&mailbox)
-                    .and_then(|mb| mb.entries.get(&id))
-                    .copied();
-                match current {
-                    // A concurrent identical upload committed first.
-                    Some(other) => {
-                        if other != meta {
-                            drop(index);
-                            remove_file_if_present(&self.envelope_path(&mailbox, &meta)).await?;
-                        }
-                        Ok(other)
-                    }
-                    None => {
-                        index.insert(mailbox, meta);
-                        Ok(meta)
-                    }
-                }
+                Ok(other)
+            }
+            None => {
+                index.insert(mailbox, meta);
+                Ok(meta)
             }
         }
     }
@@ -305,7 +284,14 @@ impl Store {
             hex::encode(suffix)
         ));
         let result = async {
-            let mut file = tokio::fs::File::create(&tmp).await?;
+            let mut file = match tokio::fs::File::create(&tmp).await {
+                // A concurrent delete may have pruned the (empty) directory; recreate once.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    tokio::fs::create_dir_all(&dir).await?;
+                    tokio::fs::File::create(&tmp).await?
+                }
+                other => other?,
+            };
             file.write_all(body).await?;
             file.sync_all().await?;
             drop(file);
@@ -539,39 +525,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_after_expiry_restores_envelope_and_retry_extends_ttl() -> TestResult {
+    async fn retry_after_expiry_restores_but_live_retry_never_extends() -> TestResult {
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path(), limits(10, 10, 10), 0).await?;
         store.put(MB_A, &env(1), 100, 0).await?;
-        // Retried after expiry but before any sweep: must be visible again with the new TTL.
+        // Retried after expiry but before any sweep: visible again with the new TTL.
         let again = store.put(MB_A, &env(1), 300, 200).await?;
         assert_eq!(again.expires_at, 300);
         assert_eq!(store.list(&MB_A, 200).await, [again]);
-        // Live retry with a later expiry extends it; an earlier one does not shorten it.
-        assert_eq!(store.put(MB_A, &env(1), 500, 250).await?.expires_at, 500);
-        assert_eq!(store.put(MB_A, &env(1), 400, 250).await?.expires_at, 500);
-        assert_eq!(store.get(&MB_A, &again.id, 450).await?, env(1));
+        // A live retry is a no-op: the hard TTL cannot be pushed out by re-uploading.
+        assert_eq!(store.put(MB_A, &env(1), 900, 250).await?, again);
         assert_eq!(store.total_bytes().await, u64::try_from(sealed_len(0))?);
         Ok(())
     }
 
     #[tokio::test]
-    async fn rejected_replacement_keeps_expired_duplicate_tracked() -> TestResult {
+    async fn failed_stale_unlink_releases_reservation_and_keeps_entry_tracked() -> TestResult {
         let dir = tempfile::tempdir()?;
-        let store = Store::open(dir.path(), limits(10, 2, 10), 0).await?;
-        store.put(MB_A, &env(1), 100, 0).await?;
-        store.put(MB_B, &env(2), 1000, 0).await?;
-        // Disk is full; a different body for MB_A at t=200 is refused even though MB_A's
-        // first envelope has expired, and that expired file stays accounted for.
+        let store = Store::open(dir.path(), limits(10, 10, 1), 0).await?;
+        let first = store.put(MB_A, &env(1), 100, 0).await?;
+        // Make the expired file impossible to unlink: replace it with a non-empty directory.
+        let path = store.envelope_path(&MB_A, &first);
+        std::fs::remove_file(&path)?;
+        std::fs::create_dir(&path)?;
+        std::fs::write(path.join("x"), b"x")?;
         assert!(matches!(
-            store.put(MB_A, &env(3), 900, 200).await,
-            Err(StoreError::DiskFull)
+            store.put(MB_A, &env(1), 300, 200).await,
+            Err(StoreError::Io(_))
         ));
-        assert_eq!(store.total_bytes().await, 2 * u64::try_from(sealed_len(0))?);
-        // Retrying the expired body itself replaces it in place within quota.
-        assert_eq!(store.put(MB_A, &env(1), 900, 200).await?.expires_at, 900);
-        assert_eq!(store.total_bytes().await, 2 * u64::try_from(sealed_len(0))?);
-        assert_eq!(store.sweep_expired(200).await, 0);
+        // Nothing leaked: the expired entry is still accounted for and the sweeper owns it.
+        assert_eq!(store.total_bytes().await, u64::try_from(sealed_len(0))?);
+        assert!(store.mailbox_exists(&MB_A).await);
+        std::fs::remove_dir_all(&path)?;
+        assert_eq!(store.sweep_expired(200).await, 1);
+        assert_eq!(store.total_bytes().await, 0);
+        store.put(MB_A, &env(2), 300, 200).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_put_delete_sweep_never_orphans_files() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = std::sync::Arc::new(Store::open(dir.path(), limits(100, 100, 100), 0).await?);
+        for round in 0..50u64 {
+            let now = round * 10;
+            let body = env(u8::try_from(round % 7).unwrap_or(0));
+            store.put(MB_A, &body, now + 5, now).await?;
+            let id = *blake3::hash(&body).as_bytes();
+            let (s1, s2, s3) = (store.clone(), store.clone(), store.clone());
+            let (b1, b2) = (body.clone(), body.clone());
+            let put_live =
+                tokio::spawn(async move { s1.put(MB_A, &b1, now + 50, now + 1).await.map(|_| ()) });
+            let put_stale =
+                tokio::spawn(async move { s2.put(MB_A, &b2, now + 60, now + 6).await.map(|_| ()) });
+            let del = tokio::spawn(async move {
+                let _ = s3.delete(&MB_A, &id).await;
+                s3.sweep_expired(now + 6).await;
+            });
+            let _ = put_live.await?;
+            let _ = put_stale.await?;
+            del.await?;
+        }
+        // Every file on disk must be in the index, and the index must survive a restart intact.
+        let before = store.list(&MB_A, 0).await;
+        let files = std::fs::read_dir(dir.path().join(MB_A.to_hex())).map_or(0, |d| d.count());
+        assert_eq!(files, before.len());
+        drop(store);
+        let reopened = Store::open(dir.path(), limits(100, 100, 100), 0).await?;
+        assert_eq!(reopened.list(&MB_A, 0).await, before);
         Ok(())
     }
 

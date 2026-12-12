@@ -16,8 +16,8 @@ pub const MAX_RELAY_URL_LEN: usize = 256;
 const MAX_ENCODED_LEN: usize = 2048;
 
 /// Everything a joining device needs to dial the inviter and prove it scanned the QR code.
-/// `Debug` redacts the admission token.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `Debug` redacts the admission token, and equality compares it in constant time.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PairingTicket {
     /// Inviter's iroh `EndpointId` (Ed25519 public key).
     pub node_id: [u8; 32],
@@ -43,7 +43,44 @@ impl std::fmt::Debug for PairingTicket {
     }
 }
 
+impl PartialEq for PairingTicket {
+    fn eq(&self, other: &Self) -> bool {
+        self.token_matches(&other.token)
+            && self.node_id == other.node_id
+            && self.expires_at_secs == other.expires_at_secs
+            && self.direct_addrs == other.direct_addrs
+            && self.relay_url == other.relay_url
+    }
+}
+
+impl Eq for PairingTicket {}
+
 impl PairingTicket {
+    /// Mints an invite with a fresh random token that expires [`TICKET_TTL_SECS`] after
+    /// `now_secs`.
+    pub fn new(
+        node_id: [u8; 32],
+        now_secs: u64,
+        direct_addrs: Vec<String>,
+        relay_url: Option<String>,
+    ) -> Result<Self> {
+        let ticket = Self {
+            node_id,
+            token: crate::keys::random_bytes()?,
+            expires_at_secs: now_secs.saturating_add(TICKET_TTL_SECS),
+            direct_addrs,
+            relay_url,
+        };
+        ticket.validate()?;
+        Ok(ticket)
+    }
+
+    /// Constant-time check of a presented admission token.
+    pub fn token_matches(&self, presented: &[u8; 16]) -> bool {
+        use subtle::ConstantTimeEq;
+        self.token.ct_eq(presented).into()
+    }
+
     fn validate(&self) -> Result<()> {
         let too_many = self.direct_addrs.len() > MAX_DIRECT_ADDRS;
         let too_long = self.direct_addrs.iter().any(|a| a.len() > MAX_ADDR_LEN)
@@ -136,6 +173,21 @@ mod tests {
         assert!(t.encode().is_err());
         assert!(!ticket().is_expired(999));
         assert!(ticket().is_expired(1000));
+    }
+
+    #[test]
+    fn minted_tickets_expire_after_ttl_and_match_only_their_token() -> Result<()> {
+        let t = PairingTicket::new([1; 32], 1000, vec![], None)?;
+        assert_eq!(t.expires_at_secs, 1000 + TICKET_TTL_SECS);
+        assert!(t.token_matches(&t.token.clone()));
+        let mut wrong = t.token;
+        wrong[0] ^= 1;
+        assert!(!t.token_matches(&wrong));
+        assert_ne!(
+            PairingTicket::new([1; 32], 1000, vec![], None)?.token,
+            t.token
+        );
+        Ok(())
     }
 
     #[test]

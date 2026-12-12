@@ -22,8 +22,9 @@ pub enum SyncFrame {
 /// Longest device name accepted during pairing.
 pub const MAX_DEVICE_NAME: usize = 64;
 
-/// Messages on the one-time pairing stream. `Debug` redacts the token and mesh secret.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Messages on the one-time pairing stream. `Debug` redacts the token and mesh secret, and
+/// equality compares them in constant time.
+#[derive(Clone, Serialize, Deserialize)]
 pub enum PairFrame {
     /// Joiner proves it scanned the ticket by echoing its one-time token.
     Request {
@@ -38,6 +39,63 @@ pub enum PairFrame {
     Reject {
         reason: String,
     },
+}
+
+impl PartialEq for PairFrame {
+    fn eq(&self, other: &Self) -> bool {
+        use subtle::ConstantTimeEq;
+        match (self, other) {
+            (
+                Self::Request {
+                    token: a,
+                    device_name: n,
+                },
+                Self::Request {
+                    token: b,
+                    device_name: m,
+                },
+            ) => bool::from(a.ct_eq(b)) && n == m,
+            (
+                Self::Accept {
+                    mesh_secret: a,
+                    inviter_name: n,
+                },
+                Self::Accept {
+                    mesh_secret: b,
+                    inviter_name: m,
+                },
+            ) => bool::from(a.ct_eq(b)) && n == m,
+            (Self::Reject { reason: a }, Self::Reject { reason: b }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for PairFrame {}
+
+impl PairFrame {
+    /// Rejects names and reasons longer than [`MAX_DEVICE_NAME`] bytes.
+    pub fn validate(&self) -> Result<()> {
+        let name = match self {
+            Self::Request { device_name, .. } => device_name,
+            Self::Accept { inviter_name, .. } => inviter_name,
+            Self::Reject { reason } => reason,
+        };
+        if name.len() > MAX_DEVICE_NAME {
+            return Err(ProtoError::TooLarge {
+                len: name.len(),
+                max: MAX_DEVICE_NAME,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Decodes and validates a pairing frame body.
+pub fn decode_pair_frame(body: &[u8]) -> Result<PairFrame> {
+    let frame: PairFrame = decode_exact(body)?;
+    frame.validate()?;
+    Ok(frame)
 }
 
 impl std::fmt::Debug for PairFrame {
@@ -153,6 +211,33 @@ mod tests {
             frame_len(header),
             Err(ProtoError::TooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn pair_frames_enforce_name_bound_and_compare_tokens() -> Result<()> {
+        let ok = PairFrame::Request {
+            token: [1; 16],
+            device_name: "x".repeat(MAX_DEVICE_NAME),
+        };
+        let bytes = encode_frame(&ok)?;
+        assert_eq!(decode_pair_frame(&bytes[4..])?, ok);
+        let long = PairFrame::Request {
+            token: [1; 16],
+            device_name: "x".repeat(MAX_DEVICE_NAME + 1),
+        };
+        let bytes = encode_frame(&long)?;
+        assert!(matches!(
+            decode_pair_frame(&bytes[4..]),
+            Err(ProtoError::TooLarge { .. })
+        ));
+        assert_ne!(
+            ok,
+            PairFrame::Request {
+                token: [2; 16],
+                device_name: "x".repeat(MAX_DEVICE_NAME)
+            }
+        );
+        Ok(())
     }
 
     #[test]

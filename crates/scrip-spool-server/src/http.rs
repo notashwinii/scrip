@@ -50,8 +50,8 @@ const BODY_DEADLINE: Duration = Duration::from_secs(10 * 60);
 /// In-flight uploads one mailbox may hold, so a single cheap PoW cannot pin every slot.
 pub const MAX_UPLOADS_PER_MAILBOX: usize = 2;
 /// Minimum sustained upload rate; slower bodies hit the size-scaled deadline.
-const MIN_UPLOAD_BYTES_PER_SEC: u64 = 64 * 1024;
-const UPLOAD_GRACE: Duration = Duration::from_secs(30);
+const MIN_UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
+const UPLOAD_GRACE: Duration = Duration::from_secs(15);
 
 /// Time allowed to receive a body of `len` bytes at the minimum rate.
 pub fn upload_deadline(len: usize) -> Duration {
@@ -363,7 +363,7 @@ mod tests {
     fn deadline_scales_with_declared_length() {
         assert_eq!(upload_deadline(0), UPLOAD_GRACE);
         assert_eq!(
-            upload_deadline(64 * 1024 * 10),
+            upload_deadline(128 * 1024 * 10),
             UPLOAD_GRACE + Duration::from_secs(10)
         );
         assert!(upload_deadline(max_sealed_len()) < BODY_DEADLINE);
