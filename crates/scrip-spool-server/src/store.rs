@@ -322,14 +322,16 @@ impl Store {
         };
         let key = (mailbox, id);
 
+        // Return lapsed tombstones' budget before judging the limits below (cheap: pops only
+        // what has lapsed), and remove their marker files.
+        let lapsed = self.index.lock().await.prune_tombstones(now);
+        self.remove_markers(&lapsed).await;
+
         let plan = {
             let mut index = self.index.lock().await;
             if index.is_tombstoned(&key, now) {
                 return Err(StoreError::Deleted);
             }
-            // Return lapsed tombstones' budget before judging the limits below (cheap: pops only
-            // what has lapsed).
-            index.prune_tombstones(now);
             if index.writing.contains(&key) {
                 return Err(StoreError::InProgress);
             }
@@ -482,7 +484,7 @@ impl Store {
                 .mailboxes
                 .get(mailbox)
                 .and_then(|mb| mb.entries.get(id))
-                .filter(|m| m.expires_at > now)
+                .filter(|m| m.expires_at > now && !index.is_tombstoned(&(*mailbox, *id), now))
                 .ok_or(StoreError::NotFound)?;
             (self.envelope_path(mailbox, meta), meta.size)
         };
@@ -507,34 +509,56 @@ impl Store {
     }
 
     /// Deletes an envelope and tombstones it for [`TOMBSTONE_SECS`].
+    ///
+    /// The key is claimed like an in-flight upload for the whole delete, so a concurrent upload
+    /// of the same id is refused rather than interleaving with it. The tombstone marker is made
+    /// durable before the envelope is unlinked: a failure part-way leaves the envelope deleted
+    /// later rather than deleted without replay protection.
     pub async fn delete(
         &self,
         mailbox: &MailboxId,
         id: &[u8; 32],
         now: u64,
     ) -> Result<(), StoreError> {
+        let key = (*mailbox, *id);
         let meta = {
-            let index = self.index.lock().await;
-            if index.writing.contains(&(*mailbox, *id)) {
+            let mut index = self.index.lock().await;
+            if index.writing.contains(&key) {
                 return Err(StoreError::InProgress);
             }
-            index
+            let meta = index
                 .mailboxes
                 .get(mailbox)
                 .and_then(|mb| mb.entries.get(id))
                 .copied()
-                .ok_or(StoreError::NotFound)?
+                .ok_or(StoreError::NotFound)?;
+            index.writing.insert(key);
+            meta
         };
-        remove_file_if_present(&self.envelope_path(mailbox, &meta)).await?;
-        let (until, dropped) = {
+        let until = now.saturating_add(TOMBSTONE_SECS);
+        let io = async {
+            self.write_marker(mailbox, id, until).await?;
+            if let Err(e) = remove_file_if_present(&self.envelope_path(mailbox, &meta)).await {
+                let _ = tokio::fs::remove_file(self.marker_path(mailbox, id, until)).await;
+                return Err(e);
+            }
+            Ok(())
+        }
+        .await;
+        let dropped = {
             let mut index = self.index.lock().await;
+            index.writing.remove(&key);
+            io?;
             index.remove_if(mailbox, &meta);
-            index.add_tombstone((*mailbox, *id), now, self.limits.max_mailbox_entries)
+            let (_, dropped) = index.add_tombstone(key, now, self.limits.max_mailbox_entries);
+            dropped
         };
-        // Persist the tombstone so a restart within the replay window cannot re-enable a captured
-        // upload. The marker also keeps the mailbox directory in place until it lapses.
-        self.write_marker(mailbox, id, until).await?;
-        self.remove_markers(&dropped).await;
+        // A refreshed tombstone with the same expiry shares the marker just written; keep it.
+        let stale: Vec<(Key, u64)> = dropped
+            .into_iter()
+            .filter(|entry| *entry != (key, until))
+            .collect();
+        self.remove_markers(&stale).await;
         Ok(())
     }
 
@@ -630,10 +654,18 @@ async fn scan_mailbox(
     while let Some(file) = files.next_entry().await? {
         // Tombstone markers: `<id>.<until>.del`. Live ones are restored, lapsed ones removed.
         if let Some((id, until)) = file.file_name().to_str().and_then(parse_marker_name) {
-            if until > now && !index.tombstones.contains_key(&(mailbox, id)) {
-                index.restore_tombstone((mailbox, id), until);
-            } else {
+            // Several markers for one id (a crash between writing a refresh and removing the
+            // old one): keep the longest-lived.
+            let key = (mailbox, id);
+            let known = index.tombstones.get(&key).copied();
+            if until <= now || known.is_some_and(|k| k >= until) {
                 remove_logged(&file.path()).await;
+            } else {
+                if let Some(k) = known {
+                    index.forget_tombstone(&key);
+                    remove_logged(&dir.join(format!("{}.{k}.del", hex::encode(id)))).await;
+                }
+                index.restore_tombstone(key, until);
             }
             continue;
         }
@@ -1054,6 +1086,87 @@ mod tests {
         let store = Store::open(dir.path(), limits(10, 10, 10), later).await?;
         store.put(MB_A, &env(1), later + 1000, later).await?;
         assert!(store.get(&MB_A, &meta.id, later).await.is_ok());
+        Ok(())
+    }
+
+    fn marker_files(dir: &Path) -> std::io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        for mb in std::fs::read_dir(dir)? {
+            let mb = mb?;
+            if !mb.file_type()?.is_dir() {
+                continue;
+            }
+            for f in std::fs::read_dir(mb.path())? {
+                let name = f?.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".del") {
+                    out.push(name);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn uploads_remove_markers_of_lapsed_tombstones() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path(), limits(10, 10, 10), 0).await?;
+        let meta = store.put(MB_A, &env(1), 1000, 0).await?;
+        store.delete(&MB_A, &meta.id, 100).await?;
+        assert_eq!(marker_files(dir.path())?.len(), 1);
+        let later = 100 + TOMBSTONE_SECS + 1;
+        store.put(MB_B, &env(2), later + 1000, later).await?;
+        assert!(marker_files(dir.path())?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restart_keeps_the_longest_lived_of_duplicate_markers() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let id = {
+            let store = Store::open(dir.path(), limits(10, 10, 10), 0).await?;
+            let meta = store.put(MB_A, &env(1), 1000, 0).await?;
+            store.delete(&MB_A, &meta.id, 100).await?;
+            // A stale shorter-lived marker for the same id, as a crash could leave behind.
+            store.write_marker(&MB_A, &meta.id, 150).await?;
+            meta.id
+        };
+        let store = Store::open(dir.path(), limits(10, 10, 10), 120).await?;
+        assert_eq!(
+            store
+                .index
+                .lock()
+                .await
+                .tombstones
+                .get(&(MB_A, id))
+                .copied(),
+            Some(100 + TOMBSTONE_SECS)
+        );
+        assert_eq!(marker_files(dir.path())?.len(), 1);
+        // Still refused after the stale marker's expiry would have passed.
+        assert!(matches!(
+            store.put(MB_A, &env(1), 1000, 200).await,
+            Err(StoreError::Deleted)
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_upload_is_refused_while_its_delete_is_in_flight() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path(), limits(10, 10, 10), 0).await?;
+        let meta = store.put(MB_A, &env(1), 1000, 0).await?;
+        store.index.lock().await.writing.insert((MB_A, meta.id));
+        assert!(matches!(
+            store.delete(&MB_A, &meta.id, 100).await,
+            Err(StoreError::InProgress)
+        ));
+        store.index.lock().await.writing.remove(&(MB_A, meta.id));
+        store.delete(&MB_A, &meta.id, 100).await?;
+        assert!(!store.index.lock().await.writing.contains(&(MB_A, meta.id)));
+        assert!(matches!(
+            store.get(&MB_A, &meta.id, 100).await,
+            Err(StoreError::NotFound)
+        ));
         Ok(())
     }
 }

@@ -455,17 +455,18 @@ async fn fetch(
     // Stream in fixed chunks. The slots are held while the body is being sent, but a watchdog
     // releases them after a size-scaled deadline, so a client that stops reading cannot pin
     // download capacity (it keeps only its own connection, which the reverse proxy times out).
-    let held = Arc::new(Mutex::new(Some((permit, mailbox_slot))));
-    let watchdog = held.clone();
+    let held = ReleaseOnDrop(Arc::new(Mutex::new(Some((permit, mailbox_slot)))));
+    let watchdog = Arc::downgrade(&held.0);
     let deadline = download_deadline(size);
     tokio::spawn(async move {
         tokio::time::sleep(deadline).await;
-        if let Ok(mut slots) = watchdog.lock() {
-            slots.take();
+        if let Some(slots) = watchdog.upgrade() {
+            release(&slots);
         }
     });
     let stream =
         tokio_util::io::ReaderStream::with_capacity(file, DOWNLOAD_CHUNK).map(move |chunk| {
+            // Moved in so the slots are released as soon as the body finishes or is dropped.
             let _held = &held;
             chunk
         });
@@ -474,6 +475,24 @@ async fn fetch(
         .header(header::CONTENT_LENGTH, size)
         .body(Body::from_stream(stream))
         .map_err(|_| ApiError::Internal)
+}
+
+/// Releases whatever download slots are still held when the response body is dropped (sent in
+/// full, or the client went away), whichever of it and the watchdog comes first.
+struct ReleaseOnDrop<T>(Arc<Mutex<Option<T>>>);
+
+impl<T> Drop for ReleaseOnDrop<T> {
+    fn drop(&mut self) {
+        release(&self.0);
+    }
+}
+
+fn release<T>(slots: &Mutex<Option<T>>) {
+    // A poisoned lock still holds the slots; take them regardless.
+    let mut slots = slots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slots.take();
 }
 
 async fn remove(

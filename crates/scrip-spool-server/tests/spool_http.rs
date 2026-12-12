@@ -239,6 +239,35 @@ async fn async_handoff_put_list_get_delete() -> TestResult {
     Ok(())
 }
 
+/// Finished downloads give their slots back at once, not when the stall watchdog fires.
+#[tokio::test]
+async fn completed_downloads_release_their_slots() -> TestResult {
+    let (h, _dir) = harness(LIMITS).await?;
+    let mesh = MeshSecret::generate()?;
+    let envelope = sealed(&mesh, b"fetched many times")?;
+    let resp = h.put(&mesh, envelope, None, Some(h.solve(&mesh)?)).await?;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let id_hex = h.list(&mesh).await?[0]["id"]
+        .as_str()
+        .ok_or("missing id")?
+        .to_owned();
+    let id = id_bytes(&id_hex)?;
+    // More sequential fetches than the per-mailbox and global download caps.
+    for _ in 0..12 {
+        let resp = h
+            .signed(
+                h.http.get(h.url(&mesh, Some(&id_hex))),
+                &mesh,
+                &id_scope(SpoolMethod::Get, id),
+            )?
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        resp.bytes().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn rejects_unsigned_forged_replayed_and_tampered_requests() -> TestResult {
     let (h, _dir) = harness(LIMITS).await?;
