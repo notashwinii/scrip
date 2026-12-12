@@ -806,46 +806,71 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 
 /// Refuses a data directory another local user could tamper with: one that is a symlink, is not
 /// owned by this user, or is world-writable. One of ours that the group can access is chmodded
-/// to 0700. Also refuses database files owned by someone else, and a database path that is
-/// a symlink (a planted link could redirect secrets elsewhere).
+/// to 0700, but only while it holds nothing besides this device's database files (each owned by
+/// this user), so a shared directory is never silently closed. Also refuses a database path that
+/// is a symlink (a planted link could redirect secrets elsewhere). The directory is inspected
+/// and changed through one descriptor opened without following symlinks.
 #[cfg(unix)]
 fn check_data_dir(dir: &Path) -> Result<()> {
+    use rustix::fs::{Mode, OFlags};
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(CoreError::Invalid(
-            "data directory must be a real directory, not a symlink".into(),
-        ));
-    }
-    if meta.uid() != rustix::process::geteuid().as_raw() {
+    let not_real =
+        || CoreError::Invalid("data directory must be a real directory, not a symlink".into());
+    let fd = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| match e {
+        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => not_real(),
+        e => CoreError::Io(e.into()),
+    })?;
+    let stat = rustix::fs::fstat(&fd).map_err(std::io::Error::from)?;
+    let uid = rustix::process::geteuid().as_raw();
+    if stat.st_uid != uid {
         return Err(CoreError::Invalid(
             "data directory is owned by another user".into(),
         ));
     }
-    if meta.mode() & 0o002 != 0 {
+    // `st_mode` is narrower than u32 on some platforms.
+    #[allow(clippy::useless_conversion)]
+    let mode = u32::from(stat.st_mode) & 0o7777;
+    if mode & 0o002 != 0 {
         return Err(CoreError::Invalid(
             "data directory is writable by all users; chmod it to 0700".into(),
         ));
     }
-    if meta.mode() & 0o077 != 0 {
-        // Our own directory, open to the group (e.g. created under umask 002): close it, then
-        // check below that nothing planted a database file of its own.
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    for suffix in ["", "-wal", "-shm"] {
-        let mut name = dir.join(DB_FILE).into_os_string();
-        name.push(suffix);
-        if let Ok(m) = std::fs::symlink_metadata(&name) {
+    let ours: Vec<std::ffi::OsString> = ["", "-wal", "-shm", "-journal"]
+        .iter()
+        .map(|suffix| {
+            let mut name = std::ffi::OsString::from(DB_FILE);
+            name.push(suffix);
+            name
+        })
+        .collect();
+    for name in &ours {
+        if let Ok(m) = std::fs::symlink_metadata(dir.join(name)) {
             if m.file_type().is_symlink() {
                 return Err(CoreError::Invalid("database path is a symlink".into()));
             }
-            if m.uid() != meta.uid() {
+            if m.uid() != uid {
                 return Err(CoreError::Invalid(
                     "database file is owned by another user".into(),
                 ));
             }
         }
+    }
+    if mode & 0o077 != 0 {
+        for entry in std::fs::read_dir(dir)? {
+            if !ours.contains(&entry?.file_name()) {
+                return Err(CoreError::Invalid(
+                    "data directory is shared with other files and open to other users; use a \
+                     dedicated directory or chmod it to 0700"
+                        .into(),
+                ));
+            }
+        }
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(std::io::Error::from)?;
     }
     Ok(())
 }

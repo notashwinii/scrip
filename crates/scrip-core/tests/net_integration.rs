@@ -6,6 +6,7 @@ use scrip_core::net::{
     Confirm, MeshNode, NetConfig, PairingPrompt, SharedEngine, approve_all, with_engine,
 };
 use scrip_core::{CoreError, Engine, Item, NewItem, Result, now_ms};
+use scrip_proto::frames::{SyncFrame, decode_frame, encode_frame, frame_len};
 
 struct Peer {
     node: MeshNode,
@@ -407,7 +408,7 @@ async fn a_device_with_local_data_cannot_join() -> Result<()> {
 }
 
 /// Relayed history can list another mesh's devices, but the two meshes' devices still refuse
-/// to exchange anything because their mesh tags differ.
+/// to exchange anything because neither can prove it holds the other's mesh secret.
 #[tokio::test(flavor = "multi_thread")]
 async fn devices_of_different_meshes_never_sync() -> Result<()> {
     let a = peer("a").await?;
@@ -426,8 +427,14 @@ async fn devices_of_different_meshes_never_sync() -> Result<()> {
     with_engine(&a.engine, move |e| e.add_device(&c_id, "c", now_ms())).await?;
     with_engine(&c.engine, move |e| e.add_device(&a_id, "a", now_ms())).await?;
 
-    assert!(a.node.sync_with(c.node.addr()).await.is_err());
-    assert!(c.node.sync_with(a.node.addr()).await.is_err());
+    assert!(matches!(
+        a.node.sync_with(c.node.addr()).await,
+        Err(CoreError::NotAMember(_))
+    ));
+    assert!(matches!(
+        c.node.sync_with(a.node.addr()).await,
+        Err(CoreError::NotAMember(_))
+    ));
     assert!(
         with_engine(&a.engine, |e| e.feed(now_ms(), None, 10, 0))
             .await?
@@ -464,5 +471,83 @@ async fn only_one_approval_prompt_per_invite() -> Result<()> {
         1,
         "only one prompt was shown"
     );
+    Ok(())
+}
+
+fn io<E: std::fmt::Display>(e: E) -> CoreError {
+    CoreError::Net(e.to_string())
+}
+
+async fn read_sync_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<SyncFrame> {
+    let mut header = [0u8; 4];
+    recv.read_exact(&mut header).await.map_err(io)?;
+    let mut body = vec![0u8; frame_len(header).map_err(io)?];
+    recv.read_exact(&mut body).await.map_err(io)?;
+    decode_frame(&body).map_err(io)
+}
+
+/// A listed device that does not hold the mesh secret gets nothing. Reflecting the responder's
+/// own proof back is refused, and the `Hello` and burn list sent right behind it are never read.
+#[tokio::test(flavor = "multi_thread")]
+async fn reflected_sync_proof_is_refused_before_anything_is_read() -> Result<()> {
+    let a = peer("a").await?;
+    let item = add(&a, "keep me").await?;
+    let intruder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+        .relay_mode(iroh::RelayMode::Disabled)
+        .clear_address_lookup()
+        .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().map_err(io)?)
+        .map_err(io)?
+        .bind()
+        .await
+        .map_err(io)?;
+    let intruder_id = hex::encode(intruder.id().as_bytes());
+    with_engine(&a.engine, move |e| {
+        e.add_device(&intruder_id, "x", now_ms())
+    })
+    .await?;
+
+    let conn = intruder
+        .connect(a.node.addr(), b"/scrip/sync/1")
+        .await
+        .map_err(io)?;
+    let (mut send, mut recv) = conn.open_bi().await.map_err(io)?;
+    let nonce = [7u8; 32];
+    send.write_all(&encode_frame(&SyncFrame::Challenge { nonce }).map_err(io)?)
+        .await
+        .map_err(io)?;
+    let SyncFrame::Proof { mac, .. } = read_sync_frame(&mut recv).await? else {
+        return Err(CoreError::Net("expected the responder's proof".into()));
+    };
+    for frame in [
+        SyncFrame::Proof { nonce, mac },
+        SyncFrame::Hello {
+            version_vector: Vec::new(),
+        },
+        SyncFrame::Burned {
+            item_ids: vec![item.id.clone()],
+            more: false,
+        },
+    ] {
+        // The responder may already have closed the connection.
+        let Ok(bytes) = encode_frame(&frame) else {
+            break;
+        };
+        if send.write_all(&bytes).await.is_err() {
+            break;
+        }
+    }
+    assert!(
+        read_sync_frame(&mut recv).await.is_err(),
+        "nothing follows a refused proof"
+    );
+    let id = item.id.clone();
+    let kept = with_engine(&a.engine, move |e| e.item(&id)).await?;
+    assert_eq!(text(&a, &kept.id).await?.as_deref(), Some("keep me"));
+    assert!(
+        with_engine(&a.engine, |e| Ok(e.burned_ids()))
+            .await?
+            .is_empty()
+    );
+    intruder.close().await;
     Ok(())
 }

@@ -15,6 +15,9 @@ use crate::model::{ContentRecord, ItemContent, MAX_CONTENT_RECORD};
 
 /// Bytes read per step while filling a frame body.
 const READ_STEP: usize = 64 * 1024;
+/// Handshake frames (`Challenge`, `Proof`) are tiny; nothing large is read before the peer has
+/// proven it belongs to the mesh.
+const MAX_HANDSHAKE_FRAME: usize = 128;
 /// Pairing frames are tiny (a token, a name, or a secret); anything larger is hostile.
 const MAX_PAIR_FRAME: usize = 256;
 /// Most chunks one chunked message may use (honest peers stay far below this).
@@ -165,8 +168,13 @@ impl FrameReader {
         decode_pair_frame(&body).map_err(Into::into)
     }
 
+    async fn recv_handshake(&mut self) -> Result<SyncFrame> {
+        let body = self.read_body(MAX_HANDSHAKE_FRAME).await?;
+        decode_frame(&body).map_err(Into::into)
+    }
+
     pub async fn recv_challenge(&mut self) -> Result<[u8; 32]> {
-        match self.recv().await? {
+        match self.recv_handshake().await? {
             SyncFrame::Challenge { nonce } => Ok(nonce),
             other => Err(unexpected(&other)),
         }
@@ -174,7 +182,7 @@ impl FrameReader {
 
     /// Returns the peer's `(nonce, mac)`.
     pub async fn recv_proof(&mut self) -> Result<([u8; 32], [u8; 32])> {
-        match self.recv().await? {
+        match self.recv_handshake().await? {
             SyncFrame::Proof { nonce, mac } => Ok((nonce, mac)),
             other => Err(unexpected(&other)),
         }

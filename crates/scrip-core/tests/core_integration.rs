@@ -711,6 +711,26 @@ fn unsafe_data_directories_are_refused() -> Result<()> {
             "a group-writable directory of ours is closed, not refused"
         );
 
+        let shared_home = root.path().join("home");
+        std::fs::create_dir(&shared_home)?;
+        std::fs::write(shared_home.join("notes.txt"), b"not ours")?;
+        std::fs::set_permissions(&shared_home, std::fs::Permissions::from_mode(0o755))?;
+        assert!(
+            Engine::open(&shared_home, "a").is_err(),
+            "a directory shared with other files is refused, not chmodded"
+        );
+        assert_eq!(
+            std::fs::metadata(&shared_home)?.permissions().mode() & 0o777,
+            0o755
+        );
+
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&grouped, &link)?;
+        assert!(
+            Engine::open(&link, "a").is_err(),
+            "a symlinked data directory is refused"
+        );
+
         let private = root.path().join("private");
         std::fs::create_dir(&private)?;
         std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))?;
