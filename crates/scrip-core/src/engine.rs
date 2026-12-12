@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db::{Db, SaveSet};
-use crate::doc::{MAX_SCRATCHPAD, ScripDoc};
+use crate::doc::ScripDoc;
 use crate::error::Result;
 use crate::model::{
     ContentRecord, Item, ItemContent, ItemKind, ItemMeta, ItemStatus, MAX_CONTENT_RECORD, NewItem,
@@ -229,8 +229,8 @@ impl Engine {
         self.doc.updates_since(their_vv)
     }
 
-    /// Imports remote updates, records and purges anything they burned, and persists. Any
-    /// failure (including an oversized scratchpad) rolls memory back to the stored state.
+    /// Imports remote updates, records and purges anything they burned, trims an oversized
+    /// scratchpad, and persists. Any failure rolls memory back to the stored state.
     pub fn apply_remote(&mut self, updates: &[u8], now_ms: i64) -> Result<bool> {
         let result = self.try_apply_remote(updates, now_ms);
         if result.is_err() {
@@ -243,24 +243,23 @@ impl Engine {
         if !self.doc.apply_updates(updates)? {
             return Ok(false);
         }
-        if self.doc.scratchpad().len() > MAX_SCRATCHPAD {
-            return Err(CoreError::InlineTooLarge {
-                len: self.doc.scratchpad().len(),
-                max: MAX_SCRATCHPAD,
-            });
-        }
+        // Never reject a causally complete import (that would wedge sync forever); instead pull
+        // an oversized merged scratchpad back under the cap with a local edit that syncs out.
+        self.doc.enforce_scratchpad_cap()?;
         let newly_burned: Vec<String> = self
             .doc
-            .all_items()
+            .burned_ids_raw()
             .into_iter()
-            .filter(|m| m.status == ItemStatus::Burned && !self.burned.contains(&m.id))
-            .map(|m| m.id)
+            .filter(|id| !self.burned.contains(id))
             .collect();
-        let stored = self.db.content_ids()?;
-        let delete: Vec<String> = newly_burned
-            .iter()
-            .filter(|id| stored.contains(*id))
-            .cloned()
+        // Destroy content for burned ids and for anything that no longer resolves to a
+        // well-formed item.
+        let well_formed: HashSet<String> = self.doc.all_items().into_iter().map(|m| m.id).collect();
+        let delete: Vec<String> = self
+            .db
+            .content_ids()?
+            .into_iter()
+            .filter(|id| newly_burned.contains(id) || !well_formed.contains(id))
             .collect();
         self.try_persist(now_ms, true, &[], &delete, &newly_burned)?;
         Ok(true)

@@ -284,7 +284,7 @@ fn local_burn_record_survives_crdt_tampering() -> Result<()> {
 }
 
 #[test]
-fn oversized_remote_scratchpad_is_rejected_and_rolled_back() -> Result<()> {
+fn oversized_merged_scratchpad_is_trimmed_without_wedging_sync() -> Result<()> {
     let mut honest = Engine::in_memory("honest")?;
     honest.set_scratchpad("keep")?;
     // Two peers each stay under the cap locally, but their concurrent edits merge past it.
@@ -299,12 +299,45 @@ fn oversized_remote_scratchpad_is_rejected_and_rolled_back() -> Result<()> {
     r1.apply_updates(&r2.updates_since(&r1.version_vector())?)?;
     assert!(r1.scratchpad().len() > MAX_SCRATCHPAD);
 
+    // Accepted (sync keeps working) but trimmed back under the cap with a local edit...
+    assert!(honest.apply_remote(&r1.updates_since(&honest.version_vector())?, NOW)?);
+    assert!(honest.scratchpad().len() <= MAX_SCRATCHPAD);
+    // ...which converges the peer too.
+    r1.apply_updates(&honest.updates_since(&r1.version_vector())?)?;
+    assert_eq!(r1.scratchpad(), honest.scratchpad());
+    let item = honest.add(
+        NewItem::Text {
+            text: "later".into(),
+        },
+        NOW + 1,
+    )?;
+    r1.apply_updates(&honest.updates_since(&r1.version_vector())?)?;
+    assert!(r1.item(&item.id).is_ok());
+    Ok(())
+}
+
+/// A peer burns an item and corrupts its other fields in the same update, hoping the burn is
+/// skipped as "malformed" and the content survives.
+#[test]
+fn burn_hidden_behind_a_malformed_item_still_purges() -> Result<()> {
+    let mut honest = Engine::in_memory("honest")?;
+    let item = honest.add(
+        NewItem::Text {
+            text: "purge me".into(),
+        },
+        NOW,
+    )?;
+    let rogue = ScripDoc::new();
+    rogue.apply_updates(&honest.updates_since(&[])?)?;
+    rogue.burn_and_corrupt_for_test(&item.id)?;
+    honest.apply_remote(&rogue.updates_since(&honest.version_vector())?, NOW + 1)?;
     assert!(
         honest
-            .apply_remote(&r1.updates_since(&honest.version_vector())?, NOW)
-            .is_err()
+            .export_content(std::slice::from_ref(&item.id), NOW + 1)?
+            .is_empty()
     );
-    assert_eq!(honest.scratchpad(), "keep");
+    assert!(honest.missing_content(NOW + 1)?.is_empty());
+    assert!(feed_ids(&honest, NOW + 1)?.is_empty());
     Ok(())
 }
 

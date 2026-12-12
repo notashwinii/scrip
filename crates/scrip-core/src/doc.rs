@@ -179,6 +179,17 @@ impl ScripDoc {
         Ok(())
     }
 
+    /// Emulates a hostile peer burning an item while corrupting its other fields. Test-only.
+    #[doc(hidden)]
+    pub fn burn_and_corrupt_for_test(&self, id: &str) -> Result<()> {
+        let map = self.item_map(id)?;
+        map.insert("status", ItemStatus::Burned.as_str())
+            .map_err(crdt)?;
+        map.insert("kind", "not-a-kind").map_err(crdt)?;
+        self.doc.commit();
+        Ok(())
+    }
+
     /// Emulates a hostile peer deleting a burn marker and reactivating the item. Test-only
     /// hook: honest code never un-burns.
     #[doc(hidden)]
@@ -189,6 +200,42 @@ impl ScripDoc {
             .map_err(crdt)?;
         self.doc.commit();
         Ok(())
+    }
+
+    /// Every item id the document marks as burned, read from the raw CRDT: all keys of the
+    /// `burned` map plus any item whose `status` is `"burned"`, however malformed its other
+    /// fields are. A peer cannot hide a burn by corrupting the rest of the item.
+    pub fn burned_ids_raw(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        self.doc
+            .get_map(BURNED)
+            .for_each(|key, _| ids.push(key.to_owned()));
+        self.items().for_each(|key, value| {
+            if let ValueOrContainer::Container(c) = value
+                && let Ok(map) = c.into_map()
+                && string(&map, "status").as_deref() == Some(ItemStatus::Burned.as_str())
+            {
+                ids.push(key.to_owned());
+            }
+        });
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// Trims the scratchpad to at most [`MAX_SCRATCHPAD`] bytes (on a char boundary). Returns
+    /// whether anything was cut. The trim is an ordinary edit, so it syncs to every peer.
+    pub fn enforce_scratchpad_cap(&self) -> Result<bool> {
+        let text = self.scratchpad();
+        if text.len() <= MAX_SCRATCHPAD {
+            return Ok(false);
+        }
+        let mut cut = MAX_SCRATCHPAD;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        self.set_scratchpad(&text[..cut])?;
+        Ok(true)
     }
 
     fn is_burned(&self, id: &str) -> bool {
