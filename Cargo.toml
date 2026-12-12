@@ -28,6 +28,7 @@ iroh = "1.7"
 iroh-blobs = "0.105"
 loro = "1.20"
 postcard = { version = "1.1", features = ["use-std"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
