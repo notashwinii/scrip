@@ -86,6 +86,10 @@ struct Index {
     writing: HashSet<Key>,
     /// Recently deleted envelopes and when their tombstone lapses.
     tombstones: HashMap<Key, u64>,
+    /// Live tombstones per mailbox. Each counts against its mailbox's entry budget and the
+    /// global entry total exactly like the envelope it replaced, until it lapses, so deletes are
+    /// budget-neutral and no mailbox's tombstones can crowd out another's uploads.
+    tomb_counts: HashMap<MailboxId, usize>,
 }
 
 impl Index {
@@ -133,41 +137,57 @@ impl Index {
         self.total_entries = self.total_entries.saturating_sub(1);
     }
 
-    /// Records a tombstone. At most `per_mailbox` live tombstones are kept per mailbox, and
-    /// eviction (soonest-lapsing first) only ever touches the deleting mailbox's own entries, so
-    /// one mailbox can never weaken another's replay protection.
-    fn add_tombstone(&mut self, key: Key, now: u64, per_mailbox: usize) {
-        let mailbox = key.0;
-        let mut own: Vec<(Key, u64)> = self
-            .tombstones
-            .iter()
-            .filter(|(k, _)| k.0 == mailbox)
-            .map(|(k, until)| (*k, *until))
-            .collect();
-        if own.len() >= per_mailbox {
-            own.sort_by_key(|(_, until)| *until);
-            let excess = own.len() + 1 - per_mailbox;
-            for (k, _) in own
-                .into_iter()
-                .filter(|(_, until)| *until > now)
-                .take(excess)
-            {
-                self.tombstones.remove(&k);
+    fn forget_tombstone(&mut self, key: &Key) {
+        if self.tombstones.remove(key).is_some() {
+            if let Some(n) = self.tomb_counts.get_mut(&key.0) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    self.tomb_counts.remove(&key.0);
+                }
             }
-            self.tombstones
-                .retain(|k, until| k.0 != mailbox || *until > now);
+            self.total_entries = self.total_entries.saturating_sub(1);
+        }
+    }
+
+    /// Records a tombstone. A mailbox keeps at most `per_mailbox` of them; eviction (soonest
+    /// lapsing first) only ever touches the deleting mailbox's own tombstones.
+    fn add_tombstone(&mut self, key: Key, now: u64, per_mailbox: usize) {
+        if let Some(until) = self.tombstones.get_mut(&key) {
+            *until = now.saturating_add(TOMBSTONE_SECS);
+            return;
+        }
+        if self.tomb_counts.get(&key.0).copied().unwrap_or(0) >= per_mailbox {
+            let oldest = self
+                .tombstones
+                .iter()
+                .filter(|(k, _)| k.0 == key.0)
+                .min_by_key(|(_, until)| **until)
+                .map(|(k, _)| *k);
+            if let Some(oldest) = oldest {
+                self.forget_tombstone(&oldest);
+            }
         }
         self.tombstones
             .insert(key, now.saturating_add(TOMBSTONE_SECS));
+        *self.tomb_counts.entry(key.0).or_default() += 1;
+        self.total_entries += 1;
     }
 
-    /// Whether tombstones have outgrown the global budget; uploads are refused (fail closed)
-    /// until they lapse rather than ever dropping one.
-    fn tombstones_full(&mut self, now: u64, cap: usize) -> bool {
-        if self.tombstones.len() >= cap {
-            self.tombstones.retain(|_, until| *until > now);
+    /// Drops lapsed tombstones, returning their budget.
+    fn prune_tombstones(&mut self, now: u64) {
+        let lapsed: Vec<Key> = self
+            .tombstones
+            .iter()
+            .filter(|(_, until)| **until <= now)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in lapsed {
+            self.forget_tombstone(&key);
         }
-        self.tombstones.len() >= cap
+    }
+
+    fn mailbox_tombstones(&self, mailbox: &MailboxId) -> usize {
+        self.tomb_counts.get(mailbox).copied().unwrap_or(0)
     }
 
     fn is_tombstoned(&self, key: &Key, now: u64) -> bool {
@@ -288,8 +308,11 @@ impl Store {
             if index.is_tombstoned(&key, now) {
                 return Err(StoreError::Deleted);
             }
-            if index.tombstones_full(now, self.limits.max_total_entries) {
-                return Err(StoreError::DiskFull);
+            if index.total_entries >= self.limits.max_total_entries
+                || index.mailbox_tombstones(&mailbox) > 0
+            {
+                // Return lapsed tombstones' budget before judging the limits below.
+                index.prune_tombstones(now);
             }
             if index.writing.contains(&key) {
                 return Err(StoreError::InProgress);
@@ -314,12 +337,20 @@ impl Store {
                     {
                         return Err(StoreError::DiskFull);
                     }
-                    let fits = index.mailboxes.get(&mailbox).is_none_or(|mb| {
-                        let entries = mb.entries.len() - stale_count;
-                        entries + mb.reserved_entries < self.limits.max_mailbox_entries
-                            && mb.bytes - stale_size.min(mb.bytes) + mb.reserved_bytes + size
-                                <= self.limits.max_mailbox_bytes
-                    });
+                    // Live tombstones occupy entry slots just like the envelopes they replaced.
+                    let tombs = index.mailbox_tombstones(&mailbox);
+                    let fits = match index.mailboxes.get(&mailbox) {
+                        Some(mb) => {
+                            let entries = mb.entries.len() - stale_count;
+                            entries + mb.reserved_entries + tombs < self.limits.max_mailbox_entries
+                                && mb.bytes - stale_size.min(mb.bytes) + mb.reserved_bytes + size
+                                    <= self.limits.max_mailbox_bytes
+                        }
+                        None => {
+                            tombs < self.limits.max_mailbox_entries
+                                && size <= self.limits.max_mailbox_bytes
+                        }
+                    };
                     if !fits {
                         return Err(StoreError::MailboxFull);
                     }
@@ -498,7 +529,7 @@ impl Store {
     pub async fn sweep_expired(&self, now: u64) -> usize {
         let expired: Vec<(MailboxId, EnvelopeMeta)> = {
             let mut index = self.index.lock().await;
-            index.tombstones.retain(|_, until| *until > now);
+            index.prune_tombstones(now);
             index
                 .mailboxes
                 .iter()
@@ -915,22 +946,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tombstones_are_bounded_per_mailbox_without_touching_others() -> TestResult {
+    async fn tombstones_use_their_own_mailbox_budget_only() -> TestResult {
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path(), limits(100, 100, 3), 0).await?;
         // Mailbox B burns one envelope; its tombstone must survive A's churn.
         let b = store.put(MB_B, &env(99), 1000, 0).await?;
         store.delete(&MB_B, &b.id, 0).await?;
-        for fill in 1..=8u8 {
+        // A churns through its own budget: three deletes leave three live tombstones...
+        for fill in 1..=3u8 {
             let meta = store.put(MB_A, &env(fill), 1000, 0).await?;
             store.delete(&MB_A, &meta.id, 0).await?;
         }
-        let index = store.index.lock().await;
-        assert!(index.tombstones.keys().filter(|k| k.0 == MB_A).count() <= 3);
-        assert!(
-            index.is_tombstoned(&(MB_B, b.id), 0),
-            "another mailbox's tombstone is untouched"
-        );
+        // ...which hold A's slots until they lapse, without affecting B.
+        assert!(matches!(
+            store.put(MB_A, &env(4), 1000, 0).await,
+            Err(StoreError::MailboxFull)
+        ));
+        store.put(MB_B, &env(5), 1000, 0).await?;
+        assert!(store.index.lock().await.is_tombstoned(&(MB_B, b.id), 0));
+        // Once they lapse, A may upload again and the global count is back to live entries.
+        let later = TOMBSTONE_SECS + 1;
+        store.put(MB_A, &env(4), later + 1000, later).await?;
+        assert_eq!(store.total_entries().await, 2);
         Ok(())
     }
 }
