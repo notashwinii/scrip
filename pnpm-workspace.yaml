@@ -3,6 +3,6 @@ packages:
   - "apps/app"
   - "apps/guest-web"
 
-onlyBuiltDependencies:
-  - "@biomejs/biome"
-  - "esbuild"
+allowBuilds:
+  '@biomejs/biome': true
+  esbuild: true
