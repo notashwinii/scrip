@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use scrip_proto::pow::{MAX_CLIENT_DIFFICULTY, NEW_MAILBOX_DIFFICULTY};
+use scrip_spool_server::http::UploadTracker;
 use scrip_spool_server::{AppState, Store, StoreLimits, router, run_sweeper, system_clock};
 use tokio::sync::Semaphore;
 
@@ -62,6 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         clock,
         audience: audience.clone().into(),
         upload_slots: Arc::new(Semaphore::new(upload_slots)),
+        uploads_per_mailbox: UploadTracker::default(),
     });
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, %audience, dir = %dir.display(), "scrip-spool-server v{} listening", env!("CARGO_PKG_VERSION"));

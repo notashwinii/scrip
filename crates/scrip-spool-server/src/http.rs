@@ -8,9 +8,12 @@
 //! | DELETE | `/v1/mailbox/{mailbox}/{id}` | `Delete`          | envelope id           |
 //!
 //! PUT is ordered so that the cheap checks (headers, ownership, freshness, first-contact proof
-//! of work, declared length, a free upload slot) all pass before a single body byte is read.
+//! of work, a required `Content-Length`, a free per-mailbox and global upload slot) all pass
+//! before a single body byte is read. The body must then arrive within a deadline scaled to
+//! its declared length, so slow-trickle uploads cannot pin slots.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -41,6 +44,54 @@ pub const MAX_TTL_SECS: u64 = 48 * 60 * 60;
 const MAX_CONCURRENT_REQUESTS: usize = 512;
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const BODY_DEADLINE: Duration = Duration::from_secs(10 * 60);
+/// In-flight uploads one mailbox may hold, so a single cheap PoW cannot pin every slot.
+pub const MAX_UPLOADS_PER_MAILBOX: usize = 2;
+/// Minimum sustained upload rate; slower bodies hit the size-scaled deadline.
+const MIN_UPLOAD_BYTES_PER_SEC: u64 = 64 * 1024;
+const UPLOAD_GRACE: Duration = Duration::from_secs(30);
+
+/// Time allowed to receive a body of `len` bytes at the minimum rate.
+pub fn upload_deadline(len: usize) -> Duration {
+    UPLOAD_GRACE
+        + Duration::from_secs(u64::try_from(len).unwrap_or(u64::MAX) / MIN_UPLOAD_BYTES_PER_SEC)
+}
+
+/// Per-mailbox in-flight upload counter.
+#[derive(Clone, Default)]
+pub struct UploadTracker(Arc<Mutex<HashMap<MailboxId, usize>>>);
+
+pub struct UploadGuard {
+    tracker: UploadTracker,
+    mailbox: MailboxId,
+}
+
+impl UploadTracker {
+    fn try_begin(&self, mailbox: MailboxId) -> Option<UploadGuard> {
+        let mut map = self.0.lock().ok()?;
+        let count = map.entry(mailbox).or_default();
+        if *count >= MAX_UPLOADS_PER_MAILBOX {
+            return None;
+        }
+        *count += 1;
+        Some(UploadGuard {
+            tracker: self.clone(),
+            mailbox,
+        })
+    }
+}
+
+impl Drop for UploadGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.tracker.0.lock()
+            && let Some(count) = map.get_mut(&self.mailbox)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.mailbox);
+            }
+        }
+    }
+}
 
 /// Source of "now" so tests can exercise TTL and replay windows deterministically.
 pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -62,6 +113,7 @@ pub struct AppState {
     pub audience: Arc<str>,
     /// Bounds memory held by in-flight upload bodies (each up to ~26 MiB).
     pub upload_slots: Arc<Semaphore>,
+    pub uploads_per_mailbox: UploadTracker,
 }
 
 #[derive(Debug)]
@@ -70,6 +122,8 @@ pub enum ApiError {
     Unauthorized,
     PowRequired(u32),
     TooLarge,
+    LengthRequired,
+    Timeout,
     Busy,
     Store(StoreError),
 }
@@ -99,6 +153,8 @@ impl IntoResponse for ApiError {
                 Some(bits),
             ),
             Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "too_large", None),
+            Self::LengthRequired => (StatusCode::LENGTH_REQUIRED, "length_required", None),
+            Self::Timeout => (StatusCode::REQUEST_TIMEOUT, "upload_too_slow", None),
             Self::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy", None),
             Self::Store(StoreError::MailboxFull) => {
                 (StatusCode::INSUFFICIENT_STORAGE, "mailbox_full", None)
@@ -210,19 +266,28 @@ async fn put(
         }
     }
 
-    let declared =
-        header_str(&headers, header::CONTENT_LENGTH.as_str()).and_then(|v| v.parse::<usize>().ok());
-    if declared.is_some_and(|len| len > max_sealed_len()) {
+    let declared = header_str(&headers, header::CONTENT_LENGTH.as_str())
+        .and_then(|v| v.parse::<usize>().ok())
+        .ok_or(ApiError::LengthRequired)?;
+    if declared > max_sealed_len() {
         return Err(ApiError::TooLarge);
     }
+    let _mailbox_slot = state
+        .uploads_per_mailbox
+        .try_begin(mailbox)
+        .ok_or(ApiError::Busy)?;
     let _slot = state
         .upload_slots
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::Busy)?;
-    let bytes = axum::body::to_bytes(body, max_sealed_len())
-        .await
-        .map_err(|_| ApiError::TooLarge)?;
+    let bytes = tokio::time::timeout(
+        upload_deadline(declared),
+        axum::body::to_bytes(body, declared),
+    )
+    .await
+    .map_err(|_| ApiError::Timeout)?
+    .map_err(|_| ApiError::TooLarge)?;
     if !is_well_formed(&bytes) {
         return Err(ApiError::BadRequest("bad_envelope"));
     }
@@ -277,4 +342,32 @@ async fn remove(
     authorize(&state, &headers, &mailbox, SpoolMethod::Delete, id)?;
     state.store.delete(&mailbox, &id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadline_scales_with_declared_length() {
+        assert_eq!(upload_deadline(0), UPLOAD_GRACE);
+        assert_eq!(
+            upload_deadline(64 * 1024 * 10),
+            UPLOAD_GRACE + Duration::from_secs(10)
+        );
+        assert!(upload_deadline(max_sealed_len()) < BODY_DEADLINE);
+    }
+
+    #[test]
+    fn per_mailbox_uploads_are_capped_and_released() {
+        let tracker = UploadTracker::default();
+        let a = MailboxId([1; 32]);
+        let first = tracker.try_begin(a);
+        let second = tracker.try_begin(a);
+        assert!(first.is_some() && second.is_some());
+        assert!(tracker.try_begin(a).is_none());
+        assert!(tracker.try_begin(MailboxId([2; 32])).is_some());
+        drop(first);
+        assert!(tracker.try_begin(a).is_some());
+    }
 }

@@ -11,7 +11,7 @@ use scrip_proto::spool_auth::{
     HEADER_PUBKEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, RequestScope, SpoolMethod, sign_request,
 };
 use scrip_proto::{MeshSecret, pow};
-use scrip_spool_server::http::{HEADER_POW, HEADER_TTL, MAX_TTL_SECS};
+use scrip_spool_server::http::{HEADER_POW, HEADER_TTL, MAX_TTL_SECS, UploadTracker};
 use scrip_spool_server::{AppState, Store, StoreLimits, router};
 use serde_json::Value;
 use tokio::sync::Semaphore;
@@ -47,6 +47,7 @@ impl Harness {
             clock: Arc::new(move || clock_now.load(Ordering::SeqCst)),
             audience: AUDIENCE.into(),
             upload_slots: Arc::new(Semaphore::new(4)),
+            uploads_per_mailbox: UploadTracker::default(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
@@ -481,5 +482,33 @@ async fn envelopes_survive_a_server_restart() -> TestResult {
             .status(),
         StatusCode::CREATED
     );
+    Ok(())
+}
+
+/// A chunked upload has no `Content-Length`, so it is refused before any body byte is read.
+#[tokio::test]
+async fn put_without_declared_length_is_refused() -> TestResult {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (h, _dir) = harness(LIMITS).await?;
+    let mesh = MeshSecret::generate()?;
+    let auth = sign_request(&mesh.mailbox_signing_key(), &list_scope(), h.now())?;
+    let addr = h.base.trim_start_matches("http://");
+    let mut sock = tokio::net::TcpStream::connect(addr).await?;
+    let request = format!(
+        "PUT /v1/mailbox/{} HTTP/1.1\r\nHost: {addr}\r\n{HEADER_PUBKEY}: {}\r\n{HEADER_TIMESTAMP}: {}\r\n\
+         {HEADER_SIGNATURE}: {}\r\n{HEADER_POW}: {}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+         1\r\nx\r\n0\r\n\r\n",
+        mesh.mailbox_id().to_hex(),
+        auth.pubkey_hex(),
+        auth.timestamp_secs,
+        auth.signature_hex(),
+        h.solve(&mesh)?,
+    );
+    sock.write_all(request.as_bytes()).await?;
+    let mut response = String::new();
+    sock.read_to_string(&mut response).await?;
+    assert!(response.starts_with("HTTP/1.1 411"), "{response}");
+    assert!(response.contains("length_required"));
     Ok(())
 }
