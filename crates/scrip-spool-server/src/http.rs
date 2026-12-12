@@ -74,6 +74,12 @@ pub fn required_progress(elapsed: Duration, declared: usize) -> usize {
     usize::try_from(paid).unwrap_or(usize::MAX).min(declared)
 }
 
+/// How long a download may hold its slots: a grace period plus the time to send `size` bytes at
+/// a modest minimum rate.
+pub fn download_deadline(size: u64) -> Duration {
+    Duration::from_secs(30 + size / (64 * 1024))
+}
+
 /// Time allowed to receive a body of `len` bytes at the minimum rate.
 pub fn upload_deadline(len: usize) -> Duration {
     UPLOAD_GRACE
@@ -365,11 +371,11 @@ async fn put(
         }
     }
 
-    let _mailbox_slot = state
+    let mailbox_slot = state
         .uploads_per_mailbox
         .try_begin(mailbox)
         .ok_or(ApiError::Busy)?;
-    let _slot = state
+    let slot = state
         .upload_slots
         .clone()
         .try_acquire_owned()
@@ -404,6 +410,9 @@ async fn put(
     // reservation or an untracked file behind.
     let store = state.store.clone();
     let meta = tokio::spawn(async move {
+        // The slots travel with the body until it is durably committed, so a client that hangs up
+        // cannot free capacity while its bytes are still in memory.
+        let _held = (slot, mailbox_slot);
         store
             .put_hashed(mailbox, body_hash, &bytes, expires_at, now)
             .await
@@ -443,10 +452,21 @@ async fn fetch(
         .store
         .open_envelope(&mailbox, &id, (state.clock)())
         .await?;
-    // Stream in fixed chunks; the download slot is held until the body is fully sent or dropped.
+    // Stream in fixed chunks. The slots are held while the body is being sent, but a watchdog
+    // releases them after a size-scaled deadline, so a client that stops reading cannot pin
+    // download capacity (it keeps only its own connection, which the reverse proxy times out).
+    let held = Arc::new(Mutex::new(Some((permit, mailbox_slot))));
+    let watchdog = held.clone();
+    let deadline = download_deadline(size);
+    tokio::spawn(async move {
+        tokio::time::sleep(deadline).await;
+        if let Ok(mut slots) = watchdog.lock() {
+            slots.take();
+        }
+    });
     let stream =
         tokio_util::io::ReaderStream::with_capacity(file, DOWNLOAD_CHUNK).map(move |chunk| {
-            let _held = (&permit, &mailbox_slot);
+            let _held = &held;
             chunk
         });
     Response::builder()

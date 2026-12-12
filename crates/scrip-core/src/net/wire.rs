@@ -162,9 +162,12 @@ impl FrameReader {
         decode_pair_frame(&body).map_err(Into::into)
     }
 
-    pub async fn recv_hello(&mut self) -> Result<Vec<u8>> {
+    pub async fn recv_hello(&mut self) -> Result<([u8; 32], Vec<u8>)> {
         match self.recv().await? {
-            SyncFrame::Hello { version_vector } => Ok(version_vector),
+            SyncFrame::Hello {
+                mesh_tag,
+                version_vector,
+            } => Ok((mesh_tag, version_vector)),
             other => Err(unexpected(&other)),
         }
     }
@@ -256,6 +259,9 @@ impl FrameReader {
                     if (more && item_ids.is_empty())
                         || chunks > MAX_CHUNKS
                         || all.len() + item_ids.len() > MAX_SYNC_BURNS
+                        || item_ids
+                            .iter()
+                            .any(|id| id.len() != 36 || uuid::Uuid::parse_str(id).is_err())
                     {
                         return Err(CoreError::Net("malformed burn list".into()));
                     }

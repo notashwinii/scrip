@@ -8,7 +8,7 @@ pub mod model;
 pub mod net;
 pub mod url_clean;
 
-pub use engine::{Engine, now_ms};
+pub use engine::{Engine, now_ms, reset_data_dir};
 pub use error::{CoreError, Result};
 pub use model::{BlobRef, Item, ItemContent, ItemKind, ItemMeta, ItemStatus, NewItem};
 pub use scrip_proto::{SCRIP_PAIR_ALPN, SCRIP_SYNC_ALPN};

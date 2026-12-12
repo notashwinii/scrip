@@ -41,8 +41,12 @@ impl std::fmt::Debug for ContentWire {
 /// text), only frame kinds and sizes.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncFrame {
-    /// Opening message: sender's encoded Loro `VersionVector`.
-    Hello { version_vector: Vec<u8> },
+    /// Opening message: the sender's mesh tag (see `MeshSecret::mesh_tag`) and its encoded
+    /// Loro `VersionVector`.
+    Hello {
+        mesh_tag: [u8; 32],
+        version_vector: Vec<u8>,
+    },
     /// A chunk of Loro update bytes the receiver is missing; `more` marks further chunks.
     Updates { data: Vec<u8>, more: bool },
     /// Item ids whose content the sender lacks (at most [`MAX_WANT_IDS`], enforced while
@@ -72,7 +76,7 @@ pub enum SyncFrame {
 impl std::fmt::Debug for SyncFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Hello { version_vector } => f
+            Self::Hello { version_vector, .. } => f
                 .debug_struct("Hello")
                 .field("vv_len", &version_vector.len())
                 .finish(),
@@ -310,6 +314,7 @@ mod tests {
     fn sync_and_pair_frames_round_trip() -> Result<()> {
         let sync = [
             SyncFrame::Hello {
+                mesh_tag: [2; 32],
                 version_vector: vec![1, 2, 3],
             },
             SyncFrame::Updates {

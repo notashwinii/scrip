@@ -34,7 +34,7 @@ const BURN_SCAN_WINDOW: i32 = 10_000;
 pub fn clamp_device_name(name: &str) -> String {
     let clean: String = name
         .chars()
-        .filter(|c| !c.is_control() && !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'))
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{2028}' | '\u{2029}'))
         .collect();
     let mut cut = clean.len().min(MAX_DEVICE_NAME);
     while !clean.is_char_boundary(cut) {
@@ -281,6 +281,14 @@ impl ScripDoc {
         self.item_map(id)?
             .insert("content_commit", commit)
             .map_err(crdt)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// Emulates a hostile member deleting an item's metadata entirely. Test-only.
+    #[doc(hidden)]
+    pub fn delete_item_for_test(&self, id: &str) -> Result<()> {
+        self.items().delete(id).map_err(crdt)?;
         self.doc.commit();
         Ok(())
     }

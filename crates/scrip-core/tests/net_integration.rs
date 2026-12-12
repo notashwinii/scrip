@@ -405,3 +405,64 @@ async fn a_device_with_local_data_cannot_join() -> Result<()> {
     );
     Ok(())
 }
+
+/// Relayed history can list another mesh's devices, but the two meshes' devices still refuse
+/// to exchange anything because their mesh tags differ.
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_of_different_meshes_never_sync() -> Result<()> {
+    let a = peer("a").await?;
+    let b = peer("b").await?;
+    b.node.join(&a.node.invite().await?, &approve_all()).await?;
+    let c = peer("c").await?;
+    let d = peer("d").await?;
+    d.node.join(&c.node.invite().await?, &approve_all()).await?;
+    add(&c, "mesh two secret").await?;
+
+    // Simulate the relay: each side now lists the other as a member.
+    let (a_id, c_id) = (
+        hex::encode(a.node.id().as_bytes()),
+        hex::encode(c.node.id().as_bytes()),
+    );
+    with_engine(&a.engine, move |e| e.add_device(&c_id, "c", now_ms())).await?;
+    with_engine(&c.engine, move |e| e.add_device(&a_id, "a", now_ms())).await?;
+
+    assert!(a.node.sync_with(c.node.addr()).await.is_err());
+    assert!(c.node.sync_with(a.node.addr()).await.is_err());
+    assert!(
+        with_engine(&a.engine, |e| e.feed(now_ms(), None, 10, 0))
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
+/// Two devices race to use the same invite: only one approval prompt opens.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_one_approval_prompt_per_invite() -> Result<()> {
+    let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = prompts.clone();
+    let slow: Confirm = Arc::new(move |_| {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            true
+        })
+    });
+    let laptop = peer_with("laptop", slow).await?;
+    let ticket = laptop.node.invite().await?;
+    let p1 = peer("p1").await?;
+    let p2 = peer("p2").await?;
+    let ok = approve_all();
+    let (r1, r2) = tokio::join!(p1.node.join(&ticket, &ok), p2.node.join(&ticket, &ok));
+    assert_eq!(
+        usize::from(r1.is_ok()) + usize::from(r2.is_ok()),
+        1,
+        "exactly one device pairs"
+    );
+    assert_eq!(
+        prompts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only one prompt was shown"
+    );
+    Ok(())
+}

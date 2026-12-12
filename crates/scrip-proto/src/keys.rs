@@ -10,6 +10,7 @@ use crate::{ProtoError, Result};
 const ENVELOPE_KEY_CONTEXT: &str = "scrip-envelope-key-v1 2026-12-12";
 const MAILBOX_AUTH_CONTEXT: &str = "scrip-mailbox-auth-v1 2026-12-12";
 const MAILBOX_ID_CONTEXT: &str = "scrip-mailbox-id-v1 2026-12-12";
+const MESH_TAG_CONTEXT: &str = "scrip-mesh-tag-v1 2026-12-13";
 
 /// Fills a fixed-size array from the operating system CSPRNG.
 pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
@@ -54,6 +55,12 @@ impl MeshSecret {
     pub fn mailbox_signing_key(&self) -> SigningKey {
         let seed = zeroize::Zeroizing::new(blake3::derive_key(MAILBOX_AUTH_CONTEXT, &self.0));
         SigningKey::from_bytes(&seed)
+    }
+
+    /// Public identifier of this mesh, exchanged at the start of every sync so devices of
+    /// different meshes never exchange data (even if relayed history lists them as members).
+    pub fn mesh_tag(&self) -> [u8; 32] {
+        blake3::derive_key(MESH_TAG_CONTEXT, &self.0)
     }
 
     /// The mailbox this mesh reads and writes on the Blind Spool.

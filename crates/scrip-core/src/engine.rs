@@ -79,7 +79,10 @@ impl Engine {
     /// holds the directory.
     pub fn open(data_dir: &Path, author: impl Into<String>) -> Result<Self> {
         create_private_dir(data_dir)?;
+        check_data_dir(data_dir)?;
         let path = data_dir.join(DB_FILE);
+        // Tighten an existing database (and side files) before SQLite reads or writes anything.
+        restrict_files(&path)?;
         let db = Db::open(&path)?;
         restrict_files(&path)?;
         Self::with_db(db, author.into())
@@ -312,6 +315,11 @@ impl Engine {
             .map(MeshSecret::from_bytes)
     }
 
+    /// Public tag of this device's mesh (derived from the mesh secret).
+    pub fn mesh_tag(&mut self) -> Result<[u8; 32]> {
+        Ok(self.mesh_secret()?.mesh_tag())
+    }
+
     /// Whether this device already belongs to a mesh with other devices.
     /// This is a local fact (set when this device joins a mesh or admits a joiner), not read
     /// from the CRDT, which any peer could edit to make the device look unpaired.
@@ -361,6 +369,11 @@ impl Engine {
         inviter_name: &str,
         now_ms: i64,
     ) -> Result<()> {
+        if self.has_local_data() {
+            return Err(CoreError::Invalid(
+                "this device has local items or notes; reset it before joining a mesh".into(),
+            ));
+        }
         if self.is_paired() {
             return Err(CoreError::Invalid(
                 "this device is already paired; reset it before joining another mesh".into(),
@@ -477,27 +490,24 @@ impl Engine {
     /// Every item id this device has seen burned, for exchange during sync. CRDT burn operations
     /// can be suppressed by a peer forging operation ids, so burns also travel by value.
     pub fn burned_ids(&self) -> Vec<String> {
-        // Only burns of items in the document: a peer can't make this list grow with junk ids.
-        let known: HashSet<String> = self.doc.raw_item_ids().into_iter().collect();
-        let mut ids: Vec<String> = self
-            .burned
-            .iter()
-            .filter(|id| known.contains(*id))
-            .cloned()
-            .collect();
+        let mut ids: Vec<String> = self.burned.iter().cloned().collect();
         ids.sort();
         ids
     }
 
-    /// Applies burns a peer reported by value, for items this device knows: records them
-    /// locally, destroys their content, and re-asserts each burn in the CRDT so it keeps
-    /// propagating. Unknown ids are ignored (never stored), so call this again after the
-    /// sync's CRDT updates land. Returns how many were new.
+    /// Applies burns a peer reported by value for items this device knows, either in the
+    /// document or by holding their content (a hostile member may have deleted the item's
+    /// metadata): records them, destroys their content, and re-asserts each burn in the CRDT so
+    /// it keeps propagating. Ids matching nothing local are ignored (never stored), so call this
+    /// again after the sync's CRDT updates land. Returns how many were new.
     pub fn apply_peer_burns(&mut self, ids: &[String], now_ms: i64) -> Result<usize> {
         let known: HashSet<String> = self.doc.raw_item_ids().into_iter().collect();
+        let stored = self.db.content_ids()?;
         let mut fresh: Vec<String> = ids
             .iter()
-            .filter(|id| known.contains(*id) && !self.burned.contains(*id))
+            .filter(|id| {
+                (known.contains(*id) || stored.contains(*id)) && !self.burned.contains(*id)
+            })
             .cloned()
             .collect();
         fresh.sort();
@@ -510,7 +520,6 @@ impl Engine {
                 self.doc.burn(id)?;
             }
         }
-        let stored = self.db.content_ids()?;
         let delete: Vec<String> = fresh
             .iter()
             .filter(|id| stored.contains(*id))
@@ -620,6 +629,13 @@ impl Engine {
             let Some(rec) = self.db.content(id)? else {
                 continue;
             };
+            // Never serve a record that no longer opens the item's (pinned) commitment.
+            if !retained
+                .get(id)
+                .is_some_and(|m| rec.opens(id, &m.content_commit))
+            {
+                continue;
+            }
             let size = id.len()
                 + rec.salt.len()
                 + serde_json::to_vec(&rec.content).map_or(usize::MAX, |b| b.len());
@@ -754,6 +770,21 @@ fn build_content(new: NewItem) -> Result<(ItemKind, ItemContent)> {
     })
 }
 
+/// Erases this device's Scrip data in `data_dir` (database, mesh secret, node identity, items),
+/// returning it to a fresh, unpaired state. The engine for that directory must be closed.
+/// Deleted content is not recoverable.
+pub fn reset_data_dir(data_dir: &Path) -> Result<()> {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = data_dir.join(DB_FILE).into_os_string();
+        name.push(suffix);
+        match std::fs::remove_file(&name) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 fn create_private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
@@ -763,6 +794,43 @@ fn create_private_dir(dir: &Path) -> Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
+    Ok(())
+}
+
+/// Refuses a data directory another local user could tamper with: one that is a symlink, is not
+/// owned by this user, or is writable by group or others. Also refuses a database path that is
+/// a symlink (a planted link could redirect secrets elsewhere).
+#[cfg(unix)]
+fn check_data_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CoreError::Invalid(
+            "data directory must be a real directory, not a symlink".into(),
+        ));
+    }
+    if meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(CoreError::Invalid(
+            "data directory is owned by another user".into(),
+        ));
+    }
+    if meta.mode() & 0o022 != 0 {
+        return Err(CoreError::Invalid(
+            "data directory is writable by other users; chmod it to 0700".into(),
+        ));
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = dir.join(DB_FILE).into_os_string();
+        name.push(suffix);
+        if std::fs::symlink_metadata(&name).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(CoreError::Invalid("database path is a symlink".into()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_data_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 

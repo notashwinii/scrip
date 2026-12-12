@@ -662,4 +662,22 @@ mod tests {
         assert!(matches!(Db::open(&path), Err(CoreError::Invalid(_))));
         Ok(())
     }
+
+    #[test]
+    fn migrates_v2_databases_to_v3() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scrip.sqlite");
+        {
+            let db = Db::open(&path)?;
+            db.conn.execute_batch("DROP TABLE item_pins;")?;
+            db.conn.pragma_update(None, "user_version", 2)?;
+        }
+        let db = Db::open(&path)?;
+        let version: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))?;
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(db.item_pins()?.is_empty());
+        Ok(())
+    }
 }

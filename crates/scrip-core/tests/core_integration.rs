@@ -655,3 +655,76 @@ fn rewritten_commitment_cannot_substitute_content() -> Result<()> {
     );
     Ok(())
 }
+
+/// A hostile member deletes an item's metadata so the burn cannot be expressed in the CRDT;
+/// burns by value still purge any device holding that item's content.
+#[test]
+fn burn_by_value_reaches_content_whose_metadata_was_deleted() -> Result<()> {
+    let mut author = Engine::in_memory("author")?;
+    let mut holder = Engine::in_memory("holder")?;
+    let item = author.add(
+        NewItem::Text {
+            text: "erase me".into(),
+        },
+        NOW,
+    )?;
+    sync(&mut author, &mut holder, NOW)?;
+    let rogue = ScripDoc::new();
+    rogue.apply_updates(&holder.updates_since(&[])?)?;
+    rogue.delete_item_for_test(&item.id)?;
+    holder.apply_remote(&rogue.updates_since(&holder.version_vector())?, NOW + 1)?;
+
+    // Losing the metadata already purges the orphaned content on import; burns by value then
+    // find nothing left to destroy, and the burn is still recorded for propagation.
+    author.burn(&item.id)?;
+    holder.apply_peer_burns(&author.burned_ids(), NOW + 2)?;
+    assert!(
+        holder
+            .export_all(std::slice::from_ref(&item.id), NOW + 2)?
+            .is_empty()
+    );
+    assert!(holder.missing_content(NOW + 2)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn unsafe_data_directories_are_refused() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let shared = root.path().join("shared");
+        std::fs::create_dir(&shared)?;
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777))?;
+        assert!(
+            Engine::open(&shared, "a").is_err(),
+            "a world-writable directory is refused"
+        );
+
+        let private = root.path().join("private");
+        std::fs::create_dir(&private)?;
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))?;
+        std::os::unix::fs::symlink(root.path().join("elsewhere"), private.join(DB_FILE))?;
+        assert!(
+            Engine::open(&private, "a").is_err(),
+            "a symlinked database is refused"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn reset_returns_a_device_to_a_fresh_unpaired_state() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    {
+        let mut e = Engine::open(dir.path(), "a")?;
+        e.add(NewItem::Text { text: "old".into() }, NOW)?;
+        e.admit(&hex::encode([7u8; 32]), "peer", NOW)?;
+        assert!(e.has_local_data() && e.is_paired());
+    }
+    scrip_core::reset_data_dir(dir.path())?;
+    let e = Engine::open(dir.path(), "a")?;
+    assert!(!e.has_local_data());
+    assert!(!e.is_paired());
+    Ok(())
+}

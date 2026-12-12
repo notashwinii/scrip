@@ -139,8 +139,10 @@ impl Index {
         self.total_entries = self.total_entries.saturating_sub(1);
     }
 
-    fn forget_tombstone(&mut self, key: &Key) {
-        if let Some(until) = self.tombstones.remove(key) {
+    /// Forgets a tombstone, returning its expiry if it existed.
+    fn forget_tombstone(&mut self, key: &Key) -> Option<u64> {
+        let until = self.tombstones.remove(key)?;
+        {
             self.tomb_queue.remove(&(until, *key));
             if let Some(set) = self.tomb_by_mailbox.get_mut(&key.0) {
                 set.remove(&(until, key.1));
@@ -150,24 +152,36 @@ impl Index {
             }
             self.total_entries = self.total_entries.saturating_sub(1);
         }
+        Some(until)
     }
 
     /// Records a tombstone. A mailbox keeps at most `per_mailbox` of them; eviction (soonest
     /// lapsing first) only ever touches the deleting mailbox's own tombstones. O(log n).
-    fn add_tombstone(&mut self, key: Key, now: u64, per_mailbox: usize) {
+    /// Returns `(until, dropped)`: the new expiry and any tombstones it replaced or evicted
+    /// (whose marker files the caller removes outside the lock).
+    fn add_tombstone(&mut self, key: Key, now: u64, per_mailbox: usize) -> (u64, Vec<(Key, u64)>) {
         let until = now.saturating_add(TOMBSTONE_SECS);
-        if self.tombstones.contains_key(&key) {
-            // Refresh: re-file under the new expiry without changing any counts.
-            self.forget_tombstone(&key);
+        let mut dropped = Vec::new();
+        if let Some(old) = self.forget_tombstone(&key) {
+            // Refresh: re-file under the new expiry.
+            dropped.push((key, old));
         } else if self.mailbox_tombstones(&key.0) >= per_mailbox {
             let oldest = self
                 .tomb_by_mailbox
                 .get(&key.0)
                 .and_then(|set| set.first().copied());
-            if let Some((_, id)) = oldest {
-                self.forget_tombstone(&(key.0, id));
+            if let Some((_, id)) = oldest
+                && let Some(old) = self.forget_tombstone(&(key.0, id))
+            {
+                dropped.push(((key.0, id), old));
             }
         }
+        self.restore_tombstone(key, until);
+        (until, dropped)
+    }
+
+    /// Files a tombstone with a known expiry (also used when rebuilding from marker files).
+    fn restore_tombstone(&mut self, key: Key, until: u64) {
         self.tombstones.insert(key, until);
         self.tomb_queue.insert((until, key));
         self.tomb_by_mailbox
@@ -177,14 +191,18 @@ impl Index {
         self.total_entries += 1;
     }
 
-    /// Drops lapsed tombstones, returning their budget. O(lapsed · log n).
-    fn prune_tombstones(&mut self, now: u64) {
+    /// Drops lapsed tombstones, returning their budget and the dropped entries.
+    /// O(lapsed · log n).
+    fn prune_tombstones(&mut self, now: u64) -> Vec<(Key, u64)> {
+        let mut dropped = Vec::new();
         while let Some(&(until, key)) = self.tomb_queue.first() {
             if until > now {
                 break;
             }
             self.forget_tombstone(&key);
+            dropped.push((key, until));
         }
+        dropped
     }
 
     fn mailbox_tombstones(&self, mailbox: &MailboxId) -> usize {
@@ -508,26 +526,53 @@ impl Store {
                 .ok_or(StoreError::NotFound)?
         };
         remove_file_if_present(&self.envelope_path(mailbox, &meta)).await?;
-        let emptied = {
+        let (until, dropped) = {
             let mut index = self.index.lock().await;
             index.remove_if(mailbox, &meta);
-            index.add_tombstone((*mailbox, *id), now, self.limits.max_mailbox_entries);
-            !index.mailboxes.contains_key(mailbox)
+            index.add_tombstone((*mailbox, *id), now, self.limits.max_mailbox_entries)
         };
-        if emptied {
-            // Fails harmlessly if a new upload has already recreated files there.
-            let _ = tokio::fs::remove_dir(self.mailbox_dir(mailbox)).await;
-        }
+        // Persist the tombstone so a restart within the replay window cannot re-enable a captured
+        // upload. The marker also keeps the mailbox directory in place until it lapses.
+        self.write_marker(mailbox, id, until).await?;
+        self.remove_markers(&dropped).await;
         Ok(())
+    }
+
+    fn marker_path(&self, mailbox: &MailboxId, id: &[u8; 32], until: u64) -> PathBuf {
+        self.mailbox_dir(mailbox)
+            .join(format!("{}.{until}.del", hex::encode(id)))
+    }
+
+    async fn write_marker(
+        &self,
+        mailbox: &MailboxId,
+        id: &[u8; 32],
+        until: u64,
+    ) -> Result<(), StoreError> {
+        let dir = self.mailbox_dir(mailbox);
+        tokio::fs::create_dir_all(&dir).await?;
+        tokio::fs::File::create(self.marker_path(mailbox, id, until))
+            .await?
+            .sync_all()
+            .await?;
+        tokio::fs::File::open(&dir).await?.sync_all().await?;
+        Ok(())
+    }
+
+    async fn remove_markers(&self, dropped: &[(Key, u64)]) {
+        for ((mailbox, id), until) in dropped {
+            let _ = tokio::fs::remove_file(self.marker_path(mailbox, id, *until)).await;
+        }
     }
 
     /// Deletes every envelope whose TTL has passed, prunes emptied mailbox directories and
     /// lapsed tombstones. Per-file failures are logged and retried on the next sweep. Returns
     /// how many envelopes were removed.
     pub async fn sweep_expired(&self, now: u64) -> usize {
+        let lapsed: Vec<(Key, u64)>;
         let expired: Vec<(MailboxId, EnvelopeMeta)> = {
             let mut index = self.index.lock().await;
-            index.prune_tombstones(now);
+            lapsed = index.prune_tombstones(now);
             index
                 .mailboxes
                 .iter()
@@ -539,6 +584,11 @@ impl Store {
                 })
                 .collect()
         };
+        self.remove_markers(&lapsed).await;
+        for ((mailbox, _), _) in &lapsed {
+            // Fails harmlessly while the directory still holds envelopes or other markers.
+            let _ = tokio::fs::remove_dir(self.mailbox_dir(mailbox)).await;
+        }
         let mut removed = Vec::with_capacity(expired.len());
         for (mailbox, meta) in expired {
             match remove_file_if_present(&self.envelope_path(&mailbox, &meta)).await {
@@ -578,6 +628,15 @@ async fn scan_mailbox(
 ) -> std::io::Result<()> {
     let mut files = tokio::fs::read_dir(dir).await?;
     while let Some(file) = files.next_entry().await? {
+        // Tombstone markers: `<id>.<until>.del`. Live ones are restored, lapsed ones removed.
+        if let Some((id, until)) = file.file_name().to_str().and_then(parse_marker_name) {
+            if until > now && !index.tombstones.contains_key(&(mailbox, id)) {
+                index.restore_tombstone((mailbox, id), until);
+            } else {
+                remove_logged(&file.path()).await;
+            }
+            continue;
+        }
         let parsed = file.file_name().to_str().and_then(parse_file_name);
         let size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
         let keep = parsed
@@ -621,6 +680,10 @@ async fn remove_file_if_present(path: &Path) -> Result<(), StoreError> {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),
     }
+}
+
+fn parse_marker_name(name: &str) -> Option<([u8; 32], u64)> {
+    parse_file_name(name.strip_suffix(".del")?)
 }
 
 fn parse_file_name(name: &str) -> Option<([u8; 32], u64)> {
@@ -782,6 +845,9 @@ mod tests {
         let meta = store.put(MB_A, &env(1), 100, 0).await?;
         store.delete(&MB_A, &meta.id, 0).await?;
         assert!(!store.mailbox_exists(&MB_A).await);
+        // The tombstone marker keeps the directory until it lapses; the sweeper then prunes it.
+        assert!(dir.path().join(MB_A.to_hex()).exists());
+        store.sweep_expired(TOMBSTONE_SECS + 1).await;
         assert!(!dir.path().join(MB_A.to_hex()).exists());
         assert!(matches!(
             store.delete(&MB_A, &meta.id, 0).await,
@@ -966,6 +1032,28 @@ mod tests {
         let later = TOMBSTONE_SECS + 1;
         store.put(MB_A, &env(4), later + 1000, later).await?;
         assert_eq!(store.total_entries().await, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn tombstones_survive_a_restart() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let meta = {
+            let store = Store::open(dir.path(), limits(10, 10, 10), 0).await?;
+            let meta = store.put(MB_A, &env(1), 1000, 0).await?;
+            store.delete(&MB_A, &meta.id, 100).await?;
+            meta
+        };
+        let store = Store::open(dir.path(), limits(10, 10, 10), 150).await?;
+        assert!(matches!(
+            store.put(MB_A, &env(1), 1000, 150).await,
+            Err(StoreError::Deleted)
+        ));
+        // After it lapses, a restart clears the marker and the bytes may be stored again.
+        let later = 100 + TOMBSTONE_SECS + 1;
+        let store = Store::open(dir.path(), limits(10, 10, 10), later).await?;
+        store.put(MB_A, &env(1), later + 1000, later).await?;
+        assert!(store.get(&MB_A, &meta.id, later).await.is_ok());
         Ok(())
     }
 }

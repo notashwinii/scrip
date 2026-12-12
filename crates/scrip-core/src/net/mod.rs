@@ -220,6 +220,7 @@ impl MeshNode {
                     in_flight: Arc::default(),
                     waiters: Arc::new(Semaphore::new(MAX_PAIR_WAITERS)),
                     approve: config.approve_joiner.clone(),
+                    pending: Arc::default(),
                     node_id: *endpoint_id.as_bytes(),
                     recently_admitted: Arc::default(),
                 },
@@ -316,7 +317,10 @@ impl MeshNode {
             peer_name: String::new(),
             code: pairing_code(&ticket.node_id, self.id().as_bytes(), &ticket.token),
         };
-        if !confirm(prompt).await {
+        if !tokio::time::timeout(APPROVAL_TIMEOUT, confirm(prompt))
+            .await
+            .unwrap_or(false)
+        {
             return Err(CoreError::Invalid("pairing declined on this device".into()));
         }
         let inviter = iroh::PublicKey::from_bytes(&ticket.node_id).map_err(net)?;
@@ -436,11 +440,19 @@ async fn initiate_sync(
     mut rx: FrameReader,
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
-    let (vv, burned) = with_engine(engine, |e| Ok((e.version_vector(), e.burned_ids()))).await?;
-    tx.send(&SyncFrame::Hello { version_vector: vv }).await?;
+    let (tag, vv, burned) = with_engine(engine, |e| {
+        Ok((e.mesh_tag()?, e.version_vector(), e.burned_ids()))
+    })
+    .await?;
+    tx.send(&SyncFrame::Hello {
+        mesh_tag: tag,
+        version_vector: vv,
+    })
+    .await?;
     tx.send_burned(&burned).await?;
 
-    let their_vv = rx.recv_hello().await?;
+    let (their_tag, their_vv) = rx.recv_hello().await?;
+    check_same_mesh(&tag, &their_tag)?;
     let their_burns = Arc::new(rx.recv_burned().await?);
     report.burns_received = apply_burns(engine, &their_burns).await?;
     let updates = rx.recv_updates().await?;
@@ -476,7 +488,10 @@ async fn respond_sync(
     mut rx: FrameReader,
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
-    let their_vv = rx.recv_hello().await?;
+    let (their_tag, their_vv) = rx.recv_hello().await?;
+    let tag = with_engine(engine, Engine::mesh_tag).await?;
+    // Refuse before reading or applying anything from a device of another mesh.
+    check_same_mesh(&tag, &their_tag)?;
     let their_burns = Arc::new(rx.recv_burned().await?);
     report.burns_received = apply_burns(engine, &their_burns).await?;
     let (vv, burned, for_them) = with_engine(engine, move |e| {
@@ -487,7 +502,11 @@ async fn respond_sync(
         ))
     })
     .await?;
-    tx.send(&SyncFrame::Hello { version_vector: vv }).await?;
+    tx.send(&SyncFrame::Hello {
+        mesh_tag: tag,
+        version_vector: vv,
+    })
+    .await?;
     tx.send_burned(&burned).await?;
     tx.send_updates(&for_them).await?;
 
@@ -514,6 +533,20 @@ async fn respond_sync(
     .await?;
     tx.finish();
     Ok(report)
+}
+
+/// Devices only exchange data with devices of the same mesh. A member can relay another
+/// mesh's history (and with it, foreign entries in `devices`), but the two meshes' devices
+/// still never sync, because their mesh tags differ.
+fn check_same_mesh(ours: &[u8; 32], theirs: &[u8; 32]) -> Result<()> {
+    use subtle::ConstantTimeEq;
+    if bool::from(ours.ct_eq(theirs)) {
+        Ok(())
+    } else {
+        Err(CoreError::NotAMember(
+            "peer belongs to a different mesh".into(),
+        ))
+    }
 }
 
 async fn apply_burns(engine: &SharedEngine, ids: &Arc<Vec<String>>) -> Result<usize> {
@@ -645,6 +678,8 @@ struct PairHandler {
     waiters: Arc<Semaphore>,
     /// Asks the person at this device to approve each joiner.
     approve: Confirm,
+    /// Invites (by token hash) with an approval prompt currently open.
+    pending: Arc<Mutex<std::collections::HashSet<[u8; 32]>>>,
     /// This device's node id (an input to the pairing code).
     node_id: [u8; 32],
     /// Joiners admitted moments ago, so a retry after a lost `Accept` is answered again.
@@ -772,13 +807,19 @@ impl ProtocolHandler for PairHandler {
                 tx.finish();
                 return Ok(false);
             }
-            let Ok(Ok(_slot)) =
-                tokio::time::timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await
-            else {
-                return Err(CoreError::Net("pairing slots busy".into()));
-            };
             if !replay {
-                // A person must approve, after checking the code matches the joining device.
+                // One pending approval per invite: a second device presenting the same code while
+                // a prompt is open is refused at once instead of stacking prompts.
+                let Some(_pending) = PendingApproval::claim(&self.pending, &token) else {
+                    tx.send(&PairFrame::Reject {
+                        reason: "another device is already pairing with this invite".into(),
+                    })
+                    .await?;
+                    tx.finish();
+                    return Ok(false);
+                };
+                // A person must approve, after checking the code matches the joining device. No
+                // scarce slot is held while they decide.
                 let prompt = PairingPrompt {
                     peer_id: joiner.clone(),
                     peer_name: clamp_device_name(&device_name),
@@ -796,6 +837,12 @@ impl ProtocolHandler for PairHandler {
                     return Ok(false);
                 }
             }
+            // The slot bounds concurrent admissions (database writes and the secret handover).
+            let Ok(Ok(_slot)) =
+                tokio::time::timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await
+            else {
+                return Err(CoreError::Net("pairing slots busy".into()));
+            };
             let secret = with_engine(&self.engine, move |e| {
                 if !replay {
                     e.admit(&joiner, &device_name, now_ms())?;
@@ -834,6 +881,34 @@ impl ProtocolHandler for PairHandler {
                 refuse(&connection, b"pairing failed");
                 Err(AcceptError::from_err(e))
             }
+        }
+    }
+}
+
+/// RAII claim on an invite's single open approval prompt.
+struct PendingApproval {
+    set: Arc<Mutex<std::collections::HashSet<[u8; 32]>>>,
+    key: [u8; 32],
+}
+
+impl PendingApproval {
+    fn claim(
+        set: &Arc<Mutex<std::collections::HashSet<[u8; 32]>>>,
+        token: &[u8; 16],
+    ) -> Option<Self> {
+        let key = *blake3::hash(token).as_bytes();
+        let inserted = set.lock().ok()?.insert(key);
+        inserted.then(|| Self {
+            set: set.clone(),
+            key,
+        })
+    }
+}
+
+impl Drop for PendingApproval {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.set.lock() {
+            set.remove(&self.key);
         }
     }
 }
@@ -879,6 +954,7 @@ mod tests {
             waiters: Arc::new(Semaphore::new(1)),
             recently_admitted: Arc::default(),
             approve: approve_all(),
+            pending: Arc::default(),
             node_id: [0; 32],
         })
     }
