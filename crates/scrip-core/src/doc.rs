@@ -9,8 +9,10 @@
 //! Reads treat remote data as untrusted: entries with non-UUID keys or bad fields are skipped,
 //! and expiry is clamped to the default TTL.
 
+use loro::json::{JsonOpContent, MapOp};
 use loro::{
-    ExportMode, LoroDoc, LoroMap, LoroValue, UpdateOptions, ValueOrContainer, VersionVector,
+    ContainerID, ExportMode, LoroDoc, LoroMap, LoroValue, UpdateOptions, ValueOrContainer,
+    VersionVector,
 };
 
 use crate::CoreError;
@@ -81,6 +83,32 @@ impl ScripDoc {
                 .map_err(|e| CoreError::Invalid(format!("version vector: {e}")))?
         };
         self.doc.export(ExportMode::updates(&vv)).map_err(crdt)
+    }
+
+    /// Imports remote updates and also returns every id that any imported op inserted into the
+    /// root `burned` map, even if a later op in the same batch deleted it again. Reading only
+    /// the merged end state would let a peer hide an honest burn behind its own un-burn.
+    pub fn apply_updates_tracking_burns(&self, bytes: &[u8]) -> Result<(bool, Vec<String>)> {
+        let before = self.doc.oplog_vv();
+        self.doc.import(bytes).map_err(crdt)?;
+        let after = self.doc.oplog_vv();
+        if after == before {
+            return Ok((false, Vec::new()));
+        }
+        let json = self
+            .doc
+            .export_json_updates(&before, &after)
+            .map_err(crdt)?;
+        let mut burned = Vec::new();
+        for op in json.changes.into_iter().flat_map(|c| c.ops) {
+            if let ContainerID::Root { name, .. } = &op.container
+                && name.as_str() == BURNED
+                && let JsonOpContent::Map(MapOp::Insert { key, .. }) = op.content
+            {
+                burned.push(key);
+            }
+        }
+        Ok((true, burned))
     }
 
     /// Imports remote updates. Returns whether the document changed.

@@ -1,14 +1,16 @@
 //! Length-prefixed frame I/O over iroh QUIC streams, with chunking and size limits.
 
+use std::collections::HashSet;
+
 use iroh::endpoint::{RecvStream, SendStream};
 use scrip_proto::frames::{
-    ContentWire, MAX_SYNC_UPDATES, MAX_WANT_IDS, PairFrame, SYNC_CHUNK, SyncFrame, decode_frame,
-    decode_pair_frame, encode_frame, frame_len,
+    ContentWire, MAX_SYNC_CONTENT, MAX_SYNC_UPDATES, MAX_WANT_IDS, PairFrame, SYNC_CHUNK,
+    SyncFrame, decode_frame, decode_pair_frame, encode_frame, frame_len,
 };
 use serde::Serialize;
 
 use crate::error::{CoreError, Result};
-use crate::model::{ContentRecord, ItemContent};
+use crate::model::{ContentRecord, ItemContent, MAX_CONTENT_RECORD};
 
 fn net<E: std::fmt::Display>(e: E) -> CoreError {
     CoreError::Net(e.to_string())
@@ -50,13 +52,22 @@ impl FrameWriter {
         Ok(())
     }
 
-    /// Sends records in frames of roughly [`SYNC_CHUNK`] bytes. Returns how many were sent.
+    /// Sends records in frames of roughly [`SYNC_CHUNK`] bytes, stopping before the total
+    /// would exceed [`MAX_SYNC_CONTENT`] (the rest goes in a later sync). Returns how many
+    /// were sent.
     pub async fn send_content(&mut self, records: Vec<ContentWire>) -> Result<usize> {
-        let total = records.len();
+        let mut total = 0;
+        let mut total_bytes = 0;
         let mut batch = Vec::new();
         let mut batch_bytes = 0;
         for record in records {
-            batch_bytes += record.body.len() + record.item_id.len() + record.salt.len();
+            let size = wire_size(&record);
+            if total_bytes + size > MAX_SYNC_CONTENT {
+                break;
+            }
+            total_bytes += size;
+            total += 1;
+            batch_bytes += size;
             batch.push(record);
             if batch_bytes >= SYNC_CHUNK {
                 self.send(&SyncFrame::Content {
@@ -130,15 +141,30 @@ impl FrameReader {
         }
     }
 
-    pub async fn recv_content(&mut self) -> Result<Vec<ContentWire>> {
+    /// Receives requested content. Records for ids not in `requested`, duplicates, records
+    /// over [`MAX_CONTENT_RECORD`], and totals over [`MAX_SYNC_CONTENT`] are rejected as they
+    /// arrive.
+    pub async fn recv_content(&mut self, requested: &[String]) -> Result<Vec<ContentWire>> {
+        let mut outstanding: HashSet<&str> = requested.iter().map(String::as_str).collect();
         let mut all = Vec::new();
+        let mut bytes = 0usize;
         loop {
             match self.recv().await? {
                 SyncFrame::Content { records, more } => {
-                    if all.len() + records.len() > MAX_WANT_IDS {
-                        return Err(CoreError::Net("content exceeds what was requested".into()));
+                    for record in records {
+                        let size = wire_size(&record);
+                        if size > MAX_CONTENT_RECORD || !outstanding.remove(record.item_id.as_str())
+                        {
+                            return Err(CoreError::Net(
+                                "peer sent content that was not requested".into(),
+                            ));
+                        }
+                        bytes += size;
+                        if bytes > MAX_SYNC_CONTENT {
+                            return Err(CoreError::Net("sync content exceeds limit".into()));
+                        }
+                        all.push(record);
                     }
-                    all.extend(records);
                     if !more {
                         return Ok(all);
                     }
@@ -154,6 +180,10 @@ impl FrameReader {
             other => Err(unexpected(&other)),
         }
     }
+}
+
+fn wire_size(record: &ContentWire) -> usize {
+    record.body.len() + record.item_id.len() + record.salt.len()
 }
 
 pub fn content_to_wire(item_id: &str, rec: &ContentRecord) -> Option<ContentWire> {

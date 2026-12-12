@@ -289,10 +289,14 @@ async fn initiate_sync(
 
     let for_them = with_engine(engine, move |e| e.updates_since(&their_vv)).await?;
     tx.send_updates(&for_them).await?;
-    let want = with_engine(engine, |e| e.missing_content(now_ms())).await?;
-    tx.send(&SyncFrame::Want { item_ids: want }).await?;
+    let mut want = with_engine(engine, |e| e.missing_content(now_ms())).await?;
+    want.truncate(MAX_WANT_IDS);
+    tx.send(&SyncFrame::Want {
+        item_ids: want.clone(),
+    })
+    .await?;
 
-    let records = rx.recv_content().await?;
+    let records = rx.recv_content(&want).await?;
     report.content_received = import_content(engine, records).await?;
     let their_want = rx.recv_want().await?;
     report.content_sent = send_content(engine, &mut tx, their_want).await?;
@@ -320,10 +324,14 @@ async fn respond_sync(
     report.crdt_changed = apply_updates(engine, updates).await?;
     let their_want = rx.recv_want().await?;
     report.content_sent = send_content(engine, &mut tx, their_want).await?;
-    let want = with_engine(engine, |e| e.missing_content(now_ms())).await?;
-    tx.send(&SyncFrame::Want { item_ids: want }).await?;
+    let mut want = with_engine(engine, |e| e.missing_content(now_ms())).await?;
+    want.truncate(MAX_WANT_IDS);
+    tx.send(&SyncFrame::Want {
+        item_ids: want.clone(),
+    })
+    .await?;
 
-    let records = rx.recv_content().await?;
+    let records = rx.recv_content(&want).await?;
     report.content_received = import_content(engine, records).await?;
     rx.recv_bye().await?;
     tx.send(&SyncFrame::Bye).await?;

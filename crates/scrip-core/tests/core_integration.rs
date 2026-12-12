@@ -433,3 +433,97 @@ fn data_directory_is_private_and_single_owner() -> Result<()> {
     }
     Ok(())
 }
+
+/// An honest burn and a rogue un-burn arrive in the same import batch.
+#[test]
+fn burn_undone_within_one_batch_still_purges() -> Result<()> {
+    let mut author = Engine::in_memory("author")?;
+    let mut bystander = Engine::in_memory("bystander")?;
+    let item = author.add(
+        NewItem::Text {
+            text: "BATCHSECRET".into(),
+        },
+        NOW,
+    )?;
+    sync(&mut author, &mut bystander, NOW)?;
+    let rogue = ScripDoc::new();
+    rogue.apply_updates(&author.updates_since(&[])?)?;
+    author.burn(&item.id)?;
+    rogue.apply_updates(&author.updates_since(&rogue.version_vector())?)?;
+    rogue.unburn_for_test(&item.id)?;
+
+    // The bystander only ever hears from the rogue: burn and un-burn in one batch.
+    bystander.apply_remote(&rogue.updates_since(&bystander.version_vector())?, NOW + 1)?;
+    assert_eq!(bystander.item(&item.id)?.status, ItemStatus::Burned);
+    assert_eq!(bystander.item(&item.id)?.content, None);
+    Ok(())
+}
+
+/// A far-future creation time must not make content immortal on this device.
+#[test]
+fn future_dated_items_are_still_garbage_collected() -> Result<()> {
+    let mut rogue = Engine::in_memory("rogue")?;
+    let mut honest = Engine::in_memory("honest")?;
+    let liar = rogue.add(
+        NewItem::Text {
+            text: "forever?".into(),
+        },
+        i64::MAX / 4,
+    )?;
+    sync(&mut rogue, &mut honest, NOW)?;
+    assert!(honest.item(&liar.id)?.content.is_some());
+    let past_everything = NOW + scrip_core::model::MAX_CLOCK_SKEW_MS + WEEK + GC_GRACE_MS + 1;
+    assert_eq!(honest.collect_garbage(past_everything)?, 1);
+    assert_eq!(honest.item(&liar.id)?.content, None);
+    Ok(())
+}
+
+/// Expired content is not fetched during the grace period, and purged content stays purged
+/// even if the clock steps backwards.
+#[test]
+fn expired_and_purged_content_is_never_refetched() -> Result<()> {
+    let mut a = Engine::in_memory("a")?;
+    let mut b = Engine::in_memory("b")?;
+    let item = a.add(
+        NewItem::Text {
+            text: "short-lived".into(),
+        },
+        NOW,
+    )?;
+    b.apply_remote(&a.updates_since(&b.version_vector())?, NOW)?;
+    // One hour after expiry: the peer still retains it, but b does not ask for it.
+    let after_expiry = NOW + WEEK + 3_600_000;
+    assert!(b.missing_content(after_expiry)?.is_empty());
+    assert_eq!(
+        b.import_content(
+            a.export_content(std::slice::from_ref(&item.id), after_expiry)?,
+            after_expiry
+        )?,
+        0
+    );
+
+    // a garbage-collects it; a clock step back must not bring it back.
+    assert_eq!(a.collect_garbage(NOW + WEEK + GC_GRACE_MS + 1)?, 1);
+    assert!(a.missing_content(NOW)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn import_never_overwrites_stored_content_and_export_dedupes() -> Result<()> {
+    let mut a = Engine::in_memory("a")?;
+    let mut b = Engine::in_memory("b")?;
+    let item = a.add(
+        NewItem::Text {
+            text: "original".into(),
+        },
+        NOW,
+    )?;
+    sync(&mut a, &mut b, NOW)?;
+    let records = a.export_content(&[item.id.clone(), item.id.clone(), item.id.clone()], NOW)?;
+    assert_eq!(records.len(), 1);
+    assert_eq!(b.import_content(records, NOW)?, 0, "already stored");
+    let feed = b.feed(NOW, None, 10, 0)?;
+    assert_eq!(text_of(&feed[0]), Some("original"));
+    assert_eq!(text_of(&b.item(&item.id)?), Some("original"));
+    Ok(())
+}

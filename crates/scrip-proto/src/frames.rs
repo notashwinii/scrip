@@ -12,6 +12,8 @@ pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 pub const MAX_WANT_IDS: usize = 10_000;
 /// Total CRDT update bytes accepted in one sync, across all `Updates` chunks.
 pub const MAX_SYNC_UPDATES: usize = 64 * 1024 * 1024;
+/// Total content bytes (ids + salts + bodies) one side sends or accepts in one sync.
+pub const MAX_SYNC_CONTENT: usize = 64 * 1024 * 1024;
 /// Payload size each `Updates` / `Content` chunk is filled to before `more` is set.
 pub const SYNC_CHUNK: usize = 1024 * 1024;
 

@@ -38,6 +38,11 @@ CREATE TABLE burned (
     item_id TEXT PRIMARY KEY
 ) STRICT;
 
+-- Items whose content this device garbage-collected; never fetched or accepted again.
+CREATE TABLE purged (
+    item_id TEXT PRIMARY KEY
+) STRICT;
+
 -- When this device first saw each item. Caps how far a remote clock can push an item up.
 CREATE TABLE seen (
     id            TEXT PRIMARY KEY,
@@ -73,6 +78,8 @@ pub struct SaveSet<'a> {
     pub delete_content: &'a [String],
     /// Item ids to record as burned forever.
     pub burned: &'a [String],
+    /// Item ids whose content was garbage-collected; recorded forever.
+    pub purged: &'a [String],
     /// Recorded as the first-seen time of items new to this device.
     pub now_ms: i64,
 }
@@ -83,6 +90,7 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
+        precreate_private(path)?;
         let mut wal = path.as_os_str().to_owned();
         wal.push("-wal");
         // A WAL left non-empty by a crash between a burn's commit and its scrub may still hold
@@ -177,6 +185,25 @@ impl Db {
         Ok(ids)
     }
 
+    pub fn purged_ids(&self) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare_cached("SELECT item_id FROM purged")?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// When this device first saw each item (see the `seen` table).
+    pub fn first_seen(&self) -> Result<std::collections::HashMap<String, i64>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, first_seen_ms FROM seen")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     pub fn burned_ids(&self) -> Result<HashSet<String>> {
         let mut stmt = self.conn.prepare_cached("SELECT item_id FROM burned")?;
         let ids = stmt
@@ -226,6 +253,12 @@ impl Db {
         for item_id in set.burned {
             tx.execute(
                 "INSERT OR IGNORE INTO burned (item_id) VALUES (?1)",
+                [item_id],
+            )?;
+        }
+        for item_id in set.purged {
+            tx.execute(
+                "INSERT OR IGNORE INTO purged (item_id) VALUES (?1)",
                 [item_id],
             )?;
         }
@@ -317,6 +350,25 @@ impl Db {
         }
         Ok(out)
     }
+}
+
+/// Creates the database file owner-only before SQLite opens it, so it never exists with a
+/// broader mode, even briefly.
+#[cfg(unix)]
+fn precreate_private(path: &Path) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn precreate_private(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 /// Connection settings, then an immediate exclusive transaction so the lock is taken now

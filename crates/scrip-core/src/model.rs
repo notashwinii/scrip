@@ -6,11 +6,12 @@
 //! mesh peers out of band. Burning deletes the content everywhere, and CRDT history never
 //! contained it, so a device paired later cannot recover burned content from history.
 //!
-//! The commitment is `BLAKE3_keyed(salt, item_id || 0 || canonical_json(content))` with a random
-//! 32-byte salt that travels only with the content. Peers therefore cannot substitute content,
-//! cannot re-attach one item's content to another item (so a burned item's content can never be
-//! revived under a copy of its metadata), and the metadata alone does not allow a dictionary
-//! attack on short secrets.
+//! The commitment is `BLAKE3_keyed(salt, "scrip-content-commit-v1" || item_id || fields)`,
+//! where `fields` is a fixed, language-independent encoding (see [`ContentRecord::commitment`])
+//! and the random 32-byte salt travels only with the content. Peers therefore cannot
+//! substitute content, cannot re-attach one item's content to another item (so a burned item's
+//! content can never be revived under a copy of its metadata), and the metadata alone does not
+//! allow a dictionary attack on short secrets.
 
 use serde::{Deserialize, Serialize};
 
@@ -23,9 +24,10 @@ pub const MAX_TITLE_LEN: usize = 512;
 pub const MAX_MIME_LEN: usize = 128;
 /// Remote clocks may run ahead; created times further in the future are clamped when sorting.
 pub const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
-/// Upper bound on one serialized content record.
+/// Upper bound on one serialized (JSON) content record: every field at its cap with
+/// worst-case JSON escaping (6 bytes per input byte), plus framing.
 pub const MAX_CONTENT_RECORD: usize =
-    MAX_INLINE_TEXT + MAX_URL_LEN + MAX_TITLE_LEN + MAX_MIME_LEN + 1024;
+    6 * (MAX_INLINE_TEXT + MAX_URL_LEN + MAX_TITLE_LEN + MAX_MIME_LEN) + 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -136,20 +138,47 @@ impl ContentRecord {
     }
 
     /// Hex commitment binding this content to `item_id`, or `None` if the salt is malformed.
+    ///
+    /// Encoding (all integers big-endian): the domain `"scrip-content-commit-v1"`, then
+    /// `u32 len || item_id`, then for each of `inline_text, raw_url, title, mime, blob.hash`
+    /// either `0x00` (absent) or `0x01 || u32 len || utf8 bytes`, then for `blob.size` either
+    /// `0x00` or `0x01 || u64`. Field order is fixed here, not by any serializer.
     pub fn commitment(&self, item_id: &str) -> Option<String> {
         let mut salt = [0u8; 32];
         hex::decode_to_slice(&self.salt, &mut salt).ok()?;
-        let mut hasher = blake3::Hasher::new_keyed(&salt);
-        hasher.update(item_id.as_bytes());
-        hasher.update(&[0]);
-        hasher.update(&serde_json::to_vec(&self.content).ok()?);
-        Some(hasher.finalize().to_hex().to_string())
+        let mut h = blake3::Hasher::new_keyed(&salt);
+        h.update(b"scrip-content-commit-v1");
+        put_str(&mut h, item_id)?;
+        let c = &self.content;
+        let blob_hash = c.blob.as_ref().map(|b| b.hash.clone());
+        for field in [&c.inline_text, &c.raw_url, &c.title, &c.mime, &blob_hash] {
+            match field {
+                None => {
+                    h.update(&[0]);
+                }
+                Some(v) => {
+                    h.update(&[1]);
+                    put_str(&mut h, v)?;
+                }
+            }
+        }
+        match &c.blob {
+            None => h.update(&[0]),
+            Some(b) => h.update(&[1]).update(&b.size.to_be_bytes()),
+        };
+        Some(h.finalize().to_hex().to_string())
     }
 
     /// Whether this record is the content of `item_id` committed to by `commit`.
     pub fn opens(&self, item_id: &str, commit: &str) -> bool {
         self.commitment(item_id).is_some_and(|c| c == commit)
     }
+}
+
+fn put_str(h: &mut blake3::Hasher, s: &str) -> Option<()> {
+    h.update(&u32::try_from(s.len()).ok()?.to_be_bytes());
+    h.update(s.as_bytes());
+    Some(())
 }
 
 /// What the feed shows: metadata plus content once this device has it.
@@ -223,7 +252,12 @@ fn is_blake3_hex(s: &str) -> bool {
 /// to the kind, oversized fields, non-http(s) links, or malformed blob hashes. Applied to local
 /// input and to every record received from a peer.
 pub fn validate_content(kind: ItemKind, c: &ItemContent) -> Result<(), String> {
-    if too_long(&c.inline_text, MAX_INLINE_TEXT)
+    let text_cap = if kind == ItemKind::Link {
+        MAX_URL_LEN
+    } else {
+        MAX_INLINE_TEXT
+    };
+    if too_long(&c.inline_text, text_cap)
         || too_long(&c.raw_url, MAX_URL_LEN)
         || too_long(&c.title, MAX_TITLE_LEN)
         || too_long(&c.mime, MAX_MIME_LEN)
@@ -235,7 +269,11 @@ pub fn validate_content(kind: ItemKind, c: &ItemContent) -> Result<(), String> {
     }
     let ok = match kind {
         ItemKind::Text => {
-            c.inline_text.is_some() && c.raw_url.is_none() && c.mime.is_none() && c.blob.is_none()
+            c.inline_text.is_some()
+                && c.raw_url.is_none()
+                && c.title.is_none()
+                && c.mime.is_none()
+                && c.blob.is_none()
         }
         ItemKind::Link => {
             [&c.raw_url, &c.inline_text]
@@ -246,11 +284,14 @@ pub fn validate_content(kind: ItemKind, c: &ItemContent) -> Result<(), String> {
         }
         ItemKind::File => c.blob.is_some() && c.inline_text.is_none() && c.raw_url.is_none(),
     };
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("invalid fields for a {} item", kind.as_str()))
+    if !ok {
+        return Err(format!("invalid fields for a {} item", kind.as_str()));
     }
+    // The same bound the receiving side enforces, so nothing valid locally is unsyncable.
+    if serde_json::to_vec(c).map_or(true, |b| b.len() > MAX_CONTENT_RECORD) {
+        return Err("content record too large".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -333,6 +374,47 @@ mod tests {
             .opens("item-a", &commit)
         );
         Ok(())
+    }
+
+    #[test]
+    fn commitment_encoding_is_pinned() -> crate::Result<()> {
+        // Known-answer vector: any change to the encoding must be a deliberate version bump.
+        let rec = ContentRecord {
+            salt: "00".repeat(32),
+            content: ItemContent {
+                inline_text: Some("hi".into()),
+                ..Default::default()
+            },
+        };
+        let commit = rec
+            .commitment("id")
+            .ok_or(crate::CoreError::Invalid("salt".into()))?;
+        assert_eq!(commit, KNOWN_COMMIT);
+        Ok(())
+    }
+
+    const KNOWN_COMMIT: &str = "79a8e1fd9efbc4e53f323a31a4e030116df9a786911868d4d1d52b0354a1eb6a";
+
+    #[test]
+    fn worst_case_escaped_text_still_fits_the_record_cap() {
+        let quotes = ItemContent {
+            inline_text: Some("\u{1b}".repeat(MAX_INLINE_TEXT)),
+            ..Default::default()
+        };
+        assert!(validate_content(ItemKind::Text, &quotes).is_ok());
+        let titled = ItemContent {
+            inline_text: Some("x".into()),
+            title: Some("t".into()),
+            ..Default::default()
+        };
+        assert!(validate_content(ItemKind::Text, &titled).is_err());
+        let long_link = "https://a.b/".to_owned() + &"x".repeat(MAX_URL_LEN);
+        let link = ItemContent {
+            raw_url: Some(long_link.clone()),
+            inline_text: Some(long_link),
+            ..Default::default()
+        };
+        assert!(validate_content(ItemKind::Link, &link).is_err());
     }
 
     #[test]
