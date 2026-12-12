@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+    # `edited` re-checks the hygiene rules when a PR title or body changes.
+    types: [opened, synchronize, reopened, edited]
 
 permissions:
   contents: read
