@@ -143,6 +143,20 @@ impl PairingTicket {
     }
 }
 
+/// Short authentication string both devices display during pairing: six digits derived from
+/// the inviter's and joiner's node ids and the invite token. Users compare it on both screens
+/// and approve on both, so a leaked invite (a screenshot, a pasted link) cannot admit an
+/// attacker unnoticed, and a joiner sees which mesh it is about to join.
+pub fn pairing_code(inviter: &[u8; 32], joiner: &[u8; 32], token: &[u8; 16]) -> String {
+    let mut input = Vec::with_capacity(80);
+    input.extend_from_slice(inviter);
+    input.extend_from_slice(joiner);
+    input.extend_from_slice(token);
+    let digest = blake3::derive_key("scrip-pairing-code-v1 2026-12-13", &input);
+    let n = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
+    format!("{:03}-{:03}", n / 1000, n % 1000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +219,19 @@ mod tests {
             t.token
         );
         Ok(())
+    }
+
+    #[test]
+    fn pairing_codes_bind_both_devices_and_the_token() {
+        let code = pairing_code(&[1; 32], &[2; 32], &[3; 16]);
+        assert_eq!(code.len(), 7);
+        assert_eq!(code, pairing_code(&[1; 32], &[2; 32], &[3; 16]));
+        assert_ne!(
+            code,
+            pairing_code(&[1; 32], &[9; 32], &[3; 16]),
+            "a different joiner sees a different code"
+        );
+        assert_ne!(code, pairing_code(&[1; 32], &[2; 32], &[4; 16]));
     }
 
     #[test]

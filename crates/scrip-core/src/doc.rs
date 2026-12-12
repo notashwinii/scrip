@@ -28,13 +28,19 @@ pub const MAX_DEVICE_NAME: usize = scrip_proto::frames::MAX_DEVICE_NAME;
 /// Ops examined per step when scanning an import for burns.
 const BURN_SCAN_WINDOW: i32 = 10_000;
 
-/// Truncates `name` to at most [`MAX_DEVICE_NAME`] bytes on a char boundary.
-pub fn clamp_device_name(name: &str) -> &str {
-    let mut cut = name.len().min(MAX_DEVICE_NAME);
-    while !name.is_char_boundary(cut) {
+/// Makes untrusted display text safe: drops control characters and bidirectional overrides
+/// (terminal-escape injection, name spoofing), then truncates to [`MAX_DEVICE_NAME`] bytes on a
+/// char boundary.
+pub fn clamp_device_name(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(*c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'))
+        .collect();
+    let mut cut = clean.len().min(MAX_DEVICE_NAME);
+    while !clean.is_char_boundary(cut) {
         cut -= 1;
     }
-    &name[..cut]
+    clean[..cut].to_owned()
 }
 
 fn is_lower_hex_id(s: &str) -> bool {
@@ -328,7 +334,8 @@ impl ScripDoc {
                 devices.ensure_mergeable_map(&node_id).map_err(crdt)?
             }
         };
-        map.insert("name", clamp_device_name(name)).map_err(crdt)?;
+        map.insert("name", clamp_device_name(name).as_str())
+            .map_err(crdt)?;
         if map.get("added_at_ms").is_none() {
             map.insert("added_at_ms", now_ms).map_err(crdt)?;
         }
@@ -346,7 +353,7 @@ impl ScripDoc {
             {
                 out.push(Device {
                     node_id: key.to_owned(),
-                    name: clamp_device_name(&string(&map, "name").unwrap_or_default()).to_owned(),
+                    name: clamp_device_name(&string(&map, "name").unwrap_or_default()),
                     added_at_ms: int(&map, "added_at_ms").unwrap_or(0),
                 });
             }
@@ -508,11 +515,7 @@ impl ScripDoc {
             id: id.to_owned(),
             kind: ItemKind::parse(&string(map, "kind")?)?,
             created_at_ms,
-            author: string(map, "author")
-                .unwrap_or_default()
-                .chars()
-                .take(64)
-                .collect(),
+            author: clamp_device_name(&string(map, "author").unwrap_or_default()),
             status,
             pinned: status == ItemStatus::Active
                 && matches!(value(map, "pinned"), Some(LoroValue::Bool(true))),

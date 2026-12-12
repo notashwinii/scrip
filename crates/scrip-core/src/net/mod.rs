@@ -29,7 +29,9 @@
 
 mod wire;
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use std::time::Duration;
@@ -39,7 +41,7 @@ use iroh::endpoint::{Connection, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use scrip_proto::frames::{MAX_SYNC_CONTENT, MAX_WANT_IDS, PairFrame, SyncFrame};
-use scrip_proto::ticket::PairingTicket;
+use scrip_proto::ticket::{PairingTicket, pairing_code};
 use scrip_proto::{MeshSecret, SCRIP_PAIR_ALPN, SCRIP_SYNC_ALPN};
 
 use crate::doc::clamp_device_name;
@@ -48,7 +50,10 @@ use crate::error::{CoreError, Result};
 use wire::{FrameReader, FrameWriter, content_from_wire, content_to_wire};
 
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
-pub const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
+/// Whole pairing exchange, including the time a person takes to compare codes and approve.
+pub const PAIR_TIMEOUT: Duration = Duration::from_secs(180);
+/// How long a person has to approve a pairing request.
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(150);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// Concurrent inbound connections served per ALPN.
 const MAX_INBOUND_SYNC: usize = 8;
@@ -101,12 +106,46 @@ fn now_secs() -> u64 {
     u64::try_from(now_ms() / 1000).unwrap_or(0)
 }
 
-#[derive(Clone, Debug)]
+/// What a person is asked to confirm while pairing: who the other device is and the six-digit
+/// code that must match on both screens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingPrompt {
+    /// Hex node id of the other device.
+    pub peer_id: String,
+    /// The other device's self-chosen name (sanitized; empty when not yet known).
+    pub peer_name: String,
+    /// The code to compare, e.g. `482-193`.
+    pub code: String,
+}
+
+/// Asks a person to confirm a pairing; resolves to `true` only on explicit approval.
+pub type Confirm =
+    Arc<dyn Fn(PairingPrompt) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// Approves every pairing without asking anyone. For tests and scripted headless setups only:
+/// with it, anyone holding a leaked invite joins silently.
+pub fn approve_all() -> Confirm {
+    Arc::new(|_| Box::pin(async { true }))
+}
+
+#[derive(Clone)]
 pub struct NetConfig {
     pub device_name: String,
     /// Disable relays and address lookup: direct addresses only (tests, offline LAN).
     pub offline: bool,
     pub bind: SocketAddr,
+    /// Called on the inviting device for every joiner that presents a valid invite.
+    pub approve_joiner: Confirm,
+}
+
+impl std::fmt::Debug for NetConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetConfig")
+            .field("device_name", &self.device_name)
+            .field("offline", &self.offline)
+            .field("bind", &self.bind)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What one sync moved, for logging and tests.
@@ -133,7 +172,7 @@ pub struct MeshNode {
 
 impl MeshNode {
     pub async fn spawn(engine: SharedEngine, mut config: NetConfig) -> Result<Self> {
-        config.device_name = clamp_device_name(&config.device_name).to_owned();
+        config.device_name = clamp_device_name(&config.device_name);
         let secret = with_engine(&engine, Engine::node_secret).await?;
         let mut builder =
             Endpoint::builder(presets::Minimal).secret_key(SecretKey::from_bytes(&secret));
@@ -144,6 +183,9 @@ impl MeshNode {
         } else {
             builder.relay_mode(RelayMode::Default)
         };
+        // No UPnP/NAT-PMP/PCP: opening router ports (and leaking the mapped address into invites)
+        // is not worth it when relays handle NAT traversal.
+        builder = builder.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
         let endpoint = builder
             .bind_addr(config.bind)
             .map_err(net)?
@@ -152,7 +194,8 @@ impl MeshNode {
             .map_err(net)?;
 
         let invites: Invites = Arc::default();
-        let own_id = hex::encode(endpoint.id().as_bytes());
+        let endpoint_id = endpoint.id();
+        let own_id = hex::encode(endpoint_id.as_bytes());
         with_engine(&engine, {
             let (id, name) = (own_id, config.device_name.clone());
             move |e| e.register_self(&id, &name, now_ms())
@@ -176,6 +219,8 @@ impl MeshNode {
                     slots: Arc::new(Semaphore::new(MAX_INBOUND_PAIR)),
                     in_flight: Arc::default(),
                     waiters: Arc::new(Semaphore::new(MAX_PAIR_WAITERS)),
+                    approve: config.approve_joiner.clone(),
+                    node_id: *endpoint_id.as_bytes(),
                     recently_admitted: Arc::default(),
                 },
             )
@@ -228,11 +273,16 @@ impl MeshNode {
         Ok(ticket)
     }
 
-    /// Joins the mesh behind `ticket`: proves the token, then atomically adopts the mesh secret
-    /// and records the inviter, then runs a first full sync. Refused for this device's own
-    /// invite and when this device is already paired. If only the first sync fails, membership
-    /// is already committed and a later [`MeshNode::sync_with`] completes it.
-    pub async fn join(&self, ticket: &PairingTicket) -> Result<SyncReport> {
+    /// Joins the mesh behind `ticket`.
+    ///
+    /// Before any network traffic, `confirm` is shown the inviter's node id and the six-digit
+    /// pairing code; the person must check that the inviting device shows the same code. Only
+    /// after both sides approve does this device adopt the mesh secret (atomically with recording
+    /// the inviter) and run a first full sync. Refused for this device's own invite, when it is
+    /// already paired, and while it holds local data (which would otherwise be uploaded to the
+    /// new mesh). If only the first sync fails, membership is committed and a later
+    /// [`MeshNode::sync_with`] completes it.
+    pub async fn join(&self, ticket: &PairingTicket, confirm: &Confirm) -> Result<SyncReport> {
         if ticket.is_expired(now_secs()) {
             return Err(CoreError::Invalid("invite has expired".into()));
         }
@@ -241,10 +291,25 @@ impl MeshNode {
                 "cannot join this device's own invite".into(),
             ));
         }
-        if with_engine(&self.engine, |e| Ok(e.is_paired())).await? {
+        let (paired, has_data) =
+            with_engine(&self.engine, |e| Ok((e.is_paired(), e.has_local_data()))).await?;
+        if paired {
             return Err(CoreError::Invalid(
                 "this device is already paired; reset it before joining another mesh".into(),
             ));
+        }
+        if has_data {
+            return Err(CoreError::Invalid(
+                "this device has local items or notes; reset it before joining a mesh so they are not shared".into(),
+            ));
+        }
+        let prompt = PairingPrompt {
+            peer_id: hex::encode(ticket.node_id),
+            peer_name: String::new(),
+            code: pairing_code(&ticket.node_id, self.id().as_bytes(), &ticket.token),
+        };
+        if !confirm(prompt).await {
+            return Err(CoreError::Invalid("pairing declined on this device".into()));
         }
         let inviter = iroh::PublicKey::from_bytes(&ticket.node_id).map_err(net)?;
         let mut addr = EndpointAddr::new(inviter);
@@ -279,6 +344,7 @@ impl MeshNode {
             }
         };
         let inviter_hex = hex::encode(ticket.node_id);
+        let inviter_name = clamp_device_name(&inviter_name);
         with_engine(&self.engine, move |e| {
             e.join_mesh(&secret, &inviter_hex, &inviter_name, now_ms())
         })
@@ -316,9 +382,10 @@ impl MeshNode {
                 mesh_secret,
                 inviter_name,
             } => Ok((MeshSecret::from_bytes(mesh_secret), inviter_name)),
-            PairFrame::Reject { reason } => {
-                Err(CoreError::Invalid(format!("invite rejected: {reason}")))
-            }
+            PairFrame::Reject { reason } => Err(CoreError::Invalid(format!(
+                "invite rejected: {}",
+                clamp_device_name(&reason)
+            ))),
             PairFrame::Request { .. } => Err(CoreError::Net("unexpected pairing frame".into())),
         }
     }
@@ -366,11 +433,12 @@ async fn initiate_sync(
     tx.send_burned(&burned).await?;
 
     let their_vv = rx.recv_hello().await?;
-    let their_burns = rx.recv_burned().await?;
-    report.burns_received =
-        with_engine(engine, move |e| e.apply_peer_burns(their_burns, now_ms())).await?;
+    let their_burns = Arc::new(rx.recv_burned().await?);
+    report.burns_received = apply_burns(engine, &their_burns).await?;
     let updates = rx.recv_updates().await?;
     report.crdt_changed = apply_updates(engine, updates).await?;
+    // Burns for items that only just arrived with these updates.
+    report.burns_received += apply_burns(engine, &their_burns).await?;
 
     let for_them = with_engine(engine, move |e| e.updates_since(&their_vv)).await?;
     tx.send_updates(&for_them).await?;
@@ -401,9 +469,8 @@ async fn respond_sync(
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
     let their_vv = rx.recv_hello().await?;
-    let their_burns = rx.recv_burned().await?;
-    report.burns_received =
-        with_engine(engine, move |e| e.apply_peer_burns(their_burns, now_ms())).await?;
+    let their_burns = Arc::new(rx.recv_burned().await?);
+    report.burns_received = apply_burns(engine, &their_burns).await?;
     let (vv, burned, for_them) = with_engine(engine, move |e| {
         Ok((
             e.version_vector(),
@@ -418,6 +485,8 @@ async fn respond_sync(
 
     let updates = rx.recv_updates().await?;
     report.crdt_changed = apply_updates(engine, updates).await?;
+    // Burns for items that only just arrived with these updates.
+    report.burns_received += apply_burns(engine, &their_burns).await?;
     let their_want = rx.recv_want().await?;
     report.content_sent = send_content(engine, &mut tx, their_want).await?;
     let want = wanted(engine).await?;
@@ -437,6 +506,11 @@ async fn respond_sync(
     .await?;
     tx.finish();
     Ok(report)
+}
+
+async fn apply_burns(engine: &SharedEngine, ids: &Arc<Vec<String>>) -> Result<usize> {
+    let ids = ids.clone();
+    with_engine(engine, move |e| e.apply_peer_burns(&ids, now_ms())).await
 }
 
 /// The ids to ask the peer for, capped at what the peer will accept.
@@ -551,7 +625,7 @@ impl ProtocolHandler for SyncHandler {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct PairHandler {
     engine: SharedEngine,
     invites: Invites,
@@ -561,6 +635,10 @@ struct PairHandler {
     in_flight: Arc<Mutex<std::collections::HashSet<EndpointId>>>,
     /// Bounds connections parked waiting for a slot.
     waiters: Arc<Semaphore>,
+    /// Asks the person at this device to approve each joiner.
+    approve: Confirm,
+    /// This device's node id (an input to the pairing code).
+    node_id: [u8; 32],
     /// Joiners admitted moments ago, so a retry after a lost `Accept` is answered again.
     recently_admitted: Arc<Mutex<Vec<Admitted>>>,
 }
@@ -610,6 +688,15 @@ impl PairHandler {
         }
     }
 
+    /// Whether `token` matches an open invite (without consuming it).
+    fn token_open(&self, token: &[u8; 16]) -> bool {
+        let now = now_secs();
+        self.invites.lock().is_ok_and(|i| {
+            i.iter()
+                .any(|t| !t.is_expired(now) && t.token_matches(token))
+        })
+    }
+
     /// Consumes the invite matching `token` if it is still valid.
     fn redeem(&self, token: &[u8; 16]) -> bool {
         let Ok(mut invites) = self.invites.lock() else {
@@ -623,10 +710,18 @@ impl PairHandler {
     }
 }
 
+impl std::fmt::Debug for PairHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairHandler")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ProtocolHandler for PairHandler {
     async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
-        // Without an outstanding invite there is nothing to pair with: refuse before reading.
         let remote = connection.remote_id();
+        // Without an outstanding invite there is nothing to pair with: refuse before reading.
         if !self.has_open_invite() && !self.admitted_recently(remote) {
             refuse(&connection, b"no open invite");
             return Err(AcceptError::from_err(CoreError::Invalid(
@@ -639,67 +734,82 @@ impl ProtocolHandler for PairHandler {
                 "pairing refused".into(),
             )));
         };
-        // Bound how many connections may even queue for a slot.
         let Ok(_waiting) = self.waiters.clone().try_acquire_owned() else {
             refuse(&connection, b"busy");
             return Err(AcceptError::from_err(CoreError::Invalid(
                 "pairing refused".into(),
             )));
         };
-        let joiner = hex::encode(remote.as_bytes());
+        let joiner_bytes = *remote.as_bytes();
+        let joiner = hex::encode(joiner_bytes);
         let outcome = async {
+            // The request must arrive promptly, and a wrong token is turned away before any
+            // scarce slot is taken, so anonymous connections cannot block a real joiner.
+            let (mut tx, frame) = tokio::time::timeout(PAIR_REQUEST_TIMEOUT, async {
+                let (send, recv) = connection.accept_bi().await.map_err(net)?;
+                let mut rx = FrameReader(recv);
+                Ok::<_, CoreError>((FrameWriter(send), rx.recv_pair().await?))
+            })
+            .await
+            .map_err(|_| CoreError::Net("pairing request timed out".into()))??;
+            let PairFrame::Request { token, device_name } = frame else {
+                return Err(CoreError::Net("unexpected pairing frame".into()));
+            };
+            let replay = self.was_just_admitted(remote, &token);
+            if !replay && !self.token_open(&token) {
+                tx.send(&PairFrame::Reject {
+                    reason: "invalid or expired invite".into(),
+                })
+                .await?;
+                tx.finish();
+                return Ok(false);
+            }
             let Ok(Ok(_slot)) =
                 tokio::time::timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await
             else {
                 return Err(CoreError::Net("pairing slots busy".into()));
             };
-            // The slot is held only for the handshake itself, never while waiting for the peer
-            // to close, so stalled or hostile connections cannot pin it.
-            tokio::time::timeout(PAIR_TIMEOUT, async {
-                // A stalled connection gives up its slot quickly: the request must arrive promptly.
-                let (mut tx, frame) = tokio::time::timeout(PAIR_REQUEST_TIMEOUT, async {
-                    let (send, recv) = connection.accept_bi().await.map_err(net)?;
-                    let mut rx = FrameReader(recv);
-                    Ok::<_, CoreError>((FrameWriter(send), rx.recv_pair().await?))
-                })
-                .await
-                .map_err(|_| CoreError::Net("pairing request timed out".into()))??;
-                let PairFrame::Request { token, device_name } = frame else {
-                    return Err(CoreError::Net("unexpected pairing frame".into()));
+            if !replay {
+                // A person must approve, after checking the code matches the joining device.
+                let prompt = PairingPrompt {
+                    peer_id: joiner.clone(),
+                    peer_name: clamp_device_name(&device_name),
+                    code: pairing_code(&self.node_id, &joiner_bytes, &token),
                 };
-                // A joiner whose earlier Accept was lost may retry with the same token.
-                let replay = self.was_just_admitted(remote, &token);
-                if !replay && !self.redeem(&token) {
+                let approved = tokio::time::timeout(APPROVAL_TIMEOUT, (self.approve)(prompt))
+                    .await
+                    .unwrap_or(false);
+                if !approved || !self.redeem(&token) {
                     tx.send(&PairFrame::Reject {
-                        reason: "invalid or expired invite".into(),
+                        reason: "pairing was not approved".into(),
                     })
                     .await?;
                     tx.finish();
                     return Ok(false);
                 }
-                let secret = with_engine(&self.engine, move |e| {
-                    if !replay {
-                        e.admit(&joiner, &device_name, now_ms())?;
-                    }
-                    e.mesh_secret()
-                })
-                .await?;
+            }
+            let secret = with_engine(&self.engine, move |e| {
                 if !replay {
-                    self.remember_admitted(remote, &token);
+                    e.admit(&joiner, &device_name, now_ms())?;
                 }
-                tx.send(&PairFrame::Accept {
-                    mesh_secret: *secret.as_bytes(),
-                    inviter_name: self.name.clone(),
-                })
-                .await?;
-                tx.finish();
-                Ok(true)
+                e.mesh_secret()
             })
+            .await?;
+            if !replay {
+                self.remember_admitted(remote, &token);
+            }
+            tx.send(&PairFrame::Accept {
+                mesh_secret: *secret.as_bytes(),
+                inviter_name: self.name.clone(),
+            })
+            .await?;
+            tx.finish();
+            Ok(true)
+        };
+        let outcome = tokio::time::timeout(PAIR_TIMEOUT, outcome)
             .await
             .map_err(|_| CoreError::Net("pairing timed out".into()))
-            .and_then(|r| r)
-        }
-        .await;
+            .and_then(|r| r);
         match outcome {
             // A reply was sent: give the joiner a moment to read it.
             Ok(accepted) => {
@@ -760,6 +870,8 @@ mod tests {
             in_flight: Arc::default(),
             waiters: Arc::new(Semaphore::new(1)),
             recently_admitted: Arc::default(),
+            approve: approve_all(),
+            node_id: [0; 32],
         })
     }
 

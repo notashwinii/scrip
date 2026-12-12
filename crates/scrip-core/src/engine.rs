@@ -333,6 +333,12 @@ impl Engine {
         )
     }
 
+    /// Whether this device holds anything of its own (items or scratchpad text). Joining a mesh
+    /// is refused while it does, so pre-existing private data is never pushed to a new mesh.
+    pub fn has_local_data(&self) -> bool {
+        !self.doc.all_items().is_empty() || !self.doc.scratchpad().is_empty()
+    }
+
     /// Records locally that this device belongs to a multi-device mesh.
     pub fn mark_paired(&mut self) -> Result<()> {
         self.db.meta_put(PAIRED_KEY, &[1])
@@ -471,17 +477,28 @@ impl Engine {
     /// Every item id this device has seen burned, for exchange during sync. CRDT burn operations
     /// can be suppressed by a peer forging operation ids, so burns also travel by value.
     pub fn burned_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.burned.iter().cloned().collect();
+        // Only burns of items in the document: a peer can't make this list grow with junk ids.
+        let known: HashSet<String> = self.doc.raw_item_ids().into_iter().collect();
+        let mut ids: Vec<String> = self
+            .burned
+            .iter()
+            .filter(|id| known.contains(*id))
+            .cloned()
+            .collect();
         ids.sort();
         ids
     }
 
-    /// Applies burns a peer reported by value: records them locally, destroys their content, and
-    /// re-asserts each burn in the CRDT so it keeps propagating. Returns how many were new.
-    pub fn apply_peer_burns(&mut self, ids: Vec<String>, now_ms: i64) -> Result<usize> {
+    /// Applies burns a peer reported by value, for items this device knows: records them
+    /// locally, destroys their content, and re-asserts each burn in the CRDT so it keeps
+    /// propagating. Unknown ids are ignored (never stored), so call this again after the
+    /// sync's CRDT updates land. Returns how many were new.
+    pub fn apply_peer_burns(&mut self, ids: &[String], now_ms: i64) -> Result<usize> {
+        let known: HashSet<String> = self.doc.raw_item_ids().into_iter().collect();
         let mut fresh: Vec<String> = ids
-            .into_iter()
-            .filter(|id| uuid::Uuid::parse_str(id).is_ok() && !self.burned.contains(id))
+            .iter()
+            .filter(|id| known.contains(*id) && !self.burned.contains(*id))
+            .cloned()
             .collect();
         fresh.sort();
         fresh.dedup();

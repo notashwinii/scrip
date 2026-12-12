@@ -2,7 +2,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use scrip_core::net::{MeshNode, NetConfig, SharedEngine, with_engine};
+use scrip_core::net::{
+    Confirm, MeshNode, NetConfig, PairingPrompt, SharedEngine, approve_all, with_engine,
+};
 use scrip_core::{CoreError, Engine, Item, NewItem, Result, now_ms};
 
 struct Peer {
@@ -17,6 +19,7 @@ async fn peer(name: &str) -> Result<Peer> {
     let config = NetConfig {
         device_name: name.to_owned(),
         offline: true,
+        approve_joiner: approve_all(),
         bind: "127.0.0.1:0"
             .parse()
             .map_err(|e| CoreError::Invalid(format!("{e}")))?,
@@ -54,7 +57,7 @@ async fn pair_then_sync_both_ways() -> Result<()> {
     with_engine(&laptop.engine, |e| e.set_scratchpad("shared pad")).await?;
 
     let ticket = laptop.node.invite().await?;
-    let report = phone.node.join(&ticket).await?;
+    let report = phone.node.join(&ticket, &approve_all()).await?;
     assert!(report.crdt_changed);
     assert_eq!(report.content_received, 1);
     assert_eq!(
@@ -87,8 +90,8 @@ async fn invites_are_single_use() -> Result<()> {
     let phone = peer("phone").await?;
     let intruder = peer("intruder").await?;
     let ticket = laptop.node.invite().await?;
-    phone.node.join(&ticket).await?;
-    let replay = intruder.node.join(&ticket).await;
+    phone.node.join(&ticket, &approve_all()).await?;
+    let replay = intruder.node.join(&ticket, &approve_all()).await;
     assert!(
         replay.is_err(),
         "a redeemed invite must not admit a second device"
@@ -129,9 +132,9 @@ async fn members_admitted_elsewhere_are_trusted_mesh_wide() -> Result<()> {
     let a = peer("a").await?;
     let b = peer("b").await?;
     let c = peer("c").await?;
-    b.node.join(&a.node.invite().await?).await?;
+    b.node.join(&a.node.invite().await?, &approve_all()).await?;
     // C joins via B; A learns about C when it next syncs with B.
-    c.node.join(&b.node.invite().await?).await?;
+    c.node.join(&b.node.invite().await?, &approve_all()).await?;
     a.node.sync_with(b.node.addr()).await?;
     let from_c = add(&c, "hello from c").await?;
     c.node.sync_with(a.node.addr()).await?;
@@ -144,7 +147,7 @@ async fn burns_propagate_and_purge_over_the_network() -> Result<()> {
     let a = peer("a").await?;
     let b = peer("b").await?;
     let secret = add(&a, "burn after reading").await?;
-    b.node.join(&a.node.invite().await?).await?;
+    b.node.join(&a.node.invite().await?, &approve_all()).await?;
     assert!(text(&b, &secret.id).await?.is_some());
 
     let id = secret.id.clone();
@@ -160,24 +163,34 @@ async fn joins_are_refused_when_paired_self_or_uninvited() -> Result<()> {
     let b = peer("b").await?;
     let c = peer("c").await?;
     let first = a.node.invite().await?;
-    b.node.join(&first).await?;
+    b.node.join(&first, &approve_all()).await?;
     let a_secret = mesh_secret(&a).await?;
 
     // Already paired: b cannot be pulled into c's mesh.
-    assert!(b.node.join(&c.node.invite().await?).await.is_err());
+    assert!(
+        b.node
+            .join(&c.node.invite().await?, &approve_all())
+            .await
+            .is_err()
+    );
     assert_eq!(mesh_secret(&b).await?, a_secret);
     // Self-join is refused.
-    assert!(c.node.join(&c.node.invite().await?).await.is_err());
+    assert!(
+        c.node
+            .join(&c.node.invite().await?, &approve_all())
+            .await
+            .is_err()
+    );
 
     // a has no open invite now (b redeemed it): a forged ticket is refused at the door.
     let mut forged = first.clone();
     forged.token = [0x42; 16];
     let d = peer("d").await?;
-    assert!(d.node.join(&forged).await.is_err());
+    assert!(d.node.join(&forged, &approve_all()).await.is_err());
     assert_ne!(mesh_secret(&d).await?, a_secret);
     // And with an invite open, a wrong token is still rejected.
     let _open = a.node.invite().await?;
-    assert!(d.node.join(&forged).await.is_err());
+    assert!(d.node.join(&forged, &approve_all()).await.is_err());
     Ok(())
 }
 
@@ -188,7 +201,7 @@ async fn joins_are_refused_when_paired_self_or_uninvited() -> Result<()> {
 async fn own_member_entry_is_restored_after_tampering() -> Result<()> {
     let a = peer("a").await?;
     let b = peer("b").await?;
-    b.node.join(&a.node.invite().await?).await?;
+    b.node.join(&a.node.invite().await?, &approve_all()).await?;
     let b_id = hex::encode(b.node.id().as_bytes());
 
     let victim = b_id.clone();
@@ -208,7 +221,10 @@ async fn own_member_entry_is_restored_after_tampering() -> Result<()> {
 async fn burn_survives_forged_operation_ids() -> Result<()> {
     let author = peer("author").await?;
     let bystander = peer("bystander").await?;
-    bystander.node.join(&author.node.invite().await?).await?;
+    bystander
+        .node
+        .join(&author.node.invite().await?, &approve_all())
+        .await?;
     let secret = add(&author, "hunter2 bank pin").await?;
     author.node.sync_with(bystander.node.addr()).await?;
     assert!(text(&bystander, &secret.id).await?.is_some());
@@ -248,10 +264,144 @@ async fn burn_survives_forged_operation_ids() -> Result<()> {
 async fn honest_sync_reports_matching_state() -> Result<()> {
     let a = peer("a").await?;
     let b = peer("b").await?;
-    b.node.join(&a.node.invite().await?).await?;
+    b.node.join(&a.node.invite().await?, &approve_all()).await?;
     add(&a, "x").await?;
     let report = a.node.sync_with(b.node.addr()).await?;
     assert!(report.state_matches);
     assert_eq!(report.burns_received, 0);
+    Ok(())
+}
+
+async fn peer_with(name: &str, approve: Confirm) -> Result<Peer> {
+    let dir = tempfile::tempdir()?;
+    let engine: SharedEngine = Arc::new(Mutex::new(Engine::open(dir.path(), name)?));
+    let config = NetConfig {
+        device_name: name.to_owned(),
+        offline: true,
+        approve_joiner: approve,
+        bind: "127.0.0.1:0"
+            .parse()
+            .map_err(|e| CoreError::Invalid(format!("{e}")))?,
+    };
+    let node = MeshNode::spawn(engine.clone(), config).await?;
+    Ok(Peer {
+        node,
+        engine,
+        _dir: dir,
+    })
+}
+
+/// Records every prompt shown and answers with `answer`.
+fn recording(answer: bool) -> (Confirm, Arc<Mutex<Vec<PairingPrompt>>>) {
+    let seen: Arc<Mutex<Vec<PairingPrompt>>> = Arc::default();
+    let log = seen.clone();
+    let confirm: Confirm = Arc::new(move |p| {
+        if let Ok(mut v) = log.lock() {
+            v.push(p);
+        }
+        Box::pin(async move { answer })
+    });
+    (confirm, seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_devices_show_the_same_code_and_both_must_approve() -> Result<()> {
+    let (inviter_says, inviter_saw) = recording(true);
+    let laptop = peer_with("laptop", inviter_says).await?;
+    let phone = peer("phone").await?;
+    let (phone_says, phone_saw) = recording(true);
+    phone
+        .node
+        .join(&laptop.node.invite().await?, &phone_says)
+        .await?;
+    let a = inviter_saw
+        .lock()
+        .map_err(|_| CoreError::Invalid("lock".into()))?
+        .clone();
+    let b = phone_saw
+        .lock()
+        .map_err(|_| CoreError::Invalid("lock".into()))?
+        .clone();
+    assert_eq!(a.len(), 1);
+    assert_eq!(b.len(), 1);
+    assert_eq!(a[0].code, b[0].code, "codes must match on both screens");
+    assert_eq!(a[0].peer_name, "phone");
+    assert_eq!(a[0].peer_id, hex::encode(phone.node.id().as_bytes()));
+    assert_eq!(b[0].peer_id, hex::encode(laptop.node.id().as_bytes()));
+    Ok(())
+}
+
+/// Someone who copied the invite (a screenshot) tries to join first. The person at the laptop
+/// sees an unexpected request, declines, and the attacker gets nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leaked_invite_is_stopped_by_inviter_approval() -> Result<()> {
+    let (declines, _) = recording(false);
+    let laptop = peer_with("laptop", declines).await?;
+    add(&laptop, "private").await?;
+    let thief = peer("iPhone (owner)").await?;
+    assert!(
+        thief
+            .node
+            .join(&laptop.node.invite().await?, &approve_all())
+            .await
+            .is_err()
+    );
+    assert_ne!(mesh_secret(&thief).await?, mesh_secret(&laptop).await?);
+    assert_eq!(
+        with_engine(&laptop.engine, |e| Ok(e.devices().len())).await?,
+        1
+    );
+    assert!(
+        with_engine(&thief.engine, |e| e.feed(now_ms(), None, 10, 0))
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
+/// A joiner that declines never even contacts the inviter.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joiner_that_declines_sends_nothing() -> Result<()> {
+    let (inviter_says, inviter_saw) = recording(true);
+    let laptop = peer_with("laptop", inviter_says).await?;
+    let phone = peer("phone").await?;
+    let (declines, _) = recording(false);
+    assert!(
+        phone
+            .node
+            .join(&laptop.node.invite().await?, &declines)
+            .await
+            .is_err()
+    );
+    assert!(
+        inviter_saw
+            .lock()
+            .map_err(|_| CoreError::Invalid("lock".into()))?
+            .is_empty()
+    );
+    assert_eq!(
+        with_engine(&laptop.engine, |e| Ok(e.devices().len())).await?,
+        1
+    );
+    Ok(())
+}
+
+/// Scanning an invite must not push this device's existing private data into another mesh.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_with_local_data_cannot_join() -> Result<()> {
+    let laptop = peer("laptop").await?;
+    let phone = peer("phone").await?;
+    add(&phone, "my bank PIN 4921").await?;
+    let err = phone
+        .node
+        .join(&laptop.node.invite().await?, &approve_all())
+        .await;
+    assert!(err.is_err());
+    assert_eq!(
+        with_engine(&laptop.engine, |e| e.feed(now_ms(), None, 10, 0))
+            .await?
+            .len(),
+        0
+    );
     Ok(())
 }
