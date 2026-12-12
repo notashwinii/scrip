@@ -11,7 +11,7 @@
 
 use loro::json::{JsonOpContent, MapOp};
 use loro::{
-    ContainerID, ExportMode, LoroDoc, LoroMap, LoroValue, UpdateOptions, ValueOrContainer,
+    ContainerID, ExportMode, IdSpan, LoroDoc, LoroMap, LoroValue, UpdateOptions, ValueOrContainer,
     VersionVector,
 };
 
@@ -25,8 +25,8 @@ const BURNED: &str = "burned";
 const DEVICES: &str = "devices";
 /// Longest device name in bytes (the same bound pairing frames enforce).
 pub const MAX_DEVICE_NAME: usize = scrip_proto::frames::MAX_DEVICE_NAME;
-/// Most CRDT operations one import may add (bounds the burn scan and memory per sync).
-pub const MAX_IMPORT_OPS: usize = 1_000_000;
+/// Ops examined per step when scanning an import for burns.
+const BURN_SCAN_WINDOW: i32 = 10_000;
 
 /// Truncates `name` to at most [`MAX_DEVICE_NAME`] bytes on a char boundary.
 pub fn clamp_device_name(name: &str) -> &str {
@@ -105,11 +105,11 @@ impl ScripDoc {
     /// the merged end state would let a peer hide an honest burn behind its own un-burn.
     pub fn apply_updates_tracking_burns(&self, bytes: &[u8]) -> Result<(bool, Vec<String>)> {
         let before = self.doc.oplog_vv();
-        let ops_before = self.doc.len_ops();
         let status = self.doc.import(bytes).map_err(crdt)?;
         // Causally incomplete updates would sit in Loro's pending queue in RAM forever, and a
         // shallow snapshot would hide the history a burn scan needs; refuse both (the engine
-        // rolls the document back).
+        // rolls the document back). These are correctness guards; memory per import is bounded
+        // only by the sync size limit and the trusted-member model (compaction is v0.2).
         if status.pending.is_some() {
             return Err(CoreError::Invalid(
                 "update depends on history this device lacks".into(),
@@ -120,26 +120,31 @@ impl ScripDoc {
                 "shallow snapshots are not accepted".into(),
             ));
         }
-        if self.doc.len_ops().saturating_sub(ops_before) > MAX_IMPORT_OPS {
-            return Err(CoreError::Invalid(
-                "update contains too many operations".into(),
-            ));
-        }
         let after = self.doc.oplog_vv();
         if after == before {
             return Ok((false, Vec::new()));
         }
-        let json = self
-            .doc
-            .export_json_updates(&before, &after)
-            .map_err(crdt)?;
+        // Walk only the newly imported ops, one bounded window at a time, so the scan's memory
+        // stays flat however large the import is.
         let mut burned = Vec::new();
-        for op in json.changes.into_iter().flat_map(|c| c.ops) {
-            if let ContainerID::Root { name, .. } = &op.container
-                && name.as_str() == BURNED
-                && let JsonOpContent::Map(MapOp::Insert { key, .. }) = op.content
-            {
-                burned.push(key);
+        for (peer, end) in after.iter() {
+            let mut start = before.get(peer).copied().unwrap_or(0);
+            while start < *end {
+                let stop = (*end).min(start.saturating_add(BURN_SCAN_WINDOW));
+                for change in self
+                    .doc
+                    .export_json_in_id_span(IdSpan::new(*peer, start, stop))
+                {
+                    for op in change.ops {
+                        if let ContainerID::Root { name, .. } = &op.container
+                            && name.as_str() == BURNED
+                            && let JsonOpContent::Map(MapOp::Insert { key, .. }) = op.content
+                        {
+                            burned.push(key);
+                        }
+                    }
+                }
+                start = stop;
             }
         }
         Ok((true, burned))
@@ -249,6 +254,14 @@ impl ScripDoc {
             .map_err(crdt)?;
         map.insert("pinned", false).map_err(crdt)?;
         self.doc.get_map(BURNED).insert(id, true).map_err(crdt)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// Emulates a hostile member writing a scalar over a device entry. Test-only.
+    #[doc(hidden)]
+    pub fn poison_device_for_test(&self, node_id: &str) -> Result<()> {
+        self.doc.get_map(DEVICES).insert(node_id, 0).map_err(crdt)?;
         self.doc.commit();
         Ok(())
     }

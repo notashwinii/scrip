@@ -45,9 +45,17 @@ use wire::{FrameReader, FrameWriter, content_from_wire, content_to_wire};
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 pub const PAIR_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
-/// Concurrent inbound connections served per ALPN; extra ones are closed immediately.
+/// Concurrent inbound connections served per ALPN.
 const MAX_INBOUND_SYNC: usize = 8;
 const MAX_INBOUND_PAIR: usize = 4;
+/// How long an inbound connection may wait for a free slot before it is refused.
+const SLOT_WAIT: Duration = Duration::from_secs(10);
+/// A joiner must send its pairing request this quickly (an honest one sends it immediately).
+const PAIR_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pairing attempts made by `join` before giving up (the inviter may be momentarily busy).
+const PAIR_ATTEMPTS: u32 = 3;
+/// How long `invite` waits for the relay connection so the invite can carry its URL.
+const RELAY_WAIT: Duration = Duration::from_secs(5);
 
 pub type SharedEngine = Arc<Mutex<Engine>>;
 
@@ -126,7 +134,7 @@ impl MeshNode {
         let own_id = hex::encode(endpoint.id().as_bytes());
         with_engine(&engine, {
             let (id, name) = (own_id, config.device_name.clone());
-            move |e| e.add_device(&id, &name, now_ms())
+            move |e| e.register_self(&id, &name, now_ms())
         })
         .await?;
 
@@ -145,6 +153,7 @@ impl MeshNode {
                     invites: invites.clone(),
                     name: config.device_name.clone(),
                     slots: Arc::new(Semaphore::new(MAX_INBOUND_PAIR)),
+                    in_flight: Arc::default(),
                 },
             )
             .spawn();
@@ -173,7 +182,10 @@ impl MeshNode {
     /// Mints a single-use invite valid for [`scrip_proto::ticket::TICKET_TTL_SECS`]. It carries
     /// this device's direct addresses and, when relays are enabled, its home relay, so pairing
     /// also works across NATs.
-    pub fn invite(&self) -> Result<PairingTicket> {
+    pub async fn invite(&self) -> Result<PairingTicket> {
+        if !self.config.offline {
+            let _ = tokio::time::timeout(RELAY_WAIT, self.router.endpoint().online()).await;
+        }
         let addr = self.addr();
         let addrs: Vec<String> = addr
             .ip_addrs()
@@ -227,10 +239,22 @@ impl MeshNode {
         {
             addr = addr.with_relay_url(relay);
         }
-        let (secret, inviter_name) =
-            tokio::time::timeout(PAIR_TIMEOUT, self.pair_exchange(&addr, ticket.token))
-                .await
-                .map_err(|_| CoreError::Net("pairing timed out".into()))??;
+        let mut attempt = 0;
+        let (secret, inviter_name) = loop {
+            attempt += 1;
+            let result =
+                tokio::time::timeout(PAIR_TIMEOUT, self.pair_exchange(&addr, ticket.token))
+                    .await
+                    .map_err(|_| CoreError::Net("pairing timed out".into()))
+                    .and_then(|r| r);
+            match result {
+                // A rejection is final; transport trouble (e.g. a busy inviter) is retried.
+                Err(CoreError::Net(_)) if attempt < PAIR_ATTEMPTS => {
+                    tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                }
+                other => break other?,
+            }
+        };
         let inviter_hex = hex::encode(ticket.node_id);
         with_engine(&self.engine, move |e| {
             e.join_mesh(&secret, &inviter_hex, &inviter_name, now_ms())
@@ -381,28 +405,29 @@ async fn apply_updates(engine: &SharedEngine, updates: Vec<u8>) -> Result<bool> 
     with_engine(engine, move |e| e.apply_remote(&updates, now_ms())).await
 }
 
-/// Imports what arrived and records which requested ids did not, so later syncs ask for
-/// other items first.
+/// Imports what arrived and records which requested ids were not actually stored (missing,
+/// malformed, or failing validation), so later syncs ask for other items first.
 async fn import_content(
     engine: &SharedEngine,
     requested: &[String],
     records: Vec<scrip_proto::frames::ContentWire>,
 ) -> Result<usize> {
-    let received: std::collections::HashSet<String> =
-        records.iter().map(|r| r.item_id.clone()).collect();
-    let unfulfilled: Vec<String> = requested
-        .iter()
-        .filter(|id| !received.contains(*id))
-        .cloned()
-        .collect();
+    let requested = requested.to_vec();
     let records: Vec<_> = records.into_iter().filter_map(content_from_wire).collect();
     with_engine(engine, move |e| {
-        e.note_unfulfilled(&unfulfilled);
-        if records.is_empty() {
-            Ok(0)
+        let accepted: std::collections::HashSet<String> = if records.is_empty() {
+            Default::default()
         } else {
-            e.import_content(records, now_ms())
-        }
+            e.import_content_ids(records, now_ms())?
+                .into_iter()
+                .collect()
+        };
+        let unfulfilled: Vec<String> = requested
+            .into_iter()
+            .filter(|id| !accepted.contains(id))
+            .collect();
+        e.note_unfulfilled(&unfulfilled);
+        Ok(accepted.len())
     })
     .await
 }
@@ -437,12 +462,7 @@ struct SyncHandler {
 
 impl ProtocolHandler for SyncHandler {
     async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
-        let Ok(_slot) = self.slots.clone().try_acquire_owned() else {
-            refuse(&connection, b"busy");
-            return Err(AcceptError::from_err(CoreError::Net(
-                "too many inbound syncs".into(),
-            )));
-        };
+        // Membership first, so outsiders never occupy a slot.
         let peer = hex::encode(connection.remote_id().as_bytes());
         let member = with_engine(&self.engine, {
             let peer = peer.clone();
@@ -454,6 +474,14 @@ impl ProtocolHandler for SyncHandler {
             refuse(&connection, b"not a mesh member");
             return Err(AcceptError::from_err(CoreError::NotAMember(peer)));
         }
+        let Ok(Ok(_slot)) =
+            tokio::time::timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await
+        else {
+            refuse(&connection, b"busy");
+            return Err(AcceptError::from_err(CoreError::Net(
+                "too many inbound syncs".into(),
+            )));
+        };
         let outcome = tokio::time::timeout(SYNC_TIMEOUT, async {
             let (send, recv) = connection.accept_bi().await.map_err(net)?;
             respond_sync(&self.engine, FrameWriter(send), FrameReader(recv)).await
@@ -481,6 +509,8 @@ struct PairHandler {
     invites: Invites,
     name: String,
     slots: Arc<Semaphore>,
+    /// Remotes with a pairing connection in progress (one at a time per remote).
+    in_flight: Arc<Mutex<std::collections::HashSet<EndpointId>>>,
 }
 
 impl PairHandler {
@@ -513,17 +543,32 @@ impl ProtocolHandler for PairHandler {
                 "pairing refused".into(),
             )));
         }
-        let Ok(_slot) = self.slots.clone().try_acquire_owned() else {
+        let remote = connection.remote_id();
+        let Some(_claim) = InFlight::claim(&self.in_flight, remote) else {
+            refuse(&connection, b"pairing already in progress");
+            return Err(AcceptError::from_err(CoreError::Invalid(
+                "pairing refused".into(),
+            )));
+        };
+        let Ok(Ok(_slot)) =
+            tokio::time::timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await
+        else {
             refuse(&connection, b"busy");
             return Err(AcceptError::from_err(CoreError::Invalid(
                 "pairing refused".into(),
             )));
         };
-        let joiner = hex::encode(connection.remote_id().as_bytes());
+        let joiner = hex::encode(remote.as_bytes());
         let outcome = tokio::time::timeout(PAIR_TIMEOUT, async {
-            let (send, recv) = connection.accept_bi().await.map_err(net)?;
-            let (mut tx, mut rx) = (FrameWriter(send), FrameReader(recv));
-            let PairFrame::Request { token, device_name } = rx.recv_pair().await? else {
+            // A stalled connection gives up its slot quickly: the request must arrive promptly.
+            let (mut tx, frame) = tokio::time::timeout(PAIR_REQUEST_TIMEOUT, async {
+                let (send, recv) = connection.accept_bi().await.map_err(net)?;
+                let mut rx = FrameReader(recv);
+                Ok::<_, CoreError>((FrameWriter(send), rx.recv_pair().await?))
+            })
+            .await
+            .map_err(|_| CoreError::Net("pairing request timed out".into()))??;
+            let PairFrame::Request { token, device_name } = frame else {
                 return Err(CoreError::Net("unexpected pairing frame".into()));
             };
             if !self.redeem(&token) {
@@ -536,6 +581,7 @@ impl ProtocolHandler for PairHandler {
             }
             let secret = with_engine(&self.engine, move |e| {
                 e.add_device(&joiner, &device_name, now_ms())?;
+                e.mark_paired()?;
                 e.mesh_secret()
             })
             .await?;
@@ -566,6 +612,33 @@ impl ProtocolHandler for PairHandler {
                 refuse(&connection, b"pairing failed");
                 Err(AcceptError::from_err(e))
             }
+        }
+    }
+}
+
+/// RAII claim on a remote's single pairing slot.
+struct InFlight {
+    set: Arc<Mutex<std::collections::HashSet<EndpointId>>>,
+    remote: EndpointId,
+}
+
+impl InFlight {
+    fn claim(
+        set: &Arc<Mutex<std::collections::HashSet<EndpointId>>>,
+        remote: EndpointId,
+    ) -> Option<Self> {
+        let inserted = set.lock().ok()?.insert(remote);
+        inserted.then(|| Self {
+            set: set.clone(),
+            remote,
+        })
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.set.lock() {
+            set.remove(&self.remote);
         }
     }
 }

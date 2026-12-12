@@ -53,7 +53,7 @@ async fn pair_then_sync_both_ways() -> Result<()> {
     let note = add(&laptop, "from laptop").await?;
     with_engine(&laptop.engine, |e| e.set_scratchpad("shared pad")).await?;
 
-    let ticket = laptop.node.invite()?;
+    let ticket = laptop.node.invite().await?;
     let report = phone.node.join(&ticket).await?;
     assert!(report.crdt_changed);
     assert_eq!(report.content_received, 1);
@@ -86,7 +86,7 @@ async fn invites_are_single_use() -> Result<()> {
     let laptop = peer("laptop").await?;
     let phone = peer("phone").await?;
     let intruder = peer("intruder").await?;
-    let ticket = laptop.node.invite()?;
+    let ticket = laptop.node.invite().await?;
     phone.node.join(&ticket).await?;
     let replay = intruder.node.join(&ticket).await;
     assert!(
@@ -129,9 +129,9 @@ async fn members_admitted_elsewhere_are_trusted_mesh_wide() -> Result<()> {
     let a = peer("a").await?;
     let b = peer("b").await?;
     let c = peer("c").await?;
-    b.node.join(&a.node.invite()?).await?;
+    b.node.join(&a.node.invite().await?).await?;
     // C joins via B; A learns about C when it next syncs with B.
-    c.node.join(&b.node.invite()?).await?;
+    c.node.join(&b.node.invite().await?).await?;
     a.node.sync_with(b.node.addr()).await?;
     let from_c = add(&c, "hello from c").await?;
     c.node.sync_with(a.node.addr()).await?;
@@ -144,7 +144,7 @@ async fn burns_propagate_and_purge_over_the_network() -> Result<()> {
     let a = peer("a").await?;
     let b = peer("b").await?;
     let secret = add(&a, "burn after reading").await?;
-    b.node.join(&a.node.invite()?).await?;
+    b.node.join(&a.node.invite().await?).await?;
     assert!(text(&b, &secret.id).await?.is_some());
 
     let id = secret.id.clone();
@@ -159,20 +159,44 @@ async fn joins_are_refused_when_paired_self_or_uninvited() -> Result<()> {
     let a = peer("a").await?;
     let b = peer("b").await?;
     let c = peer("c").await?;
-    b.node.join(&a.node.invite()?).await?;
+    let first = a.node.invite().await?;
+    b.node.join(&first).await?;
     let a_secret = mesh_secret(&a).await?;
 
     // Already paired: b cannot be pulled into c's mesh.
-    assert!(b.node.join(&c.node.invite()?).await.is_err());
+    assert!(b.node.join(&c.node.invite().await?).await.is_err());
     assert_eq!(mesh_secret(&b).await?, a_secret);
     // Self-join is refused.
-    assert!(c.node.join(&c.node.invite()?).await.is_err());
+    assert!(c.node.join(&c.node.invite().await?).await.is_err());
 
-    // A forged ticket for a node with no open invite is refused before any token check.
-    let mut forged = a.node.invite()?;
-    let d = peer("d").await?;
+    // a has no open invite now (b redeemed it): a forged ticket is refused at the door.
+    let mut forged = first.clone();
     forged.token = [0x42; 16];
+    let d = peer("d").await?;
     assert!(d.node.join(&forged).await.is_err());
     assert_ne!(mesh_secret(&d).await?, a_secret);
+    // And with an invite open, a wrong token is still rejected.
+    let _open = a.node.invite().await?;
+    assert!(d.node.join(&forged).await.is_err());
+    Ok(())
+}
+
+/// A member overwriting this device's own entry mid-session cannot make this device consider
+/// itself a non-member (the trusted-member model still lets members evict each other; this only
+/// guarantees a device never self-bricks).
+#[tokio::test(flavor = "multi_thread")]
+async fn own_member_entry_is_restored_after_tampering() -> Result<()> {
+    let a = peer("a").await?;
+    let b = peer("b").await?;
+    b.node.join(&a.node.invite().await?).await?;
+    let b_id = hex::encode(b.node.id().as_bytes());
+
+    let victim = b_id.clone();
+    with_engine(&a.engine, move |e| e.poison_device_for_test(&victim)).await?;
+    let b_vv = with_engine(&b.engine, |e| Ok(e.version_vector())).await?;
+    let poisoned = with_engine(&a.engine, move |e| e.updates_since(&b_vv)).await?;
+    with_engine(&b.engine, move |e| e.apply_remote(&poisoned, now_ms())).await?;
+
+    assert!(with_engine(&b.engine, move |e| Ok(e.is_device(&b_id))).await?);
     Ok(())
 }

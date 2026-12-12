@@ -27,6 +27,7 @@ use crate::{CoreError, url_clean};
 pub const DB_FILE: &str = "scrip.sqlite";
 const NODE_SECRET_KEY: &str = "node_secret";
 const MESH_SECRET_KEY: &str = "mesh_secret";
+const PAIRED_KEY: &str = "paired";
 /// Content of an expired, unpinned item is kept this long so a late pin can still save it
 /// (spec §6 edge case 4), then destroyed by [`Engine::collect_garbage`].
 pub const GC_GRACE_MS: i64 = 72 * 60 * 60 * 1000;
@@ -47,6 +48,8 @@ pub struct Engine {
     purged: HashSet<String>,
     /// Per item: how many syncs asked for its content without receiving it (in memory only).
     fetch_misses: HashMap<String, u32>,
+    /// This device's own `(node_id, name)` once networking registered it.
+    self_device: Option<(String, String)>,
 }
 
 /// Content and bookkeeping changes saved atomically with a snapshot.
@@ -94,6 +97,7 @@ impl Engine {
             burned,
             purged,
             fetch_misses: HashMap::new(),
+            self_device: None,
         })
     }
 
@@ -277,8 +281,22 @@ impl Engine {
     }
 
     /// Whether this device already belongs to a mesh with other devices.
+    /// This is a local fact (set when this device joins a mesh or admits a joiner), not read
+    /// from the CRDT, which any peer could edit to make the device look unpaired.
     pub fn is_paired(&self) -> bool {
-        self.doc.devices().len() > 1
+        self.db.meta_get(PAIRED_KEY).ok().flatten().is_some()
+    }
+
+    /// Records locally that this device belongs to a multi-device mesh.
+    pub fn mark_paired(&mut self) -> Result<()> {
+        self.db.meta_put(PAIRED_KEY, &[1])
+    }
+
+    /// Registers this device's own mesh entry; it is re-asserted after every import, so a peer
+    /// overwriting it cannot lock this device out of its mesh until a restart.
+    pub fn register_self(&mut self, node_id: &str, name: &str, now_ms: i64) -> Result<()> {
+        self.self_device = Some((node_id.to_owned(), name.to_owned()));
+        self.add_device(node_id, name, now_ms)
     }
 
     /// Joins the inviter's mesh: adopts its secret and records it as a member, atomically.
@@ -297,7 +315,10 @@ impl Engine {
             ));
         }
         self.doc.add_device(inviter_id, inviter_name, now_ms)?;
-        let meta = [(MESH_SECRET_KEY, secret.as_bytes().as_slice())];
+        let meta = [
+            (MESH_SECRET_KEY, secret.as_bytes().as_slice()),
+            (PAIRED_KEY, [1u8].as_slice()),
+        ];
         self.persist(
             now_ms,
             false,
@@ -322,6 +343,13 @@ impl Engine {
     pub fn add_device(&mut self, node_id: &str, name: &str, now_ms: i64) -> Result<()> {
         self.doc.add_device(node_id, name, now_ms)?;
         self.persist(now_ms, false, &Changes::default())
+    }
+
+    /// Emulates a hostile member overwriting `node_id`'s device entry. Test-only.
+    #[doc(hidden)]
+    pub fn poison_device_for_test(&mut self, node_id: &str) -> Result<()> {
+        self.doc.poison_device_for_test(node_id)?;
+        self.persist(now_ms(), false, &Changes::default())
     }
 
     pub fn devices(&self) -> Vec<Device> {
@@ -360,6 +388,11 @@ impl Engine {
         // Never reject a causally complete import (that would wedge sync forever); instead pull
         // an oversized merged scratchpad back under the cap with a local edit that syncs out.
         self.doc.enforce_scratchpad_cap()?;
+        if let Some((id, name)) = self.self_device.clone()
+            && !self.doc.is_device(&id)
+        {
+            self.doc.add_device(&id, &name, now_ms)?;
+        }
         // A burn counts if any imported op made it, or if the merged state shows it, however
         // malformed the rest of the item is.
         let mut newly_burned: Vec<String> = burned_in_batch
@@ -489,6 +522,16 @@ impl Engine {
         records: Vec<(String, ContentRecord)>,
         now_ms: i64,
     ) -> Result<usize> {
+        self.import_content_ids(records, now_ms)
+            .map(|ids| ids.len())
+    }
+
+    /// Like [`Engine::import_content`] but returns the ids actually stored.
+    pub fn import_content_ids(
+        &mut self,
+        records: Vec<(String, ContentRecord)>,
+        now_ms: i64,
+    ) -> Result<Vec<String>> {
         let wanted = self.live_items(now_ms, 0)?;
         let mut have = self.db.content_ids()?;
         let mut accepted: Vec<(String, ContentRecord)> = Vec::new();
@@ -500,9 +543,6 @@ impl Engine {
                 accepted.push((id, rec));
             }
         }
-        for (id, _) in &accepted {
-            self.fetch_misses.remove(id);
-        }
         if !accepted.is_empty() {
             self.persist(
                 now_ms,
@@ -513,7 +553,11 @@ impl Engine {
                 },
             )?;
         }
-        Ok(accepted.len())
+        let ids: Vec<String> = accepted.into_iter().map(|(id, _)| id).collect();
+        for id in &ids {
+            self.fetch_misses.remove(id);
+        }
+        Ok(ids)
     }
 
     /// Destroys content that is no longer retained (unpinned and expired past the grace period,
@@ -544,6 +588,8 @@ impl Engine {
             .filter(|id| !self.burned.contains(id))
             .collect();
         self.db.prune_seen(&live)?;
+        let wanted = self.live_items(now_ms, 0)?;
+        self.fetch_misses.retain(|id, _| wanted.contains_key(id));
         Ok(stale.len())
     }
 }
