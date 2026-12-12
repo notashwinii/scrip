@@ -9,6 +9,7 @@ use scrip_proto::frames::{
 };
 use serde::Serialize;
 
+use crate::doc::is_item_id;
 use crate::error::{CoreError, Result};
 use crate::model::{ContentRecord, ItemContent, MAX_CONTENT_RECORD};
 
@@ -26,6 +27,8 @@ fn net<E: std::fmt::Display>(e: E) -> CoreError {
 /// Names the frame kind only: frames can carry user data and be megabytes long.
 fn unexpected(frame: &SyncFrame) -> CoreError {
     let kind = match frame {
+        SyncFrame::Challenge { .. } => "Challenge",
+        SyncFrame::Proof { .. } => "Proof",
         SyncFrame::Hello { .. } => "Hello",
         SyncFrame::Updates { .. } => "Updates",
         SyncFrame::Want { .. } => "Want",
@@ -162,12 +165,24 @@ impl FrameReader {
         decode_pair_frame(&body).map_err(Into::into)
     }
 
-    pub async fn recv_hello(&mut self) -> Result<([u8; 32], Vec<u8>)> {
+    pub async fn recv_challenge(&mut self) -> Result<[u8; 32]> {
         match self.recv().await? {
-            SyncFrame::Hello {
-                mesh_tag,
-                version_vector,
-            } => Ok((mesh_tag, version_vector)),
+            SyncFrame::Challenge { nonce } => Ok(nonce),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Returns the peer's `(nonce, mac)`.
+    pub async fn recv_proof(&mut self) -> Result<([u8; 32], [u8; 32])> {
+        match self.recv().await? {
+            SyncFrame::Proof { nonce, mac } => Ok((nonce, mac)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub async fn recv_hello(&mut self) -> Result<Vec<u8>> {
+        match self.recv().await? {
+            SyncFrame::Hello { version_vector } => Ok(version_vector),
             other => Err(unexpected(&other)),
         }
     }
@@ -259,13 +274,12 @@ impl FrameReader {
                     if (more && item_ids.is_empty())
                         || chunks > MAX_CHUNKS
                         || all.len() + item_ids.len() > MAX_SYNC_BURNS
-                        || item_ids
-                            .iter()
-                            .any(|id| id.len() != 36 || uuid::Uuid::parse_str(id).is_err())
                     {
                         return Err(CoreError::Net("malformed burn list".into()));
                     }
-                    all.extend(item_ids);
+                    // Ids that are not canonical item ids match nothing, so they are dropped
+                    // rather than failing the sync (an older or hostile peer may send them).
+                    all.extend(item_ids.into_iter().filter(|id| is_item_id(id)));
                     if !more {
                         return Ok(all);
                     }

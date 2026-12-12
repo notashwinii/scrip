@@ -8,13 +8,21 @@
 //! Sync is a fixed exchange on one bi-directional stream, initiator `I`, responder `R`:
 //!
 //! ```text
-//! I → R  Hello{vv_I}, Burned*(I's burned set)
+//! I → R  Challenge{n_I}
+//! R → I  Proof{n_R, mac_R}
+//! I → R  Proof{n_I, mac_I}, Hello{vv_I}, Burned*(I's burned set)
 //! R → I  Hello{vv_R}, Burned*(R's burned set), Updates*(what I lacks)
 //! I → R  Updates*(what R lacks), Want{ids I lacks content for}
 //! R → I  Content*(for I), Want{ids R lacks content for}
 //! I → R  Content*(for R), Bye{digest_I}
 //! R → I  Bye{digest_R}            (after R has stored everything)
 //! ```
+//!
+//! Both sides prove they hold the mesh secret before anything else is sent: each `mac` is
+//! [`scrip_proto::keys::sync_proof`] over the role, both endpoint ids and both fresh nonces, so
+//! a proof cannot be replayed into another session or reflected back. Membership in `devices`
+//! alone is not enough, because a member can relay another mesh's history and with it foreign
+//! device entries.
 //!
 //! The closing `Bye` from `R` means a completed `sync_with` guarantees the peer has durably
 //! applied every update and content record it was sent. Burned sets travel by value, first,
@@ -41,6 +49,7 @@ use iroh::endpoint::{Connection, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
 use scrip_proto::frames::{MAX_SYNC_CONTENT, MAX_WANT_IDS, PairFrame, SyncFrame};
+use scrip_proto::keys::{SyncRole, random_bytes, sync_proof, verify_sync_proof};
 use scrip_proto::ticket::{PairingTicket, pairing_code};
 use scrip_proto::{MeshSecret, SCRIP_PAIR_ALPN, SCRIP_SYNC_ALPN};
 
@@ -207,6 +216,7 @@ impl MeshNode {
                 SCRIP_SYNC_ALPN,
                 SyncHandler {
                     engine: engine.clone(),
+                    node_id: *endpoint_id.as_bytes(),
                     slots: Arc::new(Semaphore::new(MAX_INBOUND_SYNC)),
                 },
             )
@@ -405,6 +415,7 @@ impl MeshNode {
     /// Runs one full sync with a mesh member.
     pub async fn sync_with(&self, addr: EndpointAddr) -> Result<SyncReport> {
         let peer = hex::encode(addr.id.as_bytes());
+        let peer_id = *addr.id.as_bytes();
         let member = with_engine(&self.engine, {
             let peer = peer.clone();
             move |e| Ok(e.is_device(&peer))
@@ -421,7 +432,12 @@ impl MeshNode {
                 .await
                 .map_err(net)?;
             let (send, recv) = conn.open_bi().await.map_err(net)?;
-            let report = initiate_sync(&self.engine, FrameWriter(send), FrameReader(recv)).await;
+            let ids = Pair {
+                initiator: *self.router.endpoint().id().as_bytes(),
+                responder: peer_id,
+            };
+            let report =
+                initiate_sync(&self.engine, ids, FrameWriter(send), FrameReader(recv)).await;
             conn.close(0u32.into(), b"done");
             report
         })
@@ -434,25 +450,59 @@ impl MeshNode {
     }
 }
 
+/// The endpoint ids of a sync's two sides, which every membership proof is bound to.
+#[derive(Debug, Clone, Copy)]
+struct Pair {
+    initiator: [u8; 32],
+    responder: [u8; 32],
+}
+
+fn not_same_mesh() -> CoreError {
+    CoreError::NotAMember("peer could not prove it belongs to this mesh".into())
+}
+
 async fn initiate_sync(
     engine: &SharedEngine,
+    ids: Pair,
     mut tx: FrameWriter,
     mut rx: FrameReader,
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
-    let (tag, vv, burned) = with_engine(engine, |e| {
-        Ok((e.mesh_tag()?, e.version_vector(), e.burned_ids()))
+    let key = with_engine(engine, Engine::sync_auth_key).await?;
+    let nonce_i: [u8; 32] = random_bytes()?;
+    tx.send(&SyncFrame::Challenge { nonce: nonce_i }).await?;
+    let (nonce_r, mac_r) = rx.recv_proof().await?;
+    let expected = sync_proof(
+        &key,
+        SyncRole::Responder,
+        &ids.initiator,
+        &ids.responder,
+        &nonce_i,
+        &nonce_r,
+    );
+    // Refuse before sending or applying anything to a device of another mesh.
+    if !verify_sync_proof(&expected, &mac_r) {
+        return Err(not_same_mesh());
+    }
+    let mac_i = sync_proof(
+        &key,
+        SyncRole::Initiator,
+        &ids.initiator,
+        &ids.responder,
+        &nonce_i,
+        &nonce_r,
+    );
+    tx.send(&SyncFrame::Proof {
+        nonce: nonce_i,
+        mac: mac_i,
     })
     .await?;
-    tx.send(&SyncFrame::Hello {
-        mesh_tag: tag,
-        version_vector: vv,
-    })
-    .await?;
+
+    let (vv, burned) = with_engine(engine, |e| Ok((e.version_vector(), e.burned_ids()))).await?;
+    tx.send(&SyncFrame::Hello { version_vector: vv }).await?;
     tx.send_burned(&burned).await?;
 
-    let (their_tag, their_vv) = rx.recv_hello().await?;
-    check_same_mesh(&tag, &their_tag)?;
+    let their_vv = rx.recv_hello().await?;
     let their_burns = Arc::new(rx.recv_burned().await?);
     report.burns_received = apply_burns(engine, &their_burns).await?;
     let updates = rx.recv_updates().await?;
@@ -484,14 +534,42 @@ async fn initiate_sync(
 
 async fn respond_sync(
     engine: &SharedEngine,
+    ids: Pair,
     mut tx: FrameWriter,
     mut rx: FrameReader,
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
-    let (their_tag, their_vv) = rx.recv_hello().await?;
-    let tag = with_engine(engine, Engine::mesh_tag).await?;
+    let nonce_i = rx.recv_challenge().await?;
+    let key = with_engine(engine, Engine::sync_auth_key).await?;
+    let nonce_r: [u8; 32] = random_bytes()?;
+    let mac_r = sync_proof(
+        &key,
+        SyncRole::Responder,
+        &ids.initiator,
+        &ids.responder,
+        &nonce_i,
+        &nonce_r,
+    );
+    tx.send(&SyncFrame::Proof {
+        nonce: nonce_r,
+        mac: mac_r,
+    })
+    .await?;
+    let (_, mac_i) = rx.recv_proof().await?;
+    let expected = sync_proof(
+        &key,
+        SyncRole::Initiator,
+        &ids.initiator,
+        &ids.responder,
+        &nonce_i,
+        &nonce_r,
+    );
     // Refuse before reading or applying anything from a device of another mesh.
-    check_same_mesh(&tag, &their_tag)?;
+    if !verify_sync_proof(&expected, &mac_i) {
+        return Err(not_same_mesh());
+    }
+
+    let their_vv = rx.recv_hello().await?;
     let their_burns = Arc::new(rx.recv_burned().await?);
     report.burns_received = apply_burns(engine, &their_burns).await?;
     let (vv, burned, for_them) = with_engine(engine, move |e| {
@@ -502,11 +580,7 @@ async fn respond_sync(
         ))
     })
     .await?;
-    tx.send(&SyncFrame::Hello {
-        mesh_tag: tag,
-        version_vector: vv,
-    })
-    .await?;
+    tx.send(&SyncFrame::Hello { version_vector: vv }).await?;
     tx.send_burned(&burned).await?;
     tx.send_updates(&for_them).await?;
 
@@ -533,20 +607,6 @@ async fn respond_sync(
     .await?;
     tx.finish();
     Ok(report)
-}
-
-/// Devices only exchange data with devices of the same mesh. A member can relay another
-/// mesh's history (and with it, foreign entries in `devices`), but the two meshes' devices
-/// still never sync, because their mesh tags differ.
-fn check_same_mesh(ours: &[u8; 32], theirs: &[u8; 32]) -> Result<()> {
-    use subtle::ConstantTimeEq;
-    if bool::from(ours.ct_eq(theirs)) {
-        Ok(())
-    } else {
-        Err(CoreError::NotAMember(
-            "peer belongs to a different mesh".into(),
-        ))
-    }
 }
 
 async fn apply_burns(engine: &SharedEngine, ids: &Arc<Vec<String>>) -> Result<usize> {
@@ -620,6 +680,7 @@ fn refuse(connection: &Connection, reason: &[u8]) {
 #[derive(Debug, Clone)]
 struct SyncHandler {
     engine: SharedEngine,
+    node_id: [u8; 32],
     slots: Arc<Semaphore>,
 }
 
@@ -647,7 +708,11 @@ impl ProtocolHandler for SyncHandler {
         };
         let outcome = tokio::time::timeout(SYNC_TIMEOUT, async {
             let (send, recv) = connection.accept_bi().await.map_err(net)?;
-            respond_sync(&self.engine, FrameWriter(send), FrameReader(recv)).await
+            let ids = Pair {
+                initiator: *connection.remote_id().as_bytes(),
+                responder: self.node_id,
+            };
+            respond_sync(&self.engine, ids, FrameWriter(send), FrameReader(recv)).await
         })
         .await
         .map_err(|_| CoreError::Net("sync timed out".into()))

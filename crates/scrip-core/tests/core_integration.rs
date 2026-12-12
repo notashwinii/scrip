@@ -701,6 +701,16 @@ fn unsafe_data_directories_are_refused() -> Result<()> {
             "a world-writable directory is refused"
         );
 
+        let grouped = root.path().join("grouped");
+        std::fs::create_dir(&grouped)?;
+        std::fs::set_permissions(&grouped, std::fs::Permissions::from_mode(0o775))?;
+        drop(Engine::open(&grouped, "a")?);
+        assert_eq!(
+            std::fs::metadata(&grouped)?.permissions().mode() & 0o777,
+            0o700,
+            "a group-writable directory of ours is closed, not refused"
+        );
+
         let private = root.path().join("private");
         std::fs::create_dir(&private)?;
         std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700))?;

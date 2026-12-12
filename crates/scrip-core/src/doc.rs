@@ -43,6 +43,13 @@ pub fn clamp_device_name(name: &str) -> String {
     clean[..cut].to_owned()
 }
 
+/// Whether `s` is an item id in canonical form: a lowercase, hyphenated UUID. Every place that
+/// accepts an id from the document or a peer uses this, so all devices agree on which ids exist
+/// (a looser check on one side would let a member wedge sync with an id the other side refuses).
+pub fn is_item_id(s: &str) -> bool {
+    s.len() == 36 && uuid::Uuid::parse_str(s).is_ok_and(|u| u.hyphenated().to_string() == s)
+}
+
 fn is_lower_hex_id(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -211,7 +218,11 @@ impl ScripDoc {
         author: &str,
         now_ms: i64,
     ) -> Result<ItemMeta> {
-        uuid::Uuid::parse_str(id).map_err(|e| CoreError::Invalid(format!("item id: {e}")))?;
+        if !is_item_id(id) {
+            return Err(CoreError::Invalid(
+                "item id must be a lowercase hyphenated UUID".into(),
+            ));
+        }
         if self.items().get(id).is_some() {
             return Err(CoreError::Invalid(format!("item {id} already exists")));
         }
@@ -507,7 +518,9 @@ impl ScripDoc {
     }
 
     fn read_item(&self, id: &str, map: &LoroMap) -> Option<ItemMeta> {
-        uuid::Uuid::parse_str(id).ok()?;
+        if !is_item_id(id) {
+            return None;
+        }
         let content_commit = string(map, "content_commit")?;
         if content_commit.len() != 64 || !content_commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
@@ -573,6 +586,22 @@ mod tests {
         b.apply_updates(&a.updates_since(&b.version_vector())?)?;
         a.apply_updates(&b.updates_since(&a.version_vector())?)?;
         Ok(())
+    }
+
+    #[test]
+    fn only_lowercase_hyphenated_uuids_are_item_ids() {
+        let id = new_id();
+        assert!(is_item_id(&id));
+        assert!(!is_item_id(&id.to_uppercase()));
+        assert!(!is_item_id(&id.replace('-', "")));
+        assert!(!is_item_id(&format!("{{{id}}}")));
+        assert!(!is_item_id(&format!("urn:uuid:{id}")));
+        assert!(!is_item_id(""));
+        let doc = ScripDoc::new();
+        assert!(
+            doc.add_item(&id.replace('-', ""), ItemKind::Link, &cid(1), "dev-a", NOW)
+                .is_err()
+        );
     }
 
     #[test]

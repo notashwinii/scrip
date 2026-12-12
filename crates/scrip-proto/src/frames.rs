@@ -36,17 +36,20 @@ impl std::fmt::Debug for ContentWire {
 }
 
 /// Messages on the sync stream. A sync runs a fixed exchange (see `scrip_core::net`):
-/// `Hello` both ways, CRDT `Updates` both ways (chunked), `Want` both ways, `Content` both ways
+/// `Challenge`/`Proof` mutual authentication, `Hello` both ways, CRDT `Updates` both ways (chunked), `Want` both ways, `Content` both ways
 /// (chunked), then `Bye`. `Debug` never prints user content (CRDT updates contain scratchpad
 /// text), only frame kinds and sizes.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SyncFrame {
-    /// Opening message: the sender's mesh tag (see `MeshSecret::mesh_tag`) and its encoded
-    /// Loro `VersionVector`.
-    Hello {
-        mesh_tag: [u8; 32],
-        version_vector: Vec<u8>,
-    },
+    /// Opens a sync (initiator to responder): a fresh random nonce the responder must bind its
+    /// proof of mesh membership to.
+    Challenge { nonce: [u8; 32] },
+    /// Proof of holding the mesh secret, bound to both endpoint ids and both nonces (see
+    /// `scrip_proto::keys::sync_proof`). `nonce` is the sender's own fresh nonce (the initiator
+    /// echoes its challenge nonce). Nothing else is sent until the peer's proof verifies.
+    Proof { nonce: [u8; 32], mac: [u8; 32] },
+    /// The sender's encoded Loro `VersionVector`.
+    Hello { version_vector: Vec<u8> },
     /// A chunk of Loro update bytes the receiver is missing; `more` marks further chunks.
     Updates { data: Vec<u8>, more: bool },
     /// Item ids whose content the sender lacks (at most [`MAX_WANT_IDS`], enforced while
@@ -76,7 +79,9 @@ pub enum SyncFrame {
 impl std::fmt::Debug for SyncFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Hello { version_vector, .. } => f
+            Self::Challenge { .. } => f.write_str("Challenge"),
+            Self::Proof { .. } => f.write_str("Proof"),
+            Self::Hello { version_vector } => f
                 .debug_struct("Hello")
                 .field("vv_len", &version_vector.len())
                 .finish(),
@@ -313,8 +318,12 @@ mod tests {
     #[test]
     fn sync_and_pair_frames_round_trip() -> Result<()> {
         let sync = [
+            SyncFrame::Challenge { nonce: [3; 32] },
+            SyncFrame::Proof {
+                nonce: [4; 32],
+                mac: [5; 32],
+            },
             SyncFrame::Hello {
-                mesh_tag: [2; 32],
                 version_vector: vec![1, 2, 3],
             },
             SyncFrame::Updates {

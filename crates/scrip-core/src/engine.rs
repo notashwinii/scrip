@@ -14,7 +14,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db::{Db, SaveSet};
-use crate::doc::{Device, ScripDoc};
+use crate::doc::{Device, ScripDoc, is_item_id};
 use crate::error::Result;
 use crate::model::{
     ContentRecord, DEFAULT_TTL_MS, Item, ItemContent, ItemKind, ItemMeta, ItemStatus,
@@ -315,9 +315,9 @@ impl Engine {
             .map(MeshSecret::from_bytes)
     }
 
-    /// Public tag of this device's mesh (derived from the mesh secret).
-    pub fn mesh_tag(&mut self) -> Result<[u8; 32]> {
-        Ok(self.mesh_secret()?.mesh_tag())
+    /// Key proving membership of this device's mesh during sync (derived from the mesh secret).
+    pub fn sync_auth_key(&mut self) -> Result<[u8; 32]> {
+        Ok(self.mesh_secret()?.sync_auth_key())
     }
 
     /// Whether this device already belongs to a mesh with other devices.
@@ -463,7 +463,7 @@ impl Engine {
         let mut newly_burned: Vec<String> = burned_in_batch
             .into_iter()
             .chain(self.doc.burned_ids_raw())
-            .filter(|id| uuid::Uuid::parse_str(id).is_ok() && !self.burned.contains(id))
+            .filter(|id| is_item_id(id) && !self.burned.contains(id))
             .collect();
         newly_burned.sort();
         newly_burned.dedup();
@@ -490,7 +490,12 @@ impl Engine {
     /// Every item id this device has seen burned, for exchange during sync. CRDT burn operations
     /// can be suppressed by a peer forging operation ids, so burns also travel by value.
     pub fn burned_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.burned.iter().cloned().collect();
+        let mut ids: Vec<String> = self
+            .burned
+            .iter()
+            .filter(|id| is_item_id(id))
+            .cloned()
+            .collect();
         ids.sort();
         ids
     }
@@ -506,7 +511,9 @@ impl Engine {
         let mut fresh: Vec<String> = ids
             .iter()
             .filter(|id| {
-                (known.contains(*id) || stored.contains(*id)) && !self.burned.contains(*id)
+                is_item_id(id)
+                    && (known.contains(*id) || stored.contains(*id))
+                    && !self.burned.contains(*id)
             })
             .cloned()
             .collect();
@@ -798,7 +805,8 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 }
 
 /// Refuses a data directory another local user could tamper with: one that is a symlink, is not
-/// owned by this user, or is writable by group or others. Also refuses a database path that is
+/// owned by this user, or is world-writable. One of ours that the group can access is chmodded
+/// to 0700. Also refuses database files owned by someone else, and a database path that is
 /// a symlink (a planted link could redirect secrets elsewhere).
 #[cfg(unix)]
 fn check_data_dir(dir: &Path) -> Result<()> {
@@ -814,16 +822,29 @@ fn check_data_dir(dir: &Path) -> Result<()> {
             "data directory is owned by another user".into(),
         ));
     }
-    if meta.mode() & 0o022 != 0 {
+    if meta.mode() & 0o002 != 0 {
         return Err(CoreError::Invalid(
-            "data directory is writable by other users; chmod it to 0700".into(),
+            "data directory is writable by all users; chmod it to 0700".into(),
         ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        // Our own directory, open to the group (e.g. created under umask 002): close it, then
+        // check below that nothing planted a database file of its own.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     for suffix in ["", "-wal", "-shm"] {
         let mut name = dir.join(DB_FILE).into_os_string();
         name.push(suffix);
-        if std::fs::symlink_metadata(&name).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(CoreError::Invalid("database path is a symlink".into()));
+        if let Ok(m) = std::fs::symlink_metadata(&name) {
+            if m.file_type().is_symlink() {
+                return Err(CoreError::Invalid("database path is a symlink".into()));
+            }
+            if m.uid() != meta.uid() {
+                return Err(CoreError::Invalid(
+                    "database file is owned by another user".into(),
+                ));
+            }
         }
     }
     Ok(())

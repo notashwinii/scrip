@@ -10,7 +10,8 @@ use crate::{ProtoError, Result};
 const ENVELOPE_KEY_CONTEXT: &str = "scrip-envelope-key-v1 2026-12-12";
 const MAILBOX_AUTH_CONTEXT: &str = "scrip-mailbox-auth-v1 2026-12-12";
 const MAILBOX_ID_CONTEXT: &str = "scrip-mailbox-id-v1 2026-12-12";
-const MESH_TAG_CONTEXT: &str = "scrip-mesh-tag-v1 2026-12-13";
+const SYNC_AUTH_CONTEXT: &str = "scrip-sync-auth-v1 2026-12-13";
+const SYNC_PROOF_DOMAIN: &[u8] = b"scrip-sync-proof-v1";
 
 /// Fills a fixed-size array from the operating system CSPRNG.
 pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
@@ -57,10 +58,11 @@ impl MeshSecret {
         SigningKey::from_bytes(&seed)
     }
 
-    /// Public identifier of this mesh, exchanged at the start of every sync so devices of
-    /// different meshes never exchange data (even if relayed history lists them as members).
-    pub fn mesh_tag(&self) -> [u8; 32] {
-        blake3::derive_key(MESH_TAG_CONTEXT, &self.0)
+    /// Key both sides of a sync use to prove, per session, that they hold this mesh's secret.
+    /// Devices of different meshes therefore never exchange data, even if relayed history lists
+    /// them as members, and nothing replayable is ever revealed.
+    pub fn sync_auth_key(&self) -> [u8; 32] {
+        blake3::derive_key(SYNC_AUTH_CONTEXT, &self.0)
     }
 
     /// The mailbox this mesh reads and writes on the Blind Spool.
@@ -118,6 +120,41 @@ impl MailboxId {
     }
 }
 
+/// Which side of a sync produced a proof (so one side's proof can't be reflected back).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncRole {
+    Initiator,
+    Responder,
+}
+
+/// Session-bound proof of holding the mesh secret:
+/// `BLAKE3_keyed(sync_auth_key, domain || role || initiator_id || responder_id || nonce_i || nonce_r)`.
+pub fn sync_proof(
+    key: &[u8; 32],
+    role: SyncRole,
+    initiator: &[u8; 32],
+    responder: &[u8; 32],
+    nonce_i: &[u8; 32],
+    nonce_r: &[u8; 32],
+) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(key);
+    h.update(SYNC_PROOF_DOMAIN);
+    h.update(&[match role {
+        SyncRole::Initiator => b'I',
+        SyncRole::Responder => b'R',
+    }]);
+    h.update(initiator);
+    h.update(responder);
+    h.update(nonce_i);
+    h.update(nonce_r);
+    *h.finalize().as_bytes()
+}
+
+/// Constant-time check of a peer's [`sync_proof`].
+pub fn verify_sync_proof(expected: &[u8; 32], presented: &[u8; 32]) -> bool {
+    expected.ct_eq(presented).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +192,66 @@ mod tests {
         let secret = MeshSecret::from_bytes([0xAB; 32]);
         assert!(!format!("{secret:?}").contains("171"));
         assert!(!format!("{:?}", secret.envelope_key()).contains("171"));
+    }
+
+    #[test]
+    fn sync_proofs_bind_role_ids_nonces_and_mesh() {
+        let key = MeshSecret::from_bytes([1; 32]).sync_auth_key();
+        let p = sync_proof(
+            &key,
+            SyncRole::Responder,
+            &[1; 32],
+            &[2; 32],
+            &[3; 32],
+            &[4; 32],
+        );
+        assert!(verify_sync_proof(
+            &p,
+            &sync_proof(
+                &key,
+                SyncRole::Responder,
+                &[1; 32],
+                &[2; 32],
+                &[3; 32],
+                &[4; 32]
+            )
+        ));
+        for other in [
+            sync_proof(
+                &key,
+                SyncRole::Initiator,
+                &[1; 32],
+                &[2; 32],
+                &[3; 32],
+                &[4; 32],
+            ),
+            sync_proof(
+                &key,
+                SyncRole::Responder,
+                &[9; 32],
+                &[2; 32],
+                &[3; 32],
+                &[4; 32],
+            ),
+            sync_proof(
+                &key,
+                SyncRole::Responder,
+                &[1; 32],
+                &[2; 32],
+                &[3; 32],
+                &[5; 32],
+            ),
+            sync_proof(
+                &MeshSecret::from_bytes([7; 32]).sync_auth_key(),
+                SyncRole::Responder,
+                &[1; 32],
+                &[2; 32],
+                &[3; 32],
+                &[4; 32],
+            ),
+        ] {
+            assert!(!verify_sync_proof(&p, &other));
+        }
     }
 
     #[test]
