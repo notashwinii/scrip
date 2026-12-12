@@ -69,6 +69,8 @@ const MAX_INBOUND_SYNC: usize = 8;
 const MAX_INBOUND_PAIR: usize = 4;
 /// How long an inbound connection may wait for a free slot before it is refused.
 const SLOT_WAIT: Duration = Duration::from_secs(10);
+/// An inbound sync must prove mesh membership this quickly (an honest peer needs one round trip).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A joiner must send its pairing request this quickly (an honest one sends it immediately).
 const PAIR_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pairing attempts made by `join` before giving up (the inviter may be momentarily busy).
@@ -217,6 +219,7 @@ impl MeshNode {
                 SyncHandler {
                     engine: engine.clone(),
                     node_id: *endpoint_id.as_bytes(),
+                    in_flight: Arc::default(),
                     slots: Arc::new(Semaphore::new(MAX_INBOUND_SYNC)),
                 },
             )
@@ -532,13 +535,14 @@ async fn initiate_sync(
     Ok(report)
 }
 
-async fn respond_sync(
+/// The responder's half of the membership proof: answers the challenge, then checks the
+/// initiator's proof. Reads nothing but tiny handshake frames.
+async fn respond_handshake(
     engine: &SharedEngine,
     ids: Pair,
-    mut tx: FrameWriter,
-    mut rx: FrameReader,
-) -> Result<SyncReport> {
-    let mut report = SyncReport::default();
+    tx: &mut FrameWriter,
+    rx: &mut FrameReader,
+) -> Result<()> {
     let nonce_i = rx.recv_challenge().await?;
     let key = with_engine(engine, Engine::sync_auth_key).await?;
     let nonce_r: [u8; 32] = random_bytes()?;
@@ -568,6 +572,27 @@ async fn respond_sync(
     if !verify_sync_proof(&expected, &mac_i) {
         return Err(not_same_mesh());
     }
+    Ok(())
+}
+
+async fn respond_sync(
+    engine: &SharedEngine,
+    ids: Pair,
+    slots: &Arc<Semaphore>,
+    mut tx: FrameWriter,
+    mut rx: FrameReader,
+) -> Result<SyncReport> {
+    let mut report = SyncReport::default();
+    tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        respond_handshake(engine, ids, &mut tx, &mut rx),
+    )
+    .await
+    .map_err(|_| CoreError::Net("sync handshake timed out".into()))??;
+    // Only a proven member of this mesh occupies one of the sync slots.
+    let Ok(Ok(_slot)) = tokio::time::timeout(SLOT_WAIT, slots.clone().acquire_owned()).await else {
+        return Err(CoreError::Net("too many inbound syncs".into()));
+    };
 
     let their_vv = rx.recv_hello().await?;
     let their_burns = Arc::new(rx.recv_burned().await?);
@@ -681,6 +706,8 @@ fn refuse(connection: &Connection, reason: &[u8]) {
 struct SyncHandler {
     engine: SharedEngine,
     node_id: [u8; 32],
+    /// Remotes with an inbound sync in progress (one at a time per remote).
+    in_flight: Arc<Mutex<std::collections::HashSet<EndpointId>>>,
     slots: Arc<Semaphore>,
 }
 
@@ -698,21 +725,31 @@ impl ProtocolHandler for SyncHandler {
             refuse(&connection, b"not a mesh member");
             return Err(AcceptError::from_err(CoreError::NotAMember(peer)));
         }
-        let Ok(Ok(_slot)) =
-            tokio::time::timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await
-        else {
+        // Listed is not proven (a member can list foreign devices), so a listed device gets one
+        // connection at a time, and takes a sync slot only once its proof verifies.
+        let Some(_claim) = InFlight::claim(&self.in_flight, connection.remote_id()) else {
             refuse(&connection, b"busy");
             return Err(AcceptError::from_err(CoreError::Net(
-                "too many inbound syncs".into(),
+                "a sync with this device is already running".into(),
             )));
         };
         let outcome = tokio::time::timeout(SYNC_TIMEOUT, async {
-            let (send, recv) = connection.accept_bi().await.map_err(net)?;
+            let (send, recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, connection.accept_bi())
+                .await
+                .map_err(|_| CoreError::Net("sync handshake timed out".into()))?
+                .map_err(net)?;
             let ids = Pair {
                 initiator: *connection.remote_id().as_bytes(),
                 responder: self.node_id,
             };
-            respond_sync(&self.engine, ids, FrameWriter(send), FrameReader(recv)).await
+            respond_sync(
+                &self.engine,
+                ids,
+                &self.slots,
+                FrameWriter(send),
+                FrameReader(recv),
+            )
+            .await
         })
         .await
         .map_err(|_| CoreError::Net("sync timed out".into()))
@@ -978,7 +1015,7 @@ impl Drop for PendingApproval {
     }
 }
 
-/// RAII claim on a remote's single pairing slot.
+/// RAII claim on a remote's single in-progress connection (pairing or inbound sync).
 struct InFlight {
     set: Arc<Mutex<std::collections::HashSet<EndpointId>>>,
     remote: EndpointId,

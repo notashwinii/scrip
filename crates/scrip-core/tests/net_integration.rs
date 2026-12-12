@@ -486,20 +486,62 @@ async fn read_sync_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<SyncFr
     decode_frame(&body).map_err(io)
 }
 
-/// A listed device that does not hold the mesh secret gets nothing. Reflecting the responder's
-/// own proof back is refused, and the `Hello` and burn list sent right behind it are never read.
-#[tokio::test(flavor = "multi_thread")]
-async fn reflected_sync_proof_is_refused_before_anything_is_read() -> Result<()> {
-    let a = peer("a").await?;
-    let item = add(&a, "keep me").await?;
-    let intruder = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+/// A bare loopback endpoint that speaks the wire protocol by hand.
+async fn raw_endpoint() -> Result<iroh::Endpoint> {
+    iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
         .relay_mode(iroh::RelayMode::Disabled)
         .clear_address_lookup()
         .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().map_err(io)?)
         .map_err(io)?
         .bind()
         .await
-        .map_err(io)?;
+        .map_err(io)
+}
+
+/// A listed device without the mesh secret cannot hold the sync slots: it gets one connection
+/// at a time, and silent connections never reach a slot, so real members still sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_listed_device_cannot_exhaust_sync_slots() -> Result<()> {
+    let a = peer("a").await?;
+    let b = peer("b").await?;
+    b.node.join(&a.node.invite().await?, &approve_all()).await?;
+    let intruder = raw_endpoint().await?;
+    let intruder_id = hex::encode(intruder.id().as_bytes());
+    with_engine(&a.engine, move |e| {
+        e.add_device(&intruder_id, "x", now_ms())
+    })
+    .await?;
+
+    let mut held = Vec::new();
+    for _ in 0..12 {
+        if let Ok(conn) = intruder.connect(a.node.addr(), b"/scrip/sync/1").await {
+            // Open a stream and send nothing.
+            if let Ok((send, recv)) = conn.open_bi().await {
+                held.push((conn, send, recv));
+            }
+        }
+    }
+    let note = add(&b, "still syncs").await?;
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        b.node.sync_with(a.node.addr()),
+    )
+    .await
+    .map_err(|_| CoreError::Net("honest sync was blocked".into()))??;
+    assert!(report.state_matches);
+    assert_eq!(text(&a, &note.id).await?.as_deref(), Some("still syncs"));
+    drop(held);
+    intruder.close().await;
+    Ok(())
+}
+
+/// A listed device that does not hold the mesh secret gets nothing. Reflecting the responder's
+/// own proof back is refused, and the `Hello` and burn list sent right behind it are never read.
+#[tokio::test(flavor = "multi_thread")]
+async fn reflected_sync_proof_is_refused_before_anything_is_read() -> Result<()> {
+    let a = peer("a").await?;
+    let item = add(&a, "keep me").await?;
+    let intruder = raw_endpoint().await?;
     let intruder_id = hex::encode(intruder.id().as_bytes());
     with_engine(&a.engine, move |e| {
         e.add_device(&intruder_id, "x", now_ms())
