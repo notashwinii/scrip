@@ -2,18 +2,21 @@
 //! materialized feed view (spec §5.2).
 //!
 //! The connection runs in exclusive locking mode, so only one engine (on Linux, `scripd`) can
-//! own a data directory. `secure_delete` overwrites freed pages, and burns truncate the WAL,
-//! so burned content does not linger on disk.
+//! own a data directory. `secure_delete` overwrites freed pages, and burns (and every open)
+//! truncate the WAL, so burned content does not linger on disk.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
 use crate::CoreError;
 use crate::error::Result;
-use crate::model::{DEFAULT_TTL_MS, Item, ItemContent, ItemKind, ItemStatus, MAX_CLOCK_SKEW_MS};
+use crate::model::{
+    ContentRecord, DEFAULT_TTL_MS, Item, ItemContent, ItemKind, ItemStatus, MAX_CLOCK_SKEW_MS,
+};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 /// Longest search string accepted; longer queries are truncated.
 pub const MAX_QUERY_LEN: usize = 256;
 
@@ -23,9 +26,16 @@ CREATE TABLE meta (
     value BLOB NOT NULL
 ) STRICT;
 
+-- Local-only item content, keyed by item id; `salt` opens the CRDT commitment.
 CREATE TABLE content (
-    id   TEXT PRIMARY KEY CHECK (length(id) = 64),
-    body TEXT NOT NULL
+    item_id TEXT PRIMARY KEY,
+    salt    TEXT NOT NULL CHECK (length(salt) = 64),
+    body    TEXT NOT NULL
+) STRICT;
+
+-- Every item this device has ever seen burned. Never shrinks, whatever the CRDT says later.
+CREATE TABLE burned (
+    item_id TEXT PRIMARY KEY
 ) STRICT;
 
 -- When this device first saw each item. Caps how far a remote clock can push an item up.
@@ -57,8 +67,12 @@ const DOC_KEY: &str = "doc_snapshot";
 pub struct SaveSet<'a> {
     /// Rebuild the feed view from these items; `None` leaves the view untouched.
     pub view: Option<&'a [Item]>,
-    pub put_content: &'a [(String, ItemContent)],
+    /// `(item_id, record)` pairs to store (first write wins).
+    pub put_content: &'a [(String, ContentRecord)],
+    /// Item ids whose content is destroyed.
     pub delete_content: &'a [String],
+    /// Item ids to record as burned forever.
+    pub burned: &'a [String],
     /// Recorded as the first-seen time of items new to this device.
     pub now_ms: i64,
 }
@@ -69,7 +83,16 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Self> {
-        Self::init(Connection::open(path)?)
+        let mut wal = path.as_os_str().to_owned();
+        wal.push("-wal");
+        // A WAL left non-empty by a crash between a burn's commit and its scrub may still hold
+        // burned content; flush it before doing anything else.
+        let leftover_wal = std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0);
+        let db = Self::init(Connection::open(path)?)?;
+        if leftover_wal {
+            db.scrub()?;
+        }
+        Ok(db)
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -89,6 +112,11 @@ impl Db {
                 "database schema v{version} is newer than this build (v{SCHEMA_VERSION})"
             )));
         }
+        if version == 1 {
+            return Err(CoreError::Invalid(
+                "pre-release database layout (schema v1); remove the data directory".into(),
+            ));
+        }
         if version < 1 {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(MIGRATION_1)?;
@@ -107,21 +135,57 @@ impl Db {
             .optional()?)
     }
 
-    pub fn content(&self, id: &str) -> Result<Option<ItemContent>> {
-        let body: Option<String> = self
+    pub fn content(&self, item_id: &str) -> Result<Option<ContentRecord>> {
+        let row: Option<(String, String)> = self
             .conn
-            .query_row("SELECT body FROM content WHERE id = ?1", [id], |r| r.get(0))
+            .query_row(
+                "SELECT salt, body FROM content WHERE item_id = ?1",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
-        body.map(|b| serde_json::from_str(&b).map_err(|e| CoreError::Invalid(e.to_string())))
-            .transpose()
+        row.map(|(salt, body)| {
+            let content =
+                serde_json::from_str(&body).map_err(|e| CoreError::Invalid(e.to_string()))?;
+            Ok(ContentRecord { salt, content })
+        })
+        .transpose()
     }
 
-    pub fn content_ids(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare_cached("SELECT id FROM content")?;
+    /// Item ids that have stored content.
+    pub fn content_ids(&self) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare_cached("SELECT item_id FROM content")?;
         let ids = stmt
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(ids)
+    }
+
+    pub fn burned_ids(&self) -> Result<HashSet<String>> {
+        let mut stmt = self.conn.prepare_cached("SELECT item_id FROM burned")?;
+        let ids = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
+
+    /// Drops `seen` rows for items no longer in the document.
+    pub fn prune_seen(&mut self, live_ids: &HashSet<String>) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let stale: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT id FROM seen")?;
+            let ids: Vec<String> = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            ids.into_iter()
+                .filter(|id| !live_ids.contains(id))
+                .collect()
+        };
+        for id in &stale {
+            tx.execute("DELETE FROM seen WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(stale.len())
     }
 
     /// Atomically persists the snapshot together with content and view changes.
@@ -132,29 +196,43 @@ impl Db {
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             params![DOC_KEY, snapshot],
         )?;
-        for (id, content) in set.put_content {
-            let body =
-                serde_json::to_string(content).map_err(|e| CoreError::Invalid(e.to_string()))?;
+        for (item_id, record) in set.put_content {
+            let body = serde_json::to_string(&record.content)
+                .map_err(|e| CoreError::Invalid(e.to_string()))?;
             tx.execute(
-                "INSERT INTO content (id, body) VALUES (?1, ?2) ON CONFLICT (id) DO NOTHING",
-                params![id, body],
+                "INSERT INTO content (item_id, salt, body) VALUES (?1, ?2, ?3) ON CONFLICT (item_id) DO NOTHING",
+                params![item_id, record.salt, body],
             )?;
         }
-        for id in set.delete_content {
-            tx.execute("DELETE FROM content WHERE id = ?1", [id])?;
+        for item_id in set.delete_content {
+            tx.execute("DELETE FROM content WHERE item_id = ?1", [item_id])?;
+        }
+        for item_id in set.burned {
+            tx.execute(
+                "INSERT OR IGNORE INTO burned (item_id) VALUES (?1)",
+                [item_id],
+            )?;
         }
         if let Some(items) = set.view {
             tx.execute("DELETE FROM items", [])?;
             let mut seen = tx
                 .prepare_cached("INSERT OR IGNORE INTO seen (id, first_seen_ms) VALUES (?1, ?2)")?;
+            let mut first_seen =
+                tx.prepare_cached("SELECT first_seen_ms FROM seen WHERE id = ?1")?;
             let mut insert = tx.prepare_cached(
                 "INSERT INTO items (id, kind, created_at_ms, author, status, pinned, expires_at_ms,
                                     sort_ms, content, search_text)
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, MIN(?7, sort_ms + ?11), sort_ms, ?8, ?9
-                 FROM (SELECT MIN(?3, first_seen_ms + ?10) AS sort_ms FROM seen WHERE id = ?1)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
             for item in items {
                 seen.execute(params![item.id, set.now_ms])?;
+                let seen_ms: i64 = first_seen.query_row([&item.id], |r| r.get(0))?;
+                let sort_ms = item
+                    .created_at_ms
+                    .min(seen_ms.saturating_add(MAX_CLOCK_SKEW_MS));
+                let expires_at_ms = item
+                    .expires_at_ms
+                    .min(sort_ms.saturating_add(DEFAULT_TTL_MS));
                 let content = item
                     .content
                     .as_ref()
@@ -168,11 +246,10 @@ impl Db {
                     item.author,
                     item.status.as_str(),
                     item.pinned,
-                    item.expires_at_ms,
+                    expires_at_ms,
+                    sort_ms,
                     content,
                     item.content.as_ref().map(search_text),
-                    MAX_CLOCK_SKEW_MS,
-                    DEFAULT_TTL_MS,
                 ])?;
             }
         }
@@ -182,8 +259,12 @@ impl Db {
 
     /// Forces freed pages out of the WAL file after a burn.
     pub fn scrub(&self) -> Result<()> {
-        self.conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if busy != 0 {
+            return Err(CoreError::Invalid("WAL checkpoint was blocked".into()));
+        }
         Ok(())
     }
 
@@ -377,41 +458,55 @@ mod tests {
     }
 
     #[test]
-    fn content_put_is_insert_once_and_delete_removes() -> Result<()> {
+    fn content_put_is_insert_once_delete_removes_and_burns_persist() -> Result<()> {
         let mut db = Db::open_in_memory()?;
-        let id = "ab".repeat(32);
-        let first = ItemContent {
-            inline_text: Some("one".into()),
-            ..Default::default()
-        };
-        let second = ItemContent {
-            inline_text: Some("two".into()),
-            ..Default::default()
+        let id = "item-1".to_owned();
+        let rec = |t: &str| ContentRecord {
+            salt: "ab".repeat(32),
+            content: ItemContent {
+                inline_text: Some(t.into()),
+                ..Default::default()
+            },
         };
         db.save(
             b"s",
             &SaveSet {
-                put_content: &[(id.clone(), first.clone())],
+                put_content: &[(id.clone(), rec("one"))],
                 ..Default::default()
             },
         )?;
         db.save(
             b"s",
             &SaveSet {
-                put_content: &[(id.clone(), second)],
+                put_content: &[(id.clone(), rec("two"))],
                 ..Default::default()
             },
         )?;
-        assert_eq!(db.content(&id)?, Some(first));
+        assert_eq!(db.content(&id)?, Some(rec("one")));
+        let ids = std::slice::from_ref(&id);
         db.save(
             b"s",
             &SaveSet {
-                delete_content: std::slice::from_ref(&id),
+                delete_content: ids,
+                burned: ids,
                 ..Default::default()
             },
         )?;
         assert_eq!(db.content(&id)?, None);
+        assert!(db.burned_ids()?.contains(&id));
         db.scrub()?;
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_prerelease_v1_layout() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scrip.sqlite");
+        {
+            let conn = Connection::open(&path)?;
+            conn.pragma_update(None, "user_version", 1)?;
+        }
+        assert!(matches!(Db::open(&path), Err(CoreError::Invalid(_))));
         Ok(())
     }
 

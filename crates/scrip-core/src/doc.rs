@@ -2,8 +2,9 @@
 //!
 //! Every item is its own nested `LoroMap`, so concurrent edits to different fields (pin on one
 //! device, burn on another) merge field-by-field. Item content is deliberately absent (see
-//! [`crate::model`]). Burns are also recorded in a root `burned` map that is only ever added
-//! to, so a later `status` write cannot resurrect a burned item.
+//! [`crate::model`]). Burns are also recorded in a root `burned` map so a later `status` write
+//! cannot resurrect a burned item. A hostile peer could still delete keys from that map, so the
+//! engine additionally keeps its own local record of every burn it has ever seen.
 //!
 //! Reads treat remote data as untrusted: entries with non-UUID keys or bad fields are skipped,
 //! and expiry is clamped to the default TTL.
@@ -115,23 +116,29 @@ impl ScripDoc {
         }
     }
 
-    /// Records metadata for a new item whose content is stored locally under `content_id`.
+    /// Records metadata for a new item `id` (a UUIDv7 chosen by the caller, because the content
+    /// commitment binds it) whose locally stored content opens `content_commit`.
     pub fn add_item(
         &self,
+        id: &str,
         kind: ItemKind,
-        content_id: &str,
+        content_commit: &str,
         author: &str,
         now_ms: i64,
     ) -> Result<ItemMeta> {
+        uuid::Uuid::parse_str(id).map_err(|e| CoreError::Invalid(format!("item id: {e}")))?;
+        if self.items().get(id).is_some() {
+            return Err(CoreError::Invalid(format!("item {id} already exists")));
+        }
         let meta = ItemMeta {
-            id: uuid::Uuid::now_v7().to_string(),
+            id: id.to_owned(),
             kind,
             created_at_ms: now_ms,
             author: author.to_owned(),
             status: ItemStatus::Active,
             pinned: false,
             expires_at_ms: now_ms.saturating_add(DEFAULT_TTL_MS),
-            content_id: content_id.to_owned(),
+            content_commit: content_commit.to_owned(),
         };
         let map = self
             .items()
@@ -145,7 +152,7 @@ impl ScripDoc {
         map.insert("pinned", meta.pinned).map_err(crdt)?;
         map.insert("expires_at_ms", meta.expires_at_ms)
             .map_err(crdt)?;
-        map.insert("content_id", meta.content_id.as_str())
+        map.insert("content_commit", meta.content_commit.as_str())
             .map_err(crdt)?;
         self.doc.commit();
         Ok(meta)
@@ -168,6 +175,18 @@ impl ScripDoc {
             .map_err(crdt)?;
         map.insert("pinned", false).map_err(crdt)?;
         self.doc.get_map(BURNED).insert(id, true).map_err(crdt)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// Emulates a hostile peer deleting a burn marker and reactivating the item. Test-only
+    /// hook: honest code never un-burns.
+    #[doc(hidden)]
+    pub fn unburn_for_test(&self, id: &str) -> Result<()> {
+        self.doc.get_map(BURNED).delete(id).map_err(crdt)?;
+        self.item_map(id)?
+            .insert("status", ItemStatus::Active.as_str())
+            .map_err(crdt)?;
         self.doc.commit();
         Ok(())
     }
@@ -199,8 +218,8 @@ impl ScripDoc {
 
     fn read_item(&self, id: &str, map: &LoroMap) -> Option<ItemMeta> {
         uuid::Uuid::parse_str(id).ok()?;
-        let content_id = string(map, "content_id")?;
-        if content_id.len() != 64 || !content_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let content_commit = string(map, "content_commit")?;
+        if content_commit.len() != 64 || !content_commit.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let created_at_ms = int(map, "created_at_ms")?;
@@ -223,7 +242,7 @@ impl ScripDoc {
             pinned: status == ItemStatus::Active
                 && matches!(value(map, "pinned"), Some(LoroValue::Bool(true))),
             expires_at_ms: int(map, "expires_at_ms")?.min(max_expiry),
-            content_id,
+            content_commit,
         })
     }
 }
@@ -255,6 +274,10 @@ mod tests {
 
     const NOW: i64 = 1_800_000_000_000;
 
+    fn new_id() -> String {
+        uuid::Uuid::now_v7().to_string()
+    }
+
     fn cid(n: u8) -> String {
         hex::encode([n; 32])
     }
@@ -269,7 +292,7 @@ mod tests {
     #[test]
     fn add_and_read_metadata() -> Result<()> {
         let doc = ScripDoc::new();
-        let meta = doc.add_item(ItemKind::Link, &cid(1), "dev-a", NOW)?;
+        let meta = doc.add_item(&new_id(), ItemKind::Link, &cid(1), "dev-a", NOW)?;
         assert_eq!(doc.item(&meta.id)?, meta);
         assert_eq!(meta.expires_at_ms, NOW + DEFAULT_TTL_MS);
         assert_eq!(doc.all_items(), [meta]);
@@ -279,7 +302,7 @@ mod tests {
     #[test]
     fn burn_is_final_and_unknown_ids_error() -> Result<()> {
         let doc = ScripDoc::new();
-        let item = doc.add_item(ItemKind::Text, &cid(1), "a", NOW)?;
+        let item = doc.add_item(&new_id(), ItemKind::Text, &cid(1), "a", NOW)?;
         doc.set_pinned(&item.id, true)?;
         doc.burn(&item.id)?;
         let burned = doc.item(&item.id)?;
@@ -293,7 +316,7 @@ mod tests {
     #[test]
     fn forged_status_write_cannot_resurrect_a_burn() -> Result<()> {
         let honest = ScripDoc::new();
-        let item = honest.add_item(ItemKind::Text, &cid(1), "a", NOW)?;
+        let item = honest.add_item(&new_id(), ItemKind::Text, &cid(1), "a", NOW)?;
         let rogue = ScripDoc::new();
         sync(&honest, &rogue)?;
         honest.burn(&item.id)?;
@@ -318,7 +341,7 @@ mod tests {
     #[test]
     fn malformed_remote_entries_are_skipped_and_expiry_clamped() -> Result<()> {
         let rogue = ScripDoc::new();
-        let good = rogue.add_item(ItemKind::Text, &cid(1), "a", NOW)?;
+        let good = rogue.add_item(&new_id(), ItemKind::Text, &cid(1), "a", NOW)?;
         let map = rogue.item_map(&good.id)?;
         map.insert("expires_at_ms", i64::MAX).map_err(crdt)?;
         // Non-UUID key, bad content id, and a scalar where an item map belongs.
@@ -327,7 +350,7 @@ mod tests {
             .insert_container("not-a-uuid", LoroMap::new())
             .map_err(crdt)?;
         bad.insert("kind", "text").map_err(crdt)?;
-        let bad_cid = rogue.add_item(ItemKind::Text, "../../x", "a", NOW)?;
+        let bad_cid = rogue.add_item(&new_id(), ItemKind::Text, "../../x", "a", NOW)?;
         rogue
             .items()
             .insert(&uuid::Uuid::now_v7().to_string(), 5)
@@ -349,19 +372,19 @@ mod tests {
         let a = ScripDoc::new();
         let b = ScripDoc::new();
         a.set_scratchpad("hello world")?;
-        let shared = a.add_item(ItemKind::Text, &cid(1), "a", NOW)?;
+        let shared = a.add_item(&new_id(), ItemKind::Text, &cid(1), "a", NOW)?;
         sync(&a, &b)?;
 
         a.set_scratchpad("hello world!")?;
         a.set_pinned(&shared.id, true)?;
         b.set_scratchpad(">> hello world")?;
-        let from_b = b.add_item(ItemKind::Text, &cid(2), "b", NOW + 1)?;
+        let from_b = b.add_item(&new_id(), ItemKind::Text, &cid(2), "b", NOW + 1)?;
 
         sync(&a, &b)?;
         assert_eq!(a.scratchpad(), b.scratchpad());
         assert_eq!(a.scratchpad(), ">> hello world!");
         assert!(b.item(&shared.id)?.pinned);
-        assert_eq!(a.item(&from_b.id)?.content_id, cid(2));
+        assert_eq!(a.item(&from_b.id)?.content_commit, cid(2));
         Ok(())
     }
 
@@ -369,7 +392,7 @@ mod tests {
     fn burn_beats_concurrent_pin() -> Result<()> {
         let a = ScripDoc::new();
         let b = ScripDoc::new();
-        let item = a.add_item(ItemKind::Text, &cid(1), "a", NOW)?;
+        let item = a.add_item(&new_id(), ItemKind::Text, &cid(1), "a", NOW)?;
         sync(&a, &b)?;
         a.burn(&item.id)?;
         b.set_pinned(&item.id, true)?;
@@ -392,7 +415,7 @@ mod tests {
     fn snapshot_round_trip_and_garbage_input() -> Result<()> {
         let doc = ScripDoc::new();
         doc.set_scratchpad("persist me")?;
-        let item = doc.add_item(ItemKind::Text, &cid(1), "a", NOW)?;
+        let item = doc.add_item(&new_id(), ItemKind::Text, &cid(1), "a", NOW)?;
         let restored = ScripDoc::from_snapshot(&doc.snapshot()?)?;
         assert_eq!(restored.scratchpad(), "persist me");
         assert_eq!(restored.item(&item.id)?, item);
@@ -410,7 +433,7 @@ mod tests {
     fn apply_reports_no_change_for_duplicate_updates() -> Result<()> {
         let a = ScripDoc::new();
         let b = ScripDoc::new();
-        a.add_item(ItemKind::Text, &cid(1), "a", NOW)?;
+        a.add_item(&new_id(), ItemKind::Text, &cid(1), "a", NOW)?;
         let updates = a.updates_since(&b.version_vector())?;
         assert!(b.apply_updates(&updates)?);
         assert!(!b.apply_updates(&updates)?);

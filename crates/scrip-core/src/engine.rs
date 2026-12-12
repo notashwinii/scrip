@@ -3,20 +3,29 @@
 //!
 //! Sync between two devices has two parts: CRDT updates (`version_vector`, `updates_since`,
 //! `apply_remote`), then content for items the receiver lacks (`missing_content`,
-//! `export_content`, `import_content`). Content is only served and accepted for live items,
-//! and is re-validated on import.
+//! `export_content`, `import_content`). Content is keyed by item id, only served and accepted
+//! for live items, must open the item's commitment, and is re-validated on import.
+//!
+//! Burns are final locally: every burn this device sees is recorded in its own `burned` table,
+//! so nothing a peer later writes to the CRDT can bring an item or its content back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db::{Db, SaveSet};
-use crate::doc::ScripDoc;
+use crate::doc::{MAX_SCRATCHPAD, ScripDoc};
 use crate::error::Result;
-use crate::model::{Item, ItemContent, ItemKind, ItemMeta, ItemStatus, NewItem, validate_content};
+use crate::model::{
+    ContentRecord, Item, ItemContent, ItemKind, ItemMeta, ItemStatus, MAX_CONTENT_RECORD, NewItem,
+    validate_content,
+};
 use crate::{CoreError, url_clean};
 
 pub const DB_FILE: &str = "scrip.sqlite";
+/// Content of an expired, unpinned item is kept this long so a late pin can still save it
+/// (spec §6 edge case 4), then destroyed by [`Engine::collect_garbage`].
+pub const GC_GRACE_MS: i64 = 72 * 60 * 60 * 1000;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -28,11 +37,14 @@ pub struct Engine {
     doc: ScripDoc,
     db: Db,
     author: String,
+    /// Mirror of the `burned` table.
+    burned: HashSet<String>,
 }
 
 impl Engine {
-    /// Opens (or creates) the engine state in `data_dir`, which is made private to the user.
-    /// Fails if another process already holds the directory.
+    /// Opens (or creates) the engine state in `data_dir`. A directory this call creates is
+    /// private to the user; database files are always `0600`. Fails if another process already
+    /// holds the directory.
     pub fn open(data_dir: &Path, author: impl Into<String>) -> Result<Self> {
         create_private_dir(data_dir)?;
         let path = data_dir.join(DB_FILE);
@@ -47,33 +59,61 @@ impl Engine {
 
     fn with_db(db: Db, author: String) -> Result<Self> {
         let doc = load_doc(&db)?;
-        Ok(Self { doc, db, author })
+        let burned = db.burned_ids()?;
+        Ok(Self {
+            doc,
+            db,
+            author,
+            burned,
+        })
     }
 
-    fn content_for(
-        &self,
-        meta: &ItemMeta,
-        pending: &[(String, ItemContent)],
-    ) -> Result<Option<ItemContent>> {
-        if let Some((_, c)) = pending.iter().find(|(id, _)| id == &meta.content_id) {
-            return Ok(Some(c.clone()));
+    /// Restores memory from disk after a failed write, so memory never runs ahead of storage.
+    fn reload(&mut self) -> Result<()> {
+        self.doc = load_doc(&self.db)?;
+        self.burned = self.db.burned_ids()?;
+        Ok(())
+    }
+
+    /// Applies the local burn record over CRDT metadata.
+    fn effective(&self, mut meta: ItemMeta) -> ItemMeta {
+        if self.burned.contains(&meta.id) {
+            meta.status = ItemStatus::Burned;
+            meta.pinned = false;
         }
-        self.db.content(&meta.content_id)
+        meta
     }
 
-    /// Saves snapshot, content changes, and (optionally) the rebuilt view in one transaction.
-    /// On failure the in-memory document is reloaded from disk, so memory never runs ahead of
-    /// what was durably stored.
+    fn metas(&self) -> Vec<ItemMeta> {
+        self.doc
+            .all_items()
+            .into_iter()
+            .map(|m| self.effective(m))
+            .collect()
+    }
+
+    fn stored_content(
+        &self,
+        item_id: &str,
+        pending: &[(String, ContentRecord)],
+    ) -> Result<Option<ItemContent>> {
+        if let Some((_, rec)) = pending.iter().find(|(id, _)| id == item_id) {
+            return Ok(Some(rec.content.clone()));
+        }
+        Ok(self.db.content(item_id)?.map(|r| r.content))
+    }
+
     fn persist(
         &mut self,
         now_ms: i64,
         rebuild_view: bool,
-        put: &[(String, ItemContent)],
+        put: &[(String, ContentRecord)],
         delete: &[String],
+        burned: &[String],
     ) -> Result<()> {
-        let result = self.try_persist(now_ms, rebuild_view, put, delete);
+        let result = self.try_persist(now_ms, rebuild_view, put, delete, burned);
         if result.is_err() {
-            self.doc = load_doc(&self.db)?;
+            self.reload()?;
         }
         result
     }
@@ -82,17 +122,19 @@ impl Engine {
         &mut self,
         now_ms: i64,
         rebuild_view: bool,
-        put: &[(String, ItemContent)],
+        put: &[(String, ContentRecord)],
         delete: &[String],
+        burned: &[String],
     ) -> Result<()> {
+        self.burned.extend(burned.iter().cloned());
         let snapshot = self.doc.snapshot()?;
         let view = if rebuild_view {
             let mut items = Vec::new();
-            for meta in self.doc.all_items() {
+            for meta in self.metas() {
                 let content = if meta.status == ItemStatus::Burned {
                     None
                 } else {
-                    self.content_for(&meta, put)?
+                    self.stored_content(&meta.id, put)?
                 };
                 items.push(Item::from_parts(&meta, content));
             }
@@ -100,15 +142,14 @@ impl Engine {
         } else {
             None
         };
-        self.db.save(
-            &snapshot,
-            &SaveSet {
-                view: view.as_deref(),
-                put_content: put,
-                delete_content: delete,
-                now_ms,
-            },
-        )?;
+        let set = SaveSet {
+            view: view.as_deref(),
+            put_content: put,
+            delete_content: delete,
+            burned,
+            now_ms,
+        };
+        self.db.save(&snapshot, &set)?;
         if !delete.is_empty() {
             self.db.scrub()?;
         }
@@ -118,30 +159,42 @@ impl Engine {
     pub fn add(&mut self, new: NewItem, now_ms: i64) -> Result<Item> {
         let (kind, content) = build_content(new)?;
         validate_content(kind, &content).map_err(CoreError::Invalid)?;
-        let content_id = hex::encode(scrip_proto::keys::random_bytes::<32>()?);
-        let meta = self.doc.add_item(kind, &content_id, &self.author, now_ms)?;
-        self.persist(now_ms, true, &[(content_id, content.clone())], &[])?;
-        Ok(Item::from_parts(&meta, Some(content)))
+        let record = ContentRecord::seal(content)?;
+        let id = uuid::Uuid::now_v7().to_string();
+        let commit = record
+            .commitment(&id)
+            .ok_or_else(|| CoreError::Invalid("bad salt".into()))?;
+        let meta = self
+            .doc
+            .add_item(&id, kind, &commit, &self.author, now_ms)?;
+        let item = Item::from_parts(&meta, Some(record.content.clone()));
+        self.persist(now_ms, true, &[(meta.id, record)], &[], &[])?;
+        Ok(item)
     }
 
     pub fn set_pinned(&mut self, id: &str, pinned: bool) -> Result<()> {
+        if self.burned.contains(id) {
+            return Err(CoreError::Invalid("cannot pin a burned item".into()));
+        }
         self.doc.set_pinned(id, pinned)?;
-        self.persist(now_ms(), true, &[], &[])
+        self.persist(now_ms(), true, &[], &[], &[])
     }
 
-    /// Burns an item: tombstones it in the CRDT and destroys its local content.
+    /// Burns an item: tombstones it in the CRDT, records the burn locally, and destroys its
+    /// content, all in one transaction.
     pub fn burn(&mut self, id: &str) -> Result<()> {
-        let meta = self.doc.item(id)?;
+        self.doc.item(id)?;
         self.doc.burn(id)?;
-        self.persist(now_ms(), true, &[], &[meta.content_id])
+        let ids = [id.to_owned()];
+        self.persist(now_ms(), true, &[], &ids, &ids)
     }
 
     pub fn item(&self, id: &str) -> Result<Item> {
-        let meta = self.doc.item(id)?;
+        let meta = self.effective(self.doc.item(id)?);
         let content = if meta.status == ItemStatus::Burned {
             None
         } else {
-            self.db.content(&meta.content_id)?
+            self.stored_content(id, &[])?
         };
         Ok(Item::from_parts(&meta, content))
     }
@@ -153,7 +206,7 @@ impl Engine {
     /// Scratchpad edits only touch the snapshot; the feed view is left alone.
     pub fn set_scratchpad(&mut self, text: &str) -> Result<()> {
         self.doc.set_scratchpad(text)?;
-        self.persist(now_ms(), false, &[], &[])
+        self.persist(now_ms(), false, &[], &[], &[])
     }
 
     pub fn feed(
@@ -176,41 +229,62 @@ impl Engine {
         self.doc.updates_since(their_vv)
     }
 
-    /// Imports remote updates, destroys local content of anything they burned, and persists.
+    /// Imports remote updates, records and purges anything they burned, and persists. Any
+    /// failure (including an oversized scratchpad) rolls memory back to the stored state.
     pub fn apply_remote(&mut self, updates: &[u8], now_ms: i64) -> Result<bool> {
+        let result = self.try_apply_remote(updates, now_ms);
+        if result.is_err() {
+            self.reload()?;
+        }
+        result
+    }
+
+    fn try_apply_remote(&mut self, updates: &[u8], now_ms: i64) -> Result<bool> {
         if !self.doc.apply_updates(updates)? {
             return Ok(false);
         }
-        let stored: std::collections::HashSet<String> =
-            self.db.content_ids()?.into_iter().collect();
-        let burned: Vec<String> = self
+        if self.doc.scratchpad().len() > MAX_SCRATCHPAD {
+            return Err(CoreError::InlineTooLarge {
+                len: self.doc.scratchpad().len(),
+                max: MAX_SCRATCHPAD,
+            });
+        }
+        let newly_burned: Vec<String> = self
             .doc
             .all_items()
             .into_iter()
-            .filter(|m| m.status == ItemStatus::Burned && stored.contains(&m.content_id))
-            .map(|m| m.content_id)
+            .filter(|m| m.status == ItemStatus::Burned && !self.burned.contains(&m.id))
+            .map(|m| m.id)
             .collect();
-        self.persist(now_ms, true, &[], &burned)?;
+        let stored = self.db.content_ids()?;
+        let delete: Vec<String> = newly_burned
+            .iter()
+            .filter(|id| stored.contains(*id))
+            .cloned()
+            .collect();
+        self.try_persist(now_ms, true, &[], &delete, &newly_burned)?;
         Ok(true)
     }
 
     // ---- content sync ----------------------------------------------------------------
 
-    fn live_items_by_content(&self) -> HashMap<String, ItemMeta> {
-        self.doc
-            .all_items()
+    /// Active items whose content is still wanted at `now_ms` (pinned, or within TTL + grace).
+    fn wanted_items(&self, now_ms: i64) -> HashMap<String, ItemMeta> {
+        self.metas()
             .into_iter()
-            .filter(|m| m.status == ItemStatus::Active)
-            .map(|m| (m.content_id.clone(), m))
+            .filter(|m| {
+                m.status == ItemStatus::Active
+                    && (m.pinned || m.expires_at_ms.saturating_add(GC_GRACE_MS) > now_ms)
+            })
+            .map(|m| (m.id.clone(), m))
             .collect()
     }
 
-    /// Content ids of live items this device has no content for yet.
-    pub fn missing_content(&self) -> Result<Vec<String>> {
-        let stored: std::collections::HashSet<String> =
-            self.db.content_ids()?.into_iter().collect();
+    /// Item ids this device should fetch content for.
+    pub fn missing_content(&self, now_ms: i64) -> Result<Vec<String>> {
+        let stored = self.db.content_ids()?;
         let mut missing: Vec<String> = self
-            .live_items_by_content()
+            .wanted_items(now_ms)
             .into_keys()
             .filter(|id| !stored.contains(id))
             .collect();
@@ -218,37 +292,65 @@ impl Engine {
         Ok(missing)
     }
 
-    /// Content a peer asked for. Burned or unknown ids are silently skipped.
-    pub fn export_content(&self, ids: &[String]) -> Result<Vec<(String, ItemContent)>> {
-        let live = self.live_items_by_content();
+    /// Content a peer asked for. Burned, expired, or unknown ids are silently skipped.
+    pub fn export_content(
+        &self,
+        ids: &[String],
+        now_ms: i64,
+    ) -> Result<Vec<(String, ContentRecord)>> {
+        let wanted = self.wanted_items(now_ms);
         let mut out = Vec::new();
-        for id in ids.iter().filter(|id| live.contains_key(*id)) {
-            if let Some(content) = self.db.content(id)? {
-                out.push((id.clone(), content));
+        for id in ids.iter().filter(|id| wanted.contains_key(*id)) {
+            if let Some(rec) = self.db.content(id)? {
+                out.push((id.clone(), rec));
             }
         }
         Ok(out)
     }
 
-    /// Accepts content from a peer only for live items that reference it, and only if it is
-    /// valid for the item's kind. Returns how many records were stored.
+    /// Accepts content from a peer only for wanted items, only if it opens the item's
+    /// commitment, and only if it is valid for the item's kind and size limits. Returns how
+    /// many records were stored.
     pub fn import_content(
         &mut self,
-        records: Vec<(String, ItemContent)>,
+        records: Vec<(String, ContentRecord)>,
         now_ms: i64,
     ) -> Result<usize> {
-        let live = self.live_items_by_content();
-        let accepted: Vec<(String, ItemContent)> = records
+        let wanted = self.wanted_items(now_ms);
+        let accepted: Vec<(String, ContentRecord)> = records
             .into_iter()
-            .filter(|(id, c)| {
-                live.get(id)
-                    .is_some_and(|m| validate_content(m.kind, c).is_ok())
+            .filter(|(id, rec)| {
+                wanted.get(id).is_some_and(|m| {
+                    rec.opens(id, &m.content_commit)
+                        && validate_content(m.kind, &rec.content).is_ok()
+                        && serde_json::to_vec(&rec.content)
+                            .is_ok_and(|b| b.len() <= MAX_CONTENT_RECORD)
+                })
             })
             .collect();
         if !accepted.is_empty() {
-            self.persist(now_ms, true, &accepted, &[])?;
+            self.persist(now_ms, true, &accepted, &[], &[])?;
         }
         Ok(accepted.len())
+    }
+
+    /// Destroys content that is no longer wanted (expired past the grace period and unpinned,
+    /// or belonging to items that left the document) and prunes bookkeeping. Returns the number
+    /// of content records destroyed.
+    pub fn collect_garbage(&mut self, now_ms: i64) -> Result<usize> {
+        let wanted = self.wanted_items(now_ms);
+        let stale: Vec<String> = self
+            .db
+            .content_ids()?
+            .into_iter()
+            .filter(|id| !wanted.contains_key(id))
+            .collect();
+        if !stale.is_empty() {
+            self.persist(now_ms, true, &[], &stale, &[])?;
+        }
+        let live: HashSet<String> = self.doc.all_items().into_iter().map(|m| m.id).collect();
+        self.db.prune_seen(&live)?;
+        Ok(stale.len())
     }
 }
 
@@ -296,12 +398,13 @@ fn build_content(new: NewItem) -> Result<(ItemKind, ItemContent)> {
 
 #[cfg(unix)]
 fn create_private_dir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::DirBuilderExt;
+    // Only directories created here get 0700; an existing directory chosen by the caller keeps
+    // its mode (the database files inside are still restricted to 0600).
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 

@@ -1,10 +1,16 @@
 //! Drop-shelf item model (spec §5.1).
 //!
-//! An item is split in two. Metadata (kind, timestamps, pin/burn state, a random content id)
-//! lives in the replicated CRDT. Content (text, URLs, titles, file references) lives only in
-//! each device's local content store and is exchanged between mesh peers out of band. Burning
-//! deletes the content everywhere, and CRDT history never contained it, so a device paired
-//! later cannot recover burned content from history.
+//! An item is split in two. Metadata (kind, timestamps, pin/burn state, and a salted commitment
+//! to the content) lives in the replicated CRDT. Content (text, URLs, titles, file references)
+//! lives only in each device's local content store, keyed by item id, and is exchanged between
+//! mesh peers out of band. Burning deletes the content everywhere, and CRDT history never
+//! contained it, so a device paired later cannot recover burned content from history.
+//!
+//! The commitment is `BLAKE3_keyed(salt, item_id || 0 || canonical_json(content))` with a random
+//! 32-byte salt that travels only with the content. Peers therefore cannot substitute content,
+//! cannot re-attach one item's content to another item (so a burned item's content can never be
+//! revived under a copy of its metadata), and the metadata alone does not allow a dictionary
+//! attack on short secrets.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +23,9 @@ pub const MAX_TITLE_LEN: usize = 512;
 pub const MAX_MIME_LEN: usize = 128;
 /// Remote clocks may run ahead; created times further in the future are clamped when sorting.
 pub const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
+/// Upper bound on one serialized content record.
+pub const MAX_CONTENT_RECORD: usize =
+    MAX_INLINE_TEXT + MAX_URL_LEN + MAX_TITLE_LEN + MAX_MIME_LEN + 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -90,8 +99,8 @@ pub struct ItemMeta {
     pub pinned: bool,
     /// Already clamped to at most `created_at_ms + DEFAULT_TTL_MS`.
     pub expires_at_ms: i64,
-    /// Random 32-byte hex key into the local content store.
-    pub content_id: String,
+    /// Hex `BLAKE3_keyed(salt, content)`; see the module docs.
+    pub content_commit: String,
 }
 
 /// Local-only item content.
@@ -107,6 +116,40 @@ pub struct ItemContent {
     pub mime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob: Option<BlobRef>,
+}
+
+/// Content plus the salt that opens its commitment; what peers exchange.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentRecord {
+    /// Hex, 32 bytes.
+    pub salt: String,
+    pub content: ItemContent,
+}
+
+impl ContentRecord {
+    /// Seals `content` under a fresh random salt.
+    pub fn seal(content: ItemContent) -> crate::Result<Self> {
+        Ok(Self {
+            salt: hex::encode(scrip_proto::keys::random_bytes::<32>()?),
+            content,
+        })
+    }
+
+    /// Hex commitment binding this content to `item_id`, or `None` if the salt is malformed.
+    pub fn commitment(&self, item_id: &str) -> Option<String> {
+        let mut salt = [0u8; 32];
+        hex::decode_to_slice(&self.salt, &mut salt).ok()?;
+        let mut hasher = blake3::Hasher::new_keyed(&salt);
+        hasher.update(item_id.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(&serde_json::to_vec(&self.content).ok()?);
+        Some(hasher.finalize().to_hex().to_string())
+    }
+
+    /// Whether this record is the content of `item_id` committed to by `commit`.
+    pub fn opens(&self, item_id: &str, commit: &str) -> bool {
+        self.commitment(item_id).is_some_and(|c| c == commit)
+    }
 }
 
 /// What the feed shows: metadata plus content once this device has it.
@@ -172,38 +215,41 @@ fn too_long(field: &Option<String>, max: usize) -> bool {
     field.as_ref().is_some_and(|v| v.len() > max)
 }
 
-/// Rejects content that is wrong for `kind`, oversized, or (for links) not plain http(s).
-/// Applied to local input and to every record received from a peer.
+fn is_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Rejects content that is wrong for `kind`: missing required fields, fields that do not belong
+/// to the kind, oversized fields, non-http(s) links, or malformed blob hashes. Applied to local
+/// input and to every record received from a peer.
 pub fn validate_content(kind: ItemKind, c: &ItemContent) -> Result<(), String> {
-    if too_long(&c.inline_text, MAX_INLINE_TEXT) {
-        return Err(format!("inline text exceeds {MAX_INLINE_TEXT} bytes"));
-    }
-    if too_long(&c.raw_url, MAX_URL_LEN)
+    if too_long(&c.inline_text, MAX_INLINE_TEXT)
+        || too_long(&c.raw_url, MAX_URL_LEN)
         || too_long(&c.title, MAX_TITLE_LEN)
         || too_long(&c.mime, MAX_MIME_LEN)
     {
         return Err("content field exceeds size limit".into());
     }
-    match kind {
-        ItemKind::Text if c.inline_text.is_none() => Err("text item without text".into()),
+    if c.blob.as_ref().is_some_and(|b| !is_blake3_hex(&b.hash)) {
+        return Err("malformed blob hash".into());
+    }
+    let ok = match kind {
+        ItemKind::Text => {
+            c.inline_text.is_some() && c.raw_url.is_none() && c.mime.is_none() && c.blob.is_none()
+        }
         ItemKind::Link => {
-            let urls_ok = [&c.raw_url, &c.inline_text]
+            [&c.raw_url, &c.inline_text]
                 .iter()
-                .all(|u| u.as_deref().is_some_and(is_web_url));
-            if urls_ok {
-                Ok(())
-            } else {
-                Err("link must be an http(s) URL".into())
-            }
+                .all(|u| u.as_deref().is_some_and(is_web_url))
+                && c.mime.is_none()
+                && c.blob.is_none()
         }
-        ItemKind::File
-            if c.blob.as_ref().is_none_or(|b| {
-                b.hash.len() != 64 || !b.hash.bytes().all(|x| x.is_ascii_hexdigit())
-            }) =>
-        {
-            Err("file item needs a BLAKE3 blob reference".into())
-        }
-        _ => Ok(()),
+        ItemKind::File => c.blob.is_some() && c.inline_text.is_none() && c.raw_url.is_none(),
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("invalid fields for a {} item", kind.as_str()))
     }
 }
 
@@ -220,7 +266,7 @@ mod tests {
             status,
             pinned,
             expires_at_ms: 100,
-            content_id: "c".into(),
+            content_commit: "c".into(),
         }
     }
 
@@ -255,6 +301,66 @@ mod tests {
         }
         assert_eq!(ItemKind::parse("video"), None);
         assert_eq!(ItemStatus::parse(""), None);
+    }
+
+    #[test]
+    fn commitments_bind_content_and_need_the_salt() -> crate::Result<()> {
+        let rec = ContentRecord::seal(ItemContent {
+            inline_text: Some("4411".into()),
+            ..Default::default()
+        })?;
+        let commit = rec
+            .commitment("item-a")
+            .ok_or(crate::CoreError::Invalid("salt".into()))?;
+        assert!(rec.opens("item-a", &commit));
+        // The same record cannot be attached to another item that copied the commitment.
+        assert!(!rec.opens("item-b", &commit));
+        let swapped = ContentRecord {
+            content: ItemContent {
+                inline_text: Some("4412".into()),
+                ..Default::default()
+            },
+            ..rec.clone()
+        };
+        assert!(!swapped.opens("item-a", &commit));
+        let resalted = ContentRecord::seal(rec.content.clone())?;
+        assert_ne!(resalted.commitment("item-a"), Some(commit.clone()));
+        assert!(
+            !ContentRecord {
+                salt: "zz".into(),
+                ..rec
+            }
+            .opens("item-a", &commit)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn content_validation_rejects_foreign_fields() {
+        let text = |c: ItemContent| validate_content(ItemKind::Text, &c);
+        let base = ItemContent {
+            inline_text: Some("hi".into()),
+            ..Default::default()
+        };
+        assert!(text(base.clone()).is_ok());
+        assert!(
+            text(ItemContent {
+                raw_url: Some("javascript:alert(1)".into()),
+                ..base.clone()
+            })
+            .is_err()
+        );
+        let bad_blob = Some(BlobRef {
+            hash: "x".repeat(5_000_000),
+            size: 1,
+        });
+        assert!(
+            text(ItemContent {
+                blob: bad_blob,
+                ..base
+            })
+            .is_err()
+        );
     }
 
     #[test]
