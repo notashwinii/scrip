@@ -93,6 +93,23 @@ impl PairingTicket {
                 "pairing ticket exceeds size bounds".into(),
             ));
         }
+        if self
+            .direct_addrs
+            .iter()
+            .any(|a| a.parse::<std::net::SocketAddr>().is_err())
+        {
+            return Err(ProtoError::Decode(
+                "pairing ticket has an invalid address".into(),
+            ));
+        }
+        let relay_ok = self.relay_url.as_deref().is_none_or(|u| {
+            u.starts_with("https://") && !u.chars().any(|c| c.is_control() || c.is_whitespace())
+        });
+        if !relay_ok {
+            return Err(ProtoError::Decode(
+                "pairing ticket relay must be an https URL".into(),
+            ));
+        }
         Ok(())
     }
 

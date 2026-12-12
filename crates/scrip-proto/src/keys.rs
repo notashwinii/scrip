@@ -52,7 +52,8 @@ impl MeshSecret {
 
     /// Ed25519 keypair that proves ownership of this mesh's spool mailbox.
     pub fn mailbox_signing_key(&self) -> SigningKey {
-        SigningKey::from_bytes(&blake3::derive_key(MAILBOX_AUTH_CONTEXT, &self.0))
+        let seed = zeroize::Zeroizing::new(blake3::derive_key(MAILBOX_AUTH_CONTEXT, &self.0));
+        SigningKey::from_bytes(&seed)
     }
 
     /// The mailbox this mesh reads and writes on the Blind Spool.

@@ -44,15 +44,59 @@ pub enum SyncFrame {
     Hello { version_vector: Vec<u8> },
     /// A chunk of Loro update bytes the receiver is missing; `more` marks further chunks.
     Updates { data: Vec<u8>, more: bool },
-    /// Item ids whose content the sender lacks (at most [`MAX_WANT_IDS`]).
-    Want { item_ids: Vec<String> },
+    /// Item ids whose content the sender lacks (at most [`MAX_WANT_IDS`], enforced while
+    /// decoding so a frame cannot make the receiver allocate far more than its wire size).
+    Want {
+        #[serde(deserialize_with = "bounded_vec::deserialize::<_, String, MAX_WANT_IDS>")]
+        item_ids: Vec<String>,
+    },
     /// A chunk of requested content; `more` marks further chunks.
     Content {
+        #[serde(deserialize_with = "bounded_vec::deserialize::<_, ContentWire, MAX_WANT_IDS>")]
         records: Vec<ContentWire>,
         more: bool,
     },
     /// Graceful close.
     Bye,
+}
+
+/// Deserializes a sequence, refusing more than `N` elements as they are read.
+mod bounded_vec {
+    use std::marker::PhantomData;
+
+    use serde::de::{Deserialize, Deserializer, Error, SeqAccess, Visitor};
+
+    pub fn deserialize<'de, D, T, const N: usize>(deserializer: D) -> Result<Vec<T>, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        struct Bounded<T, const N: usize>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for Bounded<T, N> {
+            type Value = Vec<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a sequence of at most {N} elements")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+                if seq.size_hint().is_some_and(|n| n > N) {
+                    return Err(A::Error::custom(format!("more than {N} elements")));
+                }
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(N));
+                while let Some(item) = seq.next_element()? {
+                    if out.len() == N {
+                        return Err(A::Error::custom(format!("more than {N} elements")));
+                    }
+                    out.push(item);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_seq(Bounded::<T, N>(PhantomData))
+    }
 }
 
 /// Longest device name accepted during pairing.
@@ -110,7 +154,8 @@ impl PartialEq for PairFrame {
 impl Eq for PairFrame {}
 
 impl PairFrame {
-    /// Rejects names and reasons longer than [`MAX_DEVICE_NAME`] bytes.
+    /// Rejects names and reasons longer than [`MAX_DEVICE_NAME`] bytes or containing control
+    /// characters (which could inject terminal escapes wherever a name is printed).
     pub fn validate(&self) -> Result<()> {
         let name = match self {
             Self::Request { device_name, .. } => device_name,
@@ -122,6 +167,11 @@ impl PairFrame {
                 len: name.len(),
                 max: MAX_DEVICE_NAME,
             });
+        }
+        if name.chars().any(char::is_control) {
+            return Err(ProtoError::Decode(
+                "control characters in a pairing name".into(),
+            ));
         }
         Ok(())
     }
@@ -285,6 +335,43 @@ mod tests {
                 device_name: "x".repeat(MAX_DEVICE_NAME)
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_lists_are_rejected_while_decoding() -> Result<()> {
+        // 4 MiB of empty strings would expand ~24x in memory; the bound stops it at the count.
+        let ids = vec![String::new(); MAX_WANT_IDS + 1];
+        let wire = encode_frame(&SyncFrame::Want { item_ids: ids })?;
+        assert!(decode_frame::<SyncFrame>(&wire[4..]).is_err());
+        let records = vec![
+            ContentWire {
+                item_id: String::new(),
+                salt: String::new(),
+                body: String::new()
+            };
+            MAX_WANT_IDS + 1
+        ];
+        let wire = encode_frame(&SyncFrame::Content {
+            records,
+            more: false,
+        })?;
+        assert!(decode_frame::<SyncFrame>(&wire[4..]).is_err());
+        let ok = encode_frame(&SyncFrame::Want {
+            item_ids: vec![String::new(); MAX_WANT_IDS],
+        })?;
+        assert!(decode_frame::<SyncFrame>(&ok[4..]).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn pairing_names_reject_control_characters() -> Result<()> {
+        let evil = PairFrame::Request {
+            token: [1; 16],
+            device_name: "phone\u{1b}[2J".into(),
+        };
+        let wire = encode_frame(&evil)?;
+        assert!(decode_pair_frame(&wire[4..]).is_err());
         Ok(())
     }
 

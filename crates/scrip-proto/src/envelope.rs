@@ -31,7 +31,7 @@ pub fn bucket_size(framed_len: usize) -> usize {
         .iter()
         .copied()
         .find(|&bucket| framed_len <= bucket)
-        .unwrap_or_else(|| framed_len.div_ceil(MIB) * MIB)
+        .unwrap_or_else(|| framed_len.div_ceil(MIB).saturating_mul(MIB))
 }
 
 /// Total on-wire size of a sealed envelope for a payload of `payload_len` bytes.
@@ -51,9 +51,11 @@ pub fn is_well_formed(envelope: &[u8]) -> bool {
 }
 
 pub fn is_well_formed_len(len: usize) -> bool {
-    len.checked_sub(HEADER_LEN + TAG_LEN).is_some_and(|padded| {
-        padded > 0 && bucket_size(padded) == padded && len <= max_sealed_len()
-    })
+    // Bound first, so the bucket arithmetic only ever sees small values.
+    len <= max_sealed_len()
+        && len
+            .checked_sub(HEADER_LEN + TAG_LEN)
+            .is_some_and(|padded| padded > 0 && bucket_size(padded) == padded)
 }
 
 fn aad(mailbox: &MailboxId) -> [u8; 33] {
@@ -112,7 +114,9 @@ pub fn open(key: &EnvelopeKey, mailbox: &MailboxId, envelope: &[u8]) -> Result<V
     if version != ENVELOPE_VERSION {
         return Err(ProtoError::UnsupportedVersion(version));
     }
-    if rest.len() < NONCE_LEN + TAG_LEN + LEN_PREFIX {
+    // Reject anything that is not exactly one bucket before spending any work on it (a hostile
+    // spool could otherwise make a client allocate and decrypt arbitrarily large bodies).
+    if !is_well_formed_len(envelope.len()) {
         return Err(ProtoError::MalformedEnvelope);
     }
     let (nonce_bytes, ciphertext) = rest.split_at(NONCE_LEN);
@@ -137,9 +141,17 @@ pub fn open(key: &EnvelopeKey, mailbox: &MailboxId, envelope: &[u8]) -> Result<V
         .map_err(|_| ProtoError::MalformedEnvelope)?;
     let len =
         usize::try_from(u32::from_le_bytes(len_arr)).map_err(|_| ProtoError::MalformedEnvelope)?;
-    body.get(..len)
-        .map(<[u8]>::to_vec)
-        .ok_or(ProtoError::MalformedEnvelope)
+    if len > MAX_ENVELOPE_PAYLOAD {
+        return Err(ProtoError::MalformedEnvelope);
+    }
+    let (payload, padding) = body
+        .split_at_checked(len)
+        .ok_or(ProtoError::MalformedEnvelope)?;
+    // Padding must be all zero, so each plaintext has exactly one valid encoding.
+    if padding.iter().any(|&b| b != 0) {
+        return Err(ProtoError::MalformedEnvelope);
+    }
+    Ok(payload.to_vec())
 }
 
 #[cfg(test)]
@@ -244,6 +256,67 @@ mod tests {
         assert!(!is_well_formed(&vec![ENVELOPE_VERSION; sealed_len(0) - 1]));
         assert!(!is_well_formed(&vec![2; sealed_len(0)]));
         assert!(!is_well_formed_len(max_sealed_len() + MIB));
+        Ok(())
+    }
+
+    #[test]
+    fn length_checks_never_overflow_or_accept_absurd_sizes() {
+        assert!(!is_well_formed_len(usize::MAX));
+        assert!(!is_well_formed_len(usize::MAX - 5));
+        assert_eq!(bucket_size(usize::MAX), usize::MAX, "saturates instead of overflowing");
+    }
+
+    #[test]
+    fn open_rejects_wrong_sizes_before_decrypting() {
+        let (key, mailbox) = fixture();
+        let mut huge = vec![0u8; max_sealed_len() + MIB];
+        huge[0] = ENVELOPE_VERSION;
+        assert_eq!(
+            open(&key, &mailbox, &huge),
+            Err(ProtoError::MalformedEnvelope)
+        );
+        let mut odd = vec![0u8; sealed_len(0) + 1];
+        odd[0] = ENVELOPE_VERSION;
+        assert_eq!(
+            open(&key, &mailbox, &odd),
+            Err(ProtoError::MalformedEnvelope)
+        );
+    }
+
+    #[test]
+    fn open_rejects_nonzero_padding_and_oversized_length_prefix() -> Result<()> {
+        // Build plaintexts by hand that seal() would never produce, encrypted under the real key.
+        let (key, mailbox) = fixture();
+        let forge = |plain: &[u8]| -> Result<Vec<u8>> {
+            let nonce_bytes: [u8; NONCE_LEN] = random_bytes()?;
+            let ct = cipher(&key)?
+                .encrypt(
+                    &XNonce::from(nonce_bytes),
+                    Payload {
+                        msg: plain,
+                        aad: &aad(&mailbox),
+                    },
+                )
+                .map_err(|_| ProtoError::Decrypt)?;
+            let mut out = vec![ENVELOPE_VERSION];
+            out.extend_from_slice(&nonce_bytes);
+            out.extend_from_slice(&ct);
+            Ok(out)
+        };
+        let mut dirty = vec![0u8; 4096];
+        dirty[..4].copy_from_slice(&1u32.to_le_bytes());
+        dirty[4] = b'x';
+        dirty[100] = 7;
+        assert_eq!(
+            open(&key, &mailbox, &forge(&dirty)?),
+            Err(ProtoError::MalformedEnvelope)
+        );
+        let mut lying = vec![0u8; 4096];
+        lying[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(
+            open(&key, &mailbox, &forge(&lying)?),
+            Err(ProtoError::MalformedEnvelope)
+        );
         Ok(())
     }
 
