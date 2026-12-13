@@ -187,7 +187,7 @@ journalctl --user -u scripd -f    # follow its log
 - **Files.** A file's bytes are stored by their BLAKE3 hash in a store inside the data
   directory, and its name, size and hash travel like any other clip content. After each sync, a
   device downloads missing files in the background (a sync never waits for them): up to 64 MiB
-  per sync, and only while files you have not pinned take less than 2 GiB on this device and at
+  per sync with each other device, and only while files you have not pinned take less than 2 GiB on this device and at
   least 512 MiB of disk stays free. Larger files, and files that failed to download three times,
   are downloaded when you `grab` or `get` them; `scrip list` marks files that are not here yet.
   Downloads are verified as they arrive and resume after a stall. Only devices of your mesh can
