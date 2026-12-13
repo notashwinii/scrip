@@ -378,10 +378,12 @@ impl Db {
     /// at [`MAX_CLOCK_SKEW_MS`] after this device first saw it, so a remote clock cannot pin an
     /// item to the top. `query` is an ASCII-case-insensitive substring match over text, title,
     /// and URL.
+    /// Visible items, newest first; optionally matching `query` and of one of `kinds`.
     pub fn feed(
         &self,
         now_ms: i64,
         query: Option<&str>,
+        kinds: Option<&[ItemKind]>,
         limit: u32,
         offset: u32,
     ) -> Result<Vec<Item>> {
@@ -389,16 +391,26 @@ impl Db {
             let q: String = q.chars().take(MAX_QUERY_LEN).collect();
             format!("%{}%", escape_like(&q))
         });
+        // `,text,link,`: matched with instr so one prepared statement serves every filter.
+        let kinds = kinds.map(|ks| {
+            let mut list = String::from(",");
+            for k in ks {
+                list.push_str(k.as_str());
+                list.push(',');
+            }
+            list
+        });
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, kind, created_at_ms, author, status, pinned, expires_at_ms, content
              FROM items
              WHERE status = 'active'
                AND (pinned = 1 OR expires_at_ms > ?1)
                AND (?2 IS NULL OR search_text LIKE ?2 ESCAPE '\\')
+               AND (?5 IS NULL OR instr(?5, ',' || kind || ',') > 0)
              ORDER BY pinned DESC, sort_ms DESC, id DESC
              LIMIT ?3 OFFSET ?4",
         )?;
-        let rows = stmt.query_map(params![now_ms, pattern, limit, offset], row_to_item)?;
+        let rows = stmt.query_map(params![now_ms, pattern, limit, offset, kinds], row_to_item)?;
         let mut out = Vec::new();
         for row in rows {
             if let Some(item) = row? {
@@ -527,9 +539,9 @@ mod tests {
                 burned,
             ],
         )?;
-        assert_eq!(ids(db.feed(50, None, 10, 0)?), ["b", "c", "a"]);
-        assert_eq!(ids(db.feed(125, None, 10, 0)?), ["b", "c"]);
-        assert_eq!(db.feed(50, None, 1, 1)?.len(), 1);
+        assert_eq!(ids(db.feed(50, None, None, 10, 0)?), ["b", "c", "a"]);
+        assert_eq!(ids(db.feed(125, None, None, 10, 0)?), ["b", "c"]);
+        assert_eq!(db.feed(50, None, None, 1, 1)?.len(), 1);
         Ok(())
     }
 
@@ -556,11 +568,11 @@ mod tests {
                 ..Default::default()
             },
         )?;
-        assert_eq!(ids(db.feed(0, None, 10, 0)?), ["honest", "liar"]);
+        assert_eq!(ids(db.feed(0, None, None, 10, 0)?), ["honest", "liar"]);
         // ...and it still expires a TTL after it was first seen.
         let expiry = t0 + MAX_CLOCK_SKEW_MS + DEFAULT_TTL_MS;
-        assert!(ids(db.feed(expiry - 1, None, 10, 0)?).contains(&"liar".to_owned()));
-        assert!(!ids(db.feed(expiry, None, 10, 0)?).contains(&"liar".to_owned()));
+        assert!(ids(db.feed(expiry - 1, None, None, 10, 0)?).contains(&"liar".to_owned()));
+        assert!(!ids(db.feed(expiry, None, None, 10, 0)?).contains(&"liar".to_owned()));
         Ok(())
     }
 
@@ -575,10 +587,17 @@ mod tests {
                 item("c", 3, false, "a_b"),
             ],
         )?;
-        assert_eq!(ids(db.feed(0, Some("100%"), 10, 0)?), ["a"]);
-        assert_eq!(ids(db.feed(0, Some("_"), 10, 0)?), ["c"]);
-        assert_eq!(ids(db.feed(0, Some("ITEMS"), 10, 0)?), ["b"]);
-        assert!(db.feed(0, Some(&"x".repeat(100_000)), 10, 0)?.is_empty());
+        assert_eq!(ids(db.feed(0, Some("100%"), None, 10, 0)?), ["a"]);
+        assert_eq!(ids(db.feed(0, Some("_"), None, 10, 0)?), ["c"]);
+        assert_eq!(ids(db.feed(0, Some("ITEMS"), None, 10, 0)?), ["b"]);
+        assert!(
+            db.feed(0, Some(&"x".repeat(100_000)), None, 10, 0)?
+                .is_empty()
+        );
+        // Kind filters apply in the query, before the limit.
+        assert_eq!(ids(db.feed(0, None, Some(&[ItemKind::Text]), 1, 0)?), ["c"]);
+        assert!(db.feed(0, None, Some(&[ItemKind::File]), 10, 0)?.is_empty());
+        assert!(db.feed(0, None, Some(&[]), 10, 0)?.is_empty());
         Ok(())
     }
 
@@ -647,7 +666,7 @@ mod tests {
         }
         let db = Db::open(&path)?;
         assert_eq!(db.load_snapshot()?, Some(b"snap".to_vec()));
-        assert_eq!(ids(db.feed(0, None, 10, 0)?), ["a"]);
+        assert_eq!(ids(db.feed(0, None, None, 10, 0)?), ["a"]);
         Ok(())
     }
 

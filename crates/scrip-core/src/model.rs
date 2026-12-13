@@ -22,6 +22,9 @@ pub const MAX_INLINE_TEXT: usize = 32 * 1024;
 pub const MAX_URL_LEN: usize = 8 * 1024;
 pub const MAX_TITLE_LEN: usize = 512;
 pub const MAX_MIME_LEN: usize = 128;
+/// BLAKE3 hash of zero bytes, the only valid hash of an empty file.
+pub const EMPTY_BLOB_HASH: &str =
+    "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
 /// Remote clocks may run ahead; created times further in the future are clamped when sorting.
 pub const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 /// Upper bound on one serialized (JSON) content record: every field at its cap with
@@ -273,6 +276,14 @@ pub fn validate_content(kind: ItemKind, c: &ItemContent) -> Result<(), String> {
     {
         return Err("file exceeds the size limit".into());
     }
+    // The empty blob has exactly one hash; anything else claiming size 0 (or the empty hash
+    // claiming a size) is a lie that could never be fetched.
+    if c.blob
+        .as_ref()
+        .is_some_and(|b| (b.size == 0) != b.hash.eq_ignore_ascii_case(EMPTY_BLOB_HASH))
+    {
+        return Err("blob size does not match its hash".into());
+    }
     let ok = match kind {
         ItemKind::Text => {
             c.inline_text.is_some()
@@ -487,6 +498,21 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_content(ItemKind::File, &huge).is_err());
+        let blob = |hash: &str, size| ItemContent {
+            blob: Some(BlobRef {
+                hash: hash.into(),
+                size,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            EMPTY_BLOB_HASH,
+            blake3::hash(b"").to_hex().as_str(),
+            "the empty hash is BLAKE3 of nothing"
+        );
+        assert!(validate_content(ItemKind::File, &blob(EMPTY_BLOB_HASH, 0)).is_ok());
+        assert!(validate_content(ItemKind::File, &blob(&"ab".repeat(32), 0)).is_err());
+        assert!(validate_content(ItemKind::File, &blob(EMPTY_BLOB_HASH, 1)).is_err());
         assert!(validate_content(ItemKind::File, &file("../../etc")).is_err());
     }
 }

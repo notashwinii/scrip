@@ -436,5 +436,7 @@ fn binary_and_long_stdin_become_files() -> TestResult {
     // A tiny binary blob (not valid UTF-8) is a file too.
     let added = scrip_with_bytes(&d, &["add"], &[0xff, 0x00, 0xfe])?;
     assert!(String::from_utf8(added.stdout)?.contains("clip.bin (3 B)"));
+    // Newer files never hide the newest text clip from `paste`.
+    assert_eq!(scrip(&d, &["paste"])?, "short note");
     Ok(())
 }

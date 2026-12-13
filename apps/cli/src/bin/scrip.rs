@@ -13,9 +13,6 @@ use scrip_core::service::ipc::{self, ClientPrompts, FileSink};
 use scrip_core::service::{Request, Response};
 use scrip_core::{CoreError, Item, ItemKind, Result, now_ms};
 
-/// Items searched for the newest file or clip.
-const NEWEST_WINDOW: u32 = 1000;
-
 /// Share clips, links, notes and files between your own devices.
 #[derive(Parser, Debug)]
 #[command(name = "scrip", version)]
@@ -127,10 +124,12 @@ fn run(cli: Cli) -> Result<()> {
         Command::List { limit, query } => Request::List {
             limit: *limit,
             query: query.clone(),
+            kinds: None,
         },
         Command::Paste => Request::List {
-            limit: NEWEST_WINDOW,
+            limit: 1,
             query: None,
+            kinds: Some(vec![ItemKind::Text, ItemKind::Link]),
         },
         Command::Burn { id } => Request::Burn { id: id.clone() },
         Command::Pin { id } => Request::Pin {
@@ -219,7 +218,7 @@ fn grab(socket: &Path, reference: Option<&str>, dir: &Path, force: bool, json: b
     let id = match reference {
         Some(r) => r.to_owned(),
         None => {
-            newest(socket, |i| i.kind == ItemKind::File)
+            newest(socket, ItemKind::File)
                 .ok_or_else(|| CoreError::Invalid("no files yet".into()))??
                 .id
         }
@@ -267,14 +266,16 @@ fn get(socket: &Path, id: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// The newest feed item matching `pick`, if any.
-fn newest(socket: &Path, pick: impl Fn(&Item) -> bool) -> Option<Result<Item>> {
+/// The newest feed item of `kind`, if any (the daemon filters, so older items of other kinds
+/// never travel).
+fn newest(socket: &Path, kind: ItemKind) -> Option<Result<Item>> {
     let request = Request::List {
-        limit: NEWEST_WINDOW,
+        limit: 1,
         query: None,
+        kinds: Some(vec![kind]),
     };
     match ipc::call(socket, &request, &mut Terminal { joining: false }) {
-        Ok(Response::Items { items }) => items.into_iter().find(|i| pick(i)).map(Ok),
+        Ok(Response::Items { items, .. }) => items.into_iter().next().map(Ok),
         Ok(_) => Some(Err(CoreError::Invalid(
             "unexpected reply from scripd".into(),
         ))),
@@ -316,10 +317,9 @@ impl FileSink for StdoutSink<'_> {
 fn print_response(command: &Command, response: Response) -> Result<()> {
     let mut out = std::io::stdout().lock();
     match (command, response) {
-        (Command::Paste, Response::Items { items }) => {
+        (Command::Paste, Response::Items { items, .. }) => {
             let item = items
-                .iter()
-                .find(|i| i.kind != ItemKind::File)
+                .first()
                 .ok_or_else(|| CoreError::Invalid("no clips yet".into()))?;
             let text = content_text(item).ok_or_else(|| {
                 CoreError::Invalid(
@@ -333,13 +333,17 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
             writeln!(out, "added {}  {label}", short_id(&item.id))?;
         }
         (_, Response::Item { item }) => writeln!(out, "added {}", short_id(&item.id))?,
-        (_, Response::Items { items }) => {
+        (_, Response::Items { items, not_here }) => {
             if items.is_empty() {
                 eprintln!("no clips");
             }
             let now = now_ms();
             for item in &items {
-                writeln!(out, "{}", feed_line(item, now))?;
+                let mut line = feed_line(item, now);
+                if item.content.is_some() && not_here.contains(&item.id) {
+                    line.push_str("  [not downloaded; `scrip grab` fetches it]");
+                }
+                writeln!(out, "{line}")?;
             }
         }
         (_, Response::Pad { text }) => write_content(&mut out, &text)?,

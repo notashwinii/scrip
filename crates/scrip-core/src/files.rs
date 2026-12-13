@@ -205,16 +205,27 @@ fn create_exclusive(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
-/// Renames `from` to `to` only if `to` does not exist, atomically.
+/// Renames `from` to `to` only if `to` does not exist, atomically. Filesystems without
+/// `RENAME_NOREPLACE` (some NFS and FUSE mounts) fall back to [`link_no_replace`].
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
-    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(std::io::Error::from)
+    use rustix::io::Errno;
+    match renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => link_no_replace(from, to),
+        Err(e) => Err(e.into()),
+    }
 }
 
-/// Renames `from` to `to` only if `to` does not exist (a hard link fails if it does).
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    link_no_replace(from, to)
+}
+
+/// Moves `from` to `to` only if `to` does not exist: a hard link fails if it does (and never
+/// follows a symlink at `to`), then the old name is removed.
+fn link_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::hard_link(from, to)?;
     std::fs::remove_file(from)
 }
@@ -298,6 +309,21 @@ mod tests {
             .filter_map(|e| e.ok().map(|e| e.file_name()))
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("_a.txt")]);
+        Ok(())
+    }
+
+    #[test]
+    fn the_link_fallback_never_replaces() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        std::fs::write(&a, b"new")?;
+        std::fs::write(&b, b"old")?;
+        assert!(link_no_replace(&a, &b).is_err());
+        assert_eq!(std::fs::read(&b)?, b"old");
+        std::fs::remove_file(&b)?;
+        link_no_replace(&a, &b)?;
+        assert_eq!(std::fs::read(&b)?, b"new");
+        assert!(!a.exists());
         Ok(())
     }
 

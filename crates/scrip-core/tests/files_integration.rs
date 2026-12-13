@@ -7,6 +7,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use iroh_blobs::protocol::GetRequest;
 use scrip_core::blobs::{BlobStore, parse_hash};
+use scrip_core::net::blobs::MAX_AUTO_FAILURES;
 use scrip_core::net::{MeshNode, NetConfig, SharedEngine, approve_all, with_engine};
 use scrip_core::service::{Request, Response, Service, ServiceConfig};
 use scrip_core::{BlobRef, CoreError, Engine, Item, ItemKind, NewItem, Result, now_ms};
@@ -79,6 +80,15 @@ where
     Ok(())
 }
 
+async fn has_eventually(p: &Peer, blob: &BlobRef) -> Result<()> {
+    let (store, blob) = (p.node.blobs().clone(), blob.clone());
+    eventually("the file to arrive", move || {
+        let (store, blob) = (store.clone(), blob.clone());
+        async move { store.has(&blob).await }
+    })
+    .await
+}
+
 async fn paired() -> Result<(Peer, Peer)> {
     let a = peer("laptop").await?;
     let b = peer("phone").await?;
@@ -102,10 +112,11 @@ async fn a_dropped_file_arrives_byte_identical() -> Result<()> {
     assert_eq!(blob.size, 700_000);
     assert_eq!(blob.hash, blake3::hash(&data).to_hex().to_string());
 
-    // The receiving device initiates: it gets the metadata, the content, then the bytes.
+    // The receiving device initiates: it gets the metadata and content, then (in the
+    // background) the bytes.
     let report = b.node.sync_with(a.node.addr()).await?;
     assert_eq!(report.content_received, 1);
-    assert_eq!(report.blobs_received, 1);
+    has_eventually(&b, &blob).await?;
     assert_eq!(b.node.blobs().read_to_vec(&blob).await?, data);
 
     // The sending device initiates: the receiver fetches in the background.
@@ -131,7 +142,7 @@ async fn burning_a_file_purges_its_bytes_on_every_device() -> Result<()> {
         .await?;
     let blob = blob_of(&item)?;
     b.node.sync_with(a.node.addr()).await?;
-    assert!(b.node.blobs().has(&blob).await?);
+    has_eventually(&b, &blob).await?;
 
     let id = item.id.clone();
     with_engine(&a.engine, move |e| e.burn(&id)).await?;
@@ -229,9 +240,12 @@ async fn only_members_can_download_and_only_retained_files() -> Result<()> {
         .await
         .is_err()
     );
+    // ...nor via get-many, push, or observe requests...
+    refused_other_requests(&stranger, &a.node, hash).await?;
     // ...nor a file once it is burned.
     let id = item.id.clone();
     with_engine(&a.engine, move |e| e.burn(&id)).await?;
+    a.node.reconcile_blobs().await?;
     assert!(
         try_download(&stranger, &a.node, GetRequest::blob(hash))
             .await
@@ -262,8 +276,16 @@ async fn large_files_wait_for_an_explicit_fetch() -> Result<()> {
     let small = a.node.add_file("small.bin", chunks(&sample(1000))).await?;
     let report = b.node.sync_with(a.node.addr()).await?;
     assert_eq!(report.content_received, 2);
-    assert_eq!(report.blobs_received, 1, "only the small file is fetched");
-    assert!(b.node.blobs().has(&blob_of(&small)?).await?);
+    has_eventually(&b, &blob_of(&small)?).await?;
+    // Skipped for size, not failed; and listed as not here yet.
+    let listed = list(&b).await?;
+    assert_eq!(listed.len(), 2);
+    let big_id = listed
+        .iter()
+        .find(|i| i.content.as_ref().and_then(|c| c.title.as_deref()) == Some("big.iso"))
+        .map(|i| i.id.clone())
+        .ok_or_else(|| io("big file not listed"))?;
+    assert_eq!(b.node.fetch_failures(&big_id), 0);
     Ok(())
 }
 
@@ -326,11 +348,12 @@ async fn the_service_saves_files_without_clobbering() -> Result<()> {
             Request::List {
                 limit: 10,
                 query: None,
+                kinds: None,
             },
             &mut quiet,
         )
         .await?;
-    assert!(matches!(listed, Response::Items { items } if items.len() == 1));
+    assert!(matches!(listed, Response::Items { items, .. } if items.len() == 1));
     let note = service
         .handle(Request::Add { text: "hi".into() }, &mut quiet)
         .await?;
@@ -357,4 +380,249 @@ async fn the_service_saves_files_without_clobbering() -> Result<()> {
     })
     .await?;
     service.shutdown().await
+}
+
+async fn list(p: &Peer) -> Result<Vec<Item>> {
+    with_engine(&p.engine, |e| e.feed(now_ms(), None, 100, 0)).await
+}
+
+/// Get-many, push and observe requests are refused even to a member, for a servable hash.
+async fn refused_other_requests(
+    endpoint: &iroh::Endpoint,
+    target: &MeshNode,
+    hash: iroh_blobs::Hash,
+) -> Result<()> {
+    use futures_util::StreamExt;
+    use iroh_blobs::protocol::{ChunkRangesSeq, GetManyRequest, ObserveRequest, PushRequest};
+    let store = iroh_blobs::store::mem::MemStore::new();
+    let conn = endpoint
+        .connect(target.addr(), iroh_blobs::ALPN)
+        .await
+        .map_err(io)?;
+    let many = store
+        .remote()
+        .execute_get_many(
+            conn.clone(),
+            GetManyRequest::new(vec![hash], ChunkRangesSeq::all()),
+        )
+        .await;
+    let got_many = matches!(
+        store.blobs().status(hash).await.map_err(io)?,
+        iroh_blobs::api::proto::BlobStatus::Complete { .. }
+    );
+    assert!(many.is_err() || !got_many, "get-many must be refused");
+    let pushed = store
+        .remote()
+        .execute_push(
+            conn.clone(),
+            PushRequest::new(iroh_blobs::Hash::EMPTY, ChunkRangesSeq::all()),
+        )
+        .await;
+    assert!(pushed.is_err(), "push must be refused");
+    let mut observed = std::pin::pin!(store.remote().observe(conn, ObserveRequest::new(hash)));
+    let first = tokio::time::timeout(Duration::from_secs(10), observed.next())
+        .await
+        .map_err(io)?;
+    assert!(
+        !matches!(first, Some(Ok(_))),
+        "observe must be refused: {first:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_files_round_trip() -> Result<()> {
+    let (a, b) = paired().await?;
+    let item = a.node.add_file("empty.txt", chunks(b"")).await?;
+    let blob = blob_of(&item)?;
+    assert_eq!(blob.size, 0);
+    assert_eq!(blob.hash, scrip_core::model::EMPTY_BLOB_HASH);
+    b.node.sync_with(a.node.addr()).await?;
+    let id = item.id.clone();
+    let store = b.node.blobs().clone();
+    eventually("the empty file to be kept", move || {
+        let (store, id) = (store.clone(), id.clone());
+        async move { Ok(store.tagged_items().await?.contains(&id)) }
+    })
+    .await?;
+    b.node.fetch_file(&item.id).await?;
+    assert!(b.node.blobs().read_to_vec(&blob).await?.is_empty());
+    assert_eq!(b.node.fetch_failures(&item.id), 0);
+    Ok(())
+}
+
+/// A peer claiming a size its blob does not have is not retried forever, and its file does
+/// not use up the automatic budget of the honest files behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_size_lying_file_neither_starves_others_nor_retries_forever() -> Result<()> {
+    let (a, b) = paired().await?;
+    let honest = a.node.add_file("honest.bin", chunks(&sample(4000))).await?;
+    // Newer, so tried first: claims the whole automatic budget but is 1 KiB.
+    let (_held, real) = a.node.blobs().import(chunks(&sample(1024))).await?;
+    let lie = BlobRef {
+        hash: real.hash.clone(),
+        size: scrip_core::files::AUTO_FETCH_BUDGET,
+    };
+    let liar = with_engine(&a.engine, move |e| {
+        e.add(
+            NewItem::File {
+                name: "liar.bin".into(),
+                mime: None,
+                blob: lie,
+            },
+            now_ms(),
+        )
+    })
+    .await?;
+    a.node.reconcile_blobs().await?;
+
+    // One sync, one background run: the honest file still arrives.
+    b.node.sync_with(a.node.addr()).await?;
+    has_eventually(&b, &blob_of(&honest)?).await?;
+    let id = liar.id.clone();
+    eventually("the lie to be noticed", || {
+        let failures = b.node.fetch_failures(&id);
+        async move { Ok(failures >= 1) }
+    })
+    .await?;
+    for _ in 0..(MAX_AUTO_FAILURES + 2) {
+        b.node.fetch_from(a.node.addr()).await?;
+    }
+    let settled = b.node.fetch_failures(&liar.id);
+    assert!(settled >= MAX_AUTO_FAILURES, "{settled}");
+    b.node.fetch_from(a.node.addr()).await?;
+    assert_eq!(b.node.fetch_failures(&liar.id), settled, "no longer tried");
+    assert!(!b.node.blobs().has(&blob_of(&liar)?).await?);
+    Ok(())
+}
+
+/// A long on-demand download never holds up a sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn syncs_do_not_wait_for_downloads() -> Result<()> {
+    let (a, b) = paired().await?;
+    let data = sample(usize::try_from(scrip_core::files::AUTO_FETCH_BUDGET).map_err(io)? + 4096);
+    let item = a.node.add_file("big.bin", chunks(&data)).await?;
+    let blob = blob_of(&item)?;
+    drop(data);
+    b.node.sync_with(a.node.addr()).await?;
+    let b = Arc::new(b);
+    let grab = tokio::spawn({
+        let (b, id) = (b.clone(), item.id.clone());
+        async move { b.node.fetch_file(&id).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for _ in 0..3 {
+        let started = tokio::time::Instant::now();
+        b.node.sync_with(a.node.addr()).await?;
+        assert!(started.elapsed() < Duration::from_secs(5), "sync waited");
+    }
+    grab.await.map_err(io)??;
+    assert!(b.node.blobs().has(&blob).await?);
+    Ok(())
+}
+
+/// Bytes are served only while the item is in the feed; after expiry they are kept (a late pin
+/// can still save them) but no longer served.
+#[tokio::test(flavor = "multi_thread")]
+async fn serving_stops_when_the_item_expires() -> Result<()> {
+    let a = peer("laptop").await?;
+    let (_held, blob) = a.node.blobs().import(chunks(b"short-lived")).await?;
+    let hash = parse_hash(&blob.hash)?;
+    let created = now_ms() - scrip_core::model::DEFAULT_TTL_MS + 2_000;
+    let item = with_engine(&a.engine, {
+        let blob = blob.clone();
+        move |e| {
+            e.add(
+                NewItem::File {
+                    name: "brief.txt".into(),
+                    mime: None,
+                    blob,
+                },
+                created,
+            )
+        }
+    })
+    .await?;
+    a.node.reconcile_blobs().await?;
+    let member = raw_endpoint().await?;
+    let member_id = hex::encode(member.id().as_bytes());
+    with_engine(&a.engine, move |e| e.add_device(&member_id, "m", now_ms())).await?;
+    try_download(&member, &a.node, GetRequest::blob(hash))
+        .await
+        .map_err(io)?;
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert!(
+        try_download(&member, &a.node, GetRequest::blob(hash))
+            .await
+            .is_err()
+    );
+    a.node.reconcile_blobs().await?;
+    assert!(a.node.blobs().tagged_items().await?.contains(&item.id));
+    Ok(())
+}
+
+/// An upload whose local source fails mid-way reports that failure at once and adds nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_upload_reports_the_real_error_quickly() -> Result<()> {
+    struct Failing(usize);
+    impl std::io::Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("disk on fire"));
+            }
+            let n = buf.len().min(self.0);
+            buf[..n].fill(7);
+            self.0 -= n;
+            Ok(n)
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let service = Arc::new(
+        Service::start(ServiceConfig {
+            data_dir: dir.path().join("data"),
+            device_name: "solo".into(),
+            offline: true,
+            bind: "127.0.0.1:0".parse().map_err(io)?,
+        })
+        .await?,
+    );
+    let socket = dir.path().join("scrip.sock");
+    let listener = scrip_core::service::ipc::bind(&socket)?;
+    let server = tokio::spawn(scrip_core::service::ipc::serve(service.clone(), listener));
+    let started = tokio::time::Instant::now();
+    let sent = tokio::task::spawn_blocking({
+        let socket = socket.clone();
+        move || scrip_core::service::ipc::send_file(&socket, "x.bin", &mut Failing(3_000_000))
+    })
+    .await
+    .map_err(io)?;
+    let err = sent.err().ok_or_else(|| io("the upload succeeded"))?;
+    assert!(err.to_string().contains("disk on fire"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let listed = tokio::task::spawn_blocking(move || {
+        scrip_core::service::ipc::call(
+            &socket,
+            &Request::List {
+                limit: 10,
+                query: None,
+                kinds: None,
+            },
+            &mut NoClientPrompts,
+        )
+    })
+    .await
+    .map_err(io)??;
+    assert!(matches!(listed, Response::Items { items, .. } if items.is_empty()));
+    server.abort();
+    Ok(())
+}
+
+struct NoClientPrompts;
+
+impl scrip_core::service::ipc::ClientPrompts for NoClientPrompts {
+    fn ticket(&mut self, _ticket: &str) {}
+
+    fn confirm(&mut self, _peer_id: &str, _peer_name: &str, _code: &str) -> bool {
+        false
+    }
 }

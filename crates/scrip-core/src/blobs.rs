@@ -12,11 +12,18 @@
 //!
 //! Small blobs are not inlined into the store's database: every blob is its own file, so
 //! deleting one deletes its bytes rather than leaving them in free database pages.
+//!
+//! Serving is narrower than keeping: the store also holds the set of hashes it may serve, each
+//! with the time its item leaves the feed ([`crate::engine::FileBlob::visible_until`]), refreshed
+//! whenever tags are reconciled. Expired items stay on disk through the grace period but are not
+//! served.
+//!
+//! Imports and downloads stop while the disk has less than [`MIN_FREE_SPACE`] free.
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -30,6 +37,7 @@ use iroh_blobs::store::fs::options::{InlineOptions, Options};
 use iroh_blobs::store::mem::MemStore;
 use iroh_blobs::{Hash, HashAndFormat};
 
+use crate::engine::FileBlob;
 use crate::error::{CoreError, Result};
 use crate::files::{MAX_FILE_SIZE, format_size};
 use crate::model::BlobRef;
@@ -38,6 +46,13 @@ use crate::model::BlobRef;
 pub const BLOB_GC_INTERVAL: Duration = Duration::from_secs(5);
 /// Prefix of the tag that keeps an item's blob: `item:<uuid>`.
 const ITEM_TAG_PREFIX: &str = "item:";
+/// Prefix of the provisional tag holding an imported blob until its item exists:
+/// `pending:<hash>`. One left behind by a crash is removed by the next reconcile.
+const PENDING_TAG_PREFIX: &str = "pending:";
+/// Free disk space imports and downloads always leave (spec §6.7).
+pub const MIN_FREE_SPACE: u64 = 512 * 1024 * 1024;
+/// While importing, free space is re-checked every this many bytes.
+const SPACE_CHECK_EVERY: u64 = 16 * 1024 * 1024;
 
 pub(crate) fn blob_err<E: std::fmt::Display>(e: E) -> CoreError {
     CoreError::Blob(e.to_string())
@@ -61,8 +76,10 @@ pub struct BlobStore {
     /// reconciling tags with retained items), so a reconcile can never untag a blob whose item
     /// was created after it read the engine.
     tags: Arc<tokio::sync::Mutex<()>>,
-    /// One download at a time.
-    fetching: Arc<tokio::sync::Mutex<()>>,
+    /// Hashes that may be served, with the time each stops being servable.
+    servable: Arc<RwLock<HashMap<Hash, i64>>>,
+    /// The store's directory, for free-space checks (`None` in memory).
+    dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for BlobStore {
@@ -89,7 +106,9 @@ impl BlobStore {
         let fs = FsStore::load_with_opts(dir.join("blobs.db"), options)
             .await
             .map_err(blob_err)?;
-        Ok(Self::wrap((*fs).clone(), Arc::new(fs)))
+        let mut store = Self::wrap((*fs).clone(), Arc::new(fs));
+        store.dir = Some(dir.to_owned());
+        Ok(store)
     }
 
     /// A store in memory (tests and devices without persistent storage).
@@ -108,7 +127,8 @@ impl BlobStore {
             store,
             _owner: owner,
             tags: Arc::default(),
-            fetching: Arc::default(),
+            servable: Arc::default(),
+            dir: None,
         }
     }
 
@@ -120,8 +140,52 @@ impl BlobStore {
         &self.tags
     }
 
-    pub(crate) fn fetch_lock(&self) -> &tokio::sync::Mutex<()> {
-        &self.fetching
+    /// Whether `hash` belongs to a file item that is visible at `now_ms`.
+    pub fn is_servable(&self, hash: &Hash, now_ms: i64) -> bool {
+        self.servable
+            .read()
+            .is_ok_and(|s| s.get(hash).is_some_and(|until| *until > now_ms))
+    }
+
+    /// Allows serving `hash` until `until` (for an item just added here).
+    pub(crate) fn allow(&self, hash: Hash, until: i64) {
+        if let Ok(mut set) = self.servable.write() {
+            let entry = set.entry(hash).or_insert(i64::MIN);
+            *entry = (*entry).max(until);
+        }
+    }
+
+    /// Replaces the servable set with the visible items among `files`.
+    pub(crate) fn set_servable(&self, files: &[FileBlob]) {
+        let mut next: HashMap<Hash, i64> = HashMap::new();
+        for f in files {
+            if let Ok(hash) = parse_hash(&f.blob.hash) {
+                let until = next.entry(hash).or_insert(i64::MIN);
+                *until = (*until).max(f.visible_until);
+            }
+        }
+        if let Ok(mut set) = self.servable.write() {
+            *set = next;
+        }
+    }
+
+    /// Free bytes on the store's disk (`None` when unknown, e.g. in memory).
+    pub fn free_space(&self) -> Option<u64> {
+        free_space(self.dir.as_deref()?)
+    }
+
+    /// Refuses when storing `incoming` more bytes would leave less than [`MIN_FREE_SPACE`].
+    pub fn check_space(&self, incoming: u64) -> Result<()> {
+        match self.free_space() {
+            Some(free) if free < incoming.saturating_add(MIN_FREE_SPACE) => {
+                Err(CoreError::Invalid(format!(
+                    "not enough free disk space ({} free; {} must stay free)",
+                    format_size(free),
+                    format_size(MIN_FREE_SPACE)
+                )))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Streams `data` into the store, refusing more than [`MAX_FILE_SIZE`] bytes. The returned
@@ -130,16 +194,28 @@ impl BlobStore {
     where
         S: Stream<Item = std::io::Result<Bytes>> + Send + 'static,
     {
+        self.check_space(0)?;
         let seen = Arc::new(AtomicU64::new(0));
         let counter = seen.clone();
+        let no_space = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let out_of_space = no_space.clone();
+        let dir = self.dir.clone();
         let limited = data.map(move |chunk| {
             let chunk = chunk?;
             let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-            let total = counter
-                .fetch_add(len, Ordering::Relaxed)
-                .saturating_add(len);
+            let before = counter.fetch_add(len, Ordering::Relaxed);
+            let total = before.saturating_add(len);
             if total > MAX_FILE_SIZE {
                 return Err(std::io::Error::other("file too large"));
+            }
+            if before / SPACE_CHECK_EVERY != total / SPACE_CHECK_EVERY
+                && dir
+                    .as_deref()
+                    .and_then(free_space)
+                    .is_some_and(|free| free < MIN_FREE_SPACE)
+            {
+                out_of_space.store(true, Ordering::Relaxed);
+                return Err(std::io::Error::other("disk almost full"));
             }
             Ok(chunk)
         });
@@ -150,6 +226,12 @@ impl BlobStore {
             .await
             .temp_tag()
             .await;
+        if no_space.load(Ordering::Relaxed) {
+            return Err(CoreError::Invalid(format!(
+                "not enough free disk space ({} must stay free)",
+                format_size(MIN_FREE_SPACE)
+            )));
+        }
         if seen.load(Ordering::Relaxed) > MAX_FILE_SIZE {
             return Err(CoreError::Invalid(format!(
                 "file is larger than the {} limit",
@@ -209,6 +291,30 @@ impl BlobStore {
             .map_err(blob_err)
     }
 
+    /// Keeps `hash` provisionally, before its item exists, so a failure between creating the
+    /// item and tagging it never leaves an item without bytes. Callers hold
+    /// [`BlobStore::tag_lock`].
+    pub(crate) async fn tag_pending(&self, hash: Hash) -> Result<()> {
+        self.store
+            .tags()
+            .set(
+                format!("{PENDING_TAG_PREFIX}{}", hash.to_hex()),
+                HashAndFormat::raw(hash),
+            )
+            .await
+            .map_err(blob_err)
+    }
+
+    /// Drops the provisional tag of `hash`.
+    pub(crate) async fn untag_pending(&self, hash: Hash) -> Result<()> {
+        self.store
+            .tags()
+            .delete(format!("{PENDING_TAG_PREFIX}{}", hash.to_hex()))
+            .await
+            .map(|_| ())
+            .map_err(blob_err)
+    }
+
     /// Keeps `hash` for `item_id`. Callers hold [`BlobStore::tag_lock`].
     pub(crate) async fn tag(&self, item_id: &str, hash: Hash) -> Result<()> {
         self.store
@@ -221,11 +327,17 @@ impl BlobStore {
             .map_err(blob_err)
     }
 
-    /// Makes the item tags match `keep` (item id → blob): drops every tag for an item not in
-    /// `keep` (or pointing at another hash), so the collector deletes those bytes, and re-tags
-    /// kept blobs that are stored but lost their tag. Callers hold [`BlobStore::tag_lock`] from
-    /// reading `keep` until this returns. Returns how many tags were dropped.
-    pub(crate) async fn sync_tags(&self, keep: &HashMap<String, BlobRef>) -> Result<usize> {
+    /// Makes the item tags match `files` (the retained file items): drops every tag for an item
+    /// not among them (or pointing at another hash), so the collector deletes those bytes,
+    /// re-tags kept blobs that are stored but lost their tag, then drops provisional tags left
+    /// by an interrupted import (their items, if created, were just re-tagged), and refreshes
+    /// the servable set. Callers hold [`BlobStore::tag_lock`] from reading `files` until this
+    /// returns. Returns how many item tags were dropped.
+    pub(crate) async fn sync_tags(&self, files: &[FileBlob]) -> Result<usize> {
+        let keep: HashMap<String, BlobRef> = files
+            .iter()
+            .map(|f| (f.item_id.clone(), f.blob.clone()))
+            .collect();
         let mut tagged: HashMap<String, Hash> = HashMap::new();
         let mut stale = Vec::new();
         let mut tags = self
@@ -250,11 +362,17 @@ impl BlobStore {
         for name in &stale {
             self.store.tags().delete(name).await.map_err(blob_err)?;
         }
-        for (item, blob) in keep {
+        for (item, blob) in &keep {
             if !tagged.contains_key(item) && self.has(blob).await? {
                 self.tag(item, parse_hash(&blob.hash)?).await?;
             }
         }
+        self.store
+            .tags()
+            .delete_prefix(PENDING_TAG_PREFIX)
+            .await
+            .map_err(blob_err)?;
+        self.set_servable(files);
         Ok(stale.len())
     }
 
@@ -281,6 +399,17 @@ impl BlobStore {
     pub async fn shutdown(&self) -> Result<()> {
         self.store.shutdown().await.map_err(blob_err)
     }
+}
+
+#[cfg(unix)]
+fn free_space(dir: &Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(dir).ok()?;
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+#[cfg(not(unix))]
+fn free_space(_dir: &Path) -> Option<u64> {
+    None
 }
 
 /// Creates `dir` as a private directory, refusing a symlink or another user's directory.
@@ -359,20 +488,45 @@ mod tests {
         let (keep_tag, kept) = store.import(one_chunk(b"keep me")).await?;
         let (drop_tag, dropped) = store.import(one_chunk(b"drop me")).await?;
         let item = "0190a1b2-0000-7000-8000-000000000001";
-        store.tag(item, keep_tag.hash()).await?;
+        // Provisionally kept (an import whose item was never tagged), then reconciled.
+        store.tag_pending(keep_tag.hash()).await?;
         store
             .tag("0190a1b2-0000-7000-8000-000000000002", drop_tag.hash())
             .await?;
         drop((keep_tag, drop_tag));
-        let keep = HashMap::from([(item.to_owned(), kept.clone())]);
+        let keep = [FileBlob {
+            item_id: item.to_owned(),
+            blob: kept.clone(),
+            pinned: false,
+            visible_until: 100,
+        }];
         assert_eq!(store.sync_tags(&keep).await?, 1);
         assert_eq!(store.tagged_items().await?, vec![item.to_owned()]);
+        let hash = parse_hash(&kept.hash)?;
+        assert!(store.is_servable(&hash, 99));
+        assert!(!store.is_servable(&hash, 100), "not served once expired");
+        assert!(!store.is_servable(&parse_hash(&dropped.hash)?, 0));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while store.has(&dropped).await? {
             assert!(tokio::time::Instant::now() < deadline, "never collected");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(store.has(&kept).await?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn space_checks_keep_a_reserve() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let free = free_space(dir.path()).ok_or(CoreError::Invalid("statvfs".into()))?;
+        assert!(free > 0);
+        let mut store = BlobStore::memory(BLOB_GC_INTERVAL);
+        assert!(
+            store.check_space(u64::MAX).is_ok(),
+            "unknown free space never blocks"
+        );
+        store.dir = Some(dir.path().to_owned());
+        assert!(store.check_space(u64::MAX - MIN_FREE_SPACE).is_err());
         Ok(())
     }
 

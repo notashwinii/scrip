@@ -10,7 +10,8 @@
 //! so nothing a peer later writes to the CRDT can bring an item or its content back.
 //!
 //! A file item's content is only its name, MIME type and [`BlobRef`]; the bytes live in the blob
-//! store ([`crate::blobs`]), which keeps exactly the blobs [`Engine::retained_blobs`] names.
+//! store ([`crate::blobs`]), which keeps exactly the blobs [`Engine::retained_blobs`] names and
+//! serves only those of visible items (see [`Engine::file_blobs`]).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -41,6 +42,17 @@ pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// A retained file item's blob, for the blob store and its gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileBlob {
+    pub item_id: String,
+    pub blob: BlobRef,
+    pub pinned: bool,
+    /// When the item leaves the feed (`i64::MAX` while pinned). Its bytes are served only
+    /// before this, and kept for [`GC_GRACE_MS`] after it.
+    pub visible_until: i64,
 }
 
 pub struct Engine {
@@ -304,7 +316,19 @@ impl Engine {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<Item>> {
-        self.db.feed(now_ms, query, limit, offset)
+        self.db.feed(now_ms, query, None, limit, offset)
+    }
+
+    /// Like [`Engine::feed`], restricted to items of the given kinds (filtered in the query, so
+    /// e.g. the newest text item is found however many files are newer).
+    pub fn feed_kinds(
+        &self,
+        now_ms: i64,
+        query: Option<&str>,
+        kinds: &[ItemKind],
+        limit: u32,
+    ) -> Result<Vec<Item>> {
+        self.db.feed(now_ms, query, Some(kinds), limit, 0)
     }
 
     // ---- identity & membership -------------------------------------------------------
@@ -708,43 +732,62 @@ impl Engine {
 
     // ---- file blobs ------------------------------------------------------------------
 
-    /// Blob references of file items whose content this device retains (the same window
-    /// [`Engine::export_content`] serves: active, never purged, pinned or within expiry plus
-    /// [`GC_GRACE_MS`]), keyed by item id. These are exactly the blobs to keep and to serve;
-    /// everything else in the blob store is deleted.
-    pub fn retained_blobs(&self, now_ms: i64) -> Result<HashMap<String, BlobRef>> {
-        self.file_blobs(&self.live_items(now_ms, GC_GRACE_MS)?)
-    }
-
-    /// File items visible now whose content (and so blob reference) this device has: the blobs
-    /// it should hold. Newest first.
-    pub fn wanted_blobs(&self, now_ms: i64) -> Result<Vec<(String, BlobRef)>> {
-        let mut wanted: Vec<(String, BlobRef)> = self
-            .file_blobs(&self.live_items(now_ms, 0)?)?
-            .into_iter()
-            .collect();
-        // UUIDv7 ids sort by creation time.
-        wanted.sort_by(|a, b| b.0.cmp(&a.0));
-        Ok(wanted)
-    }
-
-    fn file_blobs(&self, items: &HashMap<String, ItemMeta>) -> Result<HashMap<String, BlobRef>> {
-        let mut out = HashMap::new();
-        for (id, meta) in items {
+    /// Every file item whose content this device retains (the window [`Engine::export_content`]
+    /// serves content in: active, never purged, pinned or within expiry plus [`GC_GRACE_MS`]),
+    /// with its blob and until when it is visible. Newest first.
+    pub fn file_blobs(&self, now_ms: i64) -> Result<Vec<FileBlob>> {
+        let first_seen = self.db.first_seen()?;
+        let mut out = Vec::new();
+        for (id, meta) in self.live_items(now_ms, GC_GRACE_MS)? {
             if meta.kind != ItemKind::File {
                 continue;
             }
-            let Some(rec) = self.db.content(id)? else {
+            let Some(rec) = self.db.content(&id)? else {
                 continue;
             };
-            if !rec.opens(id, &meta.content_commit) {
+            if !rec.opens(&id, &meta.content_commit) {
                 continue;
             }
-            if let Some(blob) = rec.content.blob {
-                out.insert(id.clone(), blob);
-            }
+            let Some(blob) = rec.content.blob else {
+                continue;
+            };
+            let visible_until = if meta.pinned {
+                i64::MAX
+            } else {
+                Self::clamped_expiry(&meta, &first_seen, now_ms)
+            };
+            out.push(FileBlob {
+                item_id: id,
+                blob,
+                pinned: meta.pinned,
+                visible_until,
+            });
         }
+        // UUIDv7 ids sort by creation time.
+        out.sort_by(|a, b| b.item_id.cmp(&a.item_id));
         Ok(out)
+    }
+
+    /// Blob references of file items whose content this device retains, keyed by item id:
+    /// exactly the blobs the blob store keeps (everything else in it is deleted). Includes the
+    /// grace period after expiry, so a late pin still saves the bytes.
+    pub fn retained_blobs(&self, now_ms: i64) -> Result<HashMap<String, BlobRef>> {
+        Ok(self
+            .file_blobs(now_ms)?
+            .into_iter()
+            .map(|f| (f.item_id, f.blob))
+            .collect())
+    }
+
+    /// File items visible now whose content (and so blob reference) this device has: the blobs
+    /// it should hold and may serve. Newest first.
+    pub fn wanted_blobs(&self, now_ms: i64) -> Result<Vec<(String, BlobRef)>> {
+        Ok(self
+            .file_blobs(now_ms)?
+            .into_iter()
+            .filter(|f| f.visible_until > now_ms)
+            .map(|f| (f.item_id, f.blob))
+            .collect())
     }
 
     /// Destroys content that is no longer retained (unpinned and expired past the grace period,

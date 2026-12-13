@@ -49,11 +49,14 @@ pub enum Request {
     Status,
     /// Adds a clip: a lone http(s) URL becomes a link, anything else text.
     Add { text: String },
-    /// The feed, newest first, optionally filtered by a search query.
+    /// The feed, newest first, optionally filtered by a search query and by kind (the filter
+    /// applies before the limit, so `limit: 1` finds the newest item of those kinds).
     List {
         limit: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kinds: Option<Vec<ItemKind>>,
     },
     /// One item, by full id or a unique suffix of it.
     Get { id: String },
@@ -92,6 +95,9 @@ pub enum Response {
     },
     Items {
         items: Vec<Item>,
+        /// Ids of listed file items whose bytes are not on this device yet.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        not_here: Vec<String>,
     },
     Pad {
         text: String,
@@ -306,8 +312,6 @@ impl Service {
             },
         )
         .await?;
-        // Catch up on anything a crash left between deleting content and dropping its bytes.
-        node.reconcile_blobs().await?;
         Ok(Self {
             engine,
             node,
@@ -342,12 +346,26 @@ impl Service {
                 self.changed.notify_one();
                 Ok(Response::Item { item })
             }
-            Request::List { limit, query } => {
-                let items = with_engine(&self.engine, move |e| {
-                    e.feed(now, query.as_deref(), limit, 0)
+            Request::List {
+                limit,
+                query,
+                kinds,
+            } => {
+                let items = with_engine(&self.engine, move |e| match kinds {
+                    Some(kinds) => e.feed_kinds(now, query.as_deref(), &kinds, limit),
+                    None => e.feed(now, query.as_deref(), limit, 0),
                 })
                 .await?;
-                Ok(Response::Items { items })
+                let mut not_here = Vec::new();
+                for item in &items {
+                    let blob = item.content.as_ref().and_then(|c| c.blob.as_ref());
+                    if let Some(blob) = blob
+                        && !self.node.blobs().has(blob).await?
+                    {
+                        not_here.push(item.id.clone());
+                    }
+                }
+                Ok(Response::Items { items, not_here })
             }
             Request::Get { id } => {
                 let id = self.resolve(&id).await?;
@@ -367,6 +385,10 @@ impl Service {
             Request::Pin { id, pinned } => {
                 let id = self.resolve(&id).await?;
                 with_engine(&self.engine, move |e| e.set_pinned(&id, pinned)).await?;
+                // Pinning changes how long the file is served and kept.
+                if let Err(e) = self.node.reconcile_blobs().await {
+                    tracing::warn!(error = %e, "updating the file store failed");
+                }
                 self.changed.notify_one();
                 Ok(Response::Done)
             }
@@ -485,7 +507,7 @@ impl Service {
                         node_id,
                         name,
                         error: None,
-                        received: r.content_received + r.burns_received + r.blobs_received,
+                        received: r.content_received + r.burns_received,
                         sent: r.content_sent,
                     },
                     Err(e) => SyncOutcome {
@@ -749,6 +771,7 @@ mod tests {
             Request::List {
                 limit: 5,
                 query: None,
+                kinds: Some(vec![ItemKind::Text, ItemKind::Link]),
             },
             Request::Pin {
                 id: "abcd".into(),
@@ -775,7 +798,8 @@ mod tests {
             parsed,
             Request::List {
                 limit: 3,
-                query: None
+                query: None,
+                kinds: None,
             }
         );
         assert!(serde_json::from_str::<Request>(r#"{"op":"drop_tables"}"#).is_err());

@@ -49,8 +49,15 @@ pub const MAX_REPLY: usize = 256 * 1024 * 1024;
 pub const MAX_BODY_FRAME: usize = 1024 * 1024;
 /// Bytes the client puts in each body frame.
 const BODY_CHUNK: usize = 256 * 1024;
-/// A client streaming a body may pause this long between frames.
+/// A client streaming a body may pause this long between frames, and a client reading a file
+/// may stall the daemon's writes this long.
 const BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Longest a whole file upload or download over the socket may take.
+const FILE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+/// After refusing an upload, the daemon reads and discards the rest of the body for at most
+/// this long (or this many bytes), so the client gets to read the refusal instead of a reset.
+const DRAIN_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+const DRAIN_BYTES: u64 = 2 * crate::files::MAX_FILE_SIZE;
 
 /// Messages from the server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,9 +182,27 @@ async fn handle_connection(service: &Service, stream: UnixStream) -> Result<()> 
     let Some(line) = first? else {
         return Ok(());
     };
+    let mut drain = false;
     let outcome = match serde_json::from_str::<Request>(&line) {
-        Ok(Request::AddFile { name }) => receive_file(service, &name, &mut reader).await,
-        Ok(Request::ReadFile { id }) => send_file_bytes(service, &id, &mut write).await?,
+        Ok(Request::AddFile { name }) => {
+            let added =
+                tokio::time::timeout(FILE_DEADLINE, receive_file(service, &name, &mut reader))
+                    .await
+                    .unwrap_or_else(|_| Err(CoreError::Invalid("the upload took too long".into())));
+            drain = added.is_err();
+            added
+        }
+        Ok(Request::ReadFile { id }) => {
+            // A client that hangs up (e.g. Ctrl-C on `grab`) cancels the request, including an
+            // on-demand download from another device.
+            let sending =
+                tokio::time::timeout(FILE_DEADLINE, send_file_bytes(service, &id, &mut write));
+            tokio::select! {
+                sent = sending => sent
+                    .map_err(|_| CoreError::Invalid("the download took too long".into()))??,
+                () = client_gone(&mut reader) => return Ok(()),
+            }
+        }
         Ok(request) => {
             let mut prompter = SocketPrompter {
                 reader: &mut reader,
@@ -199,7 +224,22 @@ async fn handle_connection(service: &Service, stream: UnixStream) -> Result<()> 
     };
     write.write_all(&encode_line(&reply)?).await?;
     write.shutdown().await?;
+    if drain {
+        // Closing with unread data would reset the connection and lose the reply.
+        let mut rest = (&mut reader).take(DRAIN_BYTES);
+        let _ = tokio::time::timeout(
+            DRAIN_TIME,
+            tokio::io::copy(&mut rest, &mut tokio::io::sink()),
+        )
+        .await;
+    }
     Ok(())
+}
+
+/// Resolves when the client closes its side (it sends nothing while waiting for a file).
+async fn client_gone<R: AsyncRead + Unpin>(reader: &mut R) {
+    let mut byte = [0u8; 1];
+    let _ = reader.read(&mut byte).await;
 }
 
 /// Streams a request body into a new file item.
@@ -281,7 +321,19 @@ async fn send_file_bytes(
         size: blob.size,
     };
     write.write_all(&encode_line(&header)?).await?;
-    let sent = tokio::io::copy(&mut reader.take(blob.size), write).await?;
+    let mut reader = reader.take(blob.size);
+    let mut buf = vec![0u8; BODY_CHUNK];
+    let mut sent = 0u64;
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        tokio::time::timeout(BODY_IDLE_TIMEOUT, write.write_all(&buf[..n]))
+            .await
+            .map_err(|_| CoreError::Invalid("the client stopped reading the file".into()))??;
+        sent += u64::try_from(n).unwrap_or(u64::MAX);
+    }
     if sent != blob.size {
         return Err(CoreError::Blob("the stored file is incomplete".into()));
     }
@@ -400,7 +452,16 @@ pub fn send_file(socket: &Path, name: &str, source: &mut dyn Read) -> Result<Res
         name: name.to_owned(),
     };
     writer.write_all(&encode_line(&request)?)?;
-    let sent = write_body(&mut writer, source);
+    let sent = match write_body(&mut writer, source) {
+        // The file could not be read here: end the body without a terminator (the daemon then
+        // discards what it got) and report the real cause at once.
+        Err(BodyError::Source(e)) => {
+            let _ = writer.shutdown(std::net::Shutdown::Write);
+            return Err(CoreError::Invalid(format!("reading the file failed: {e}")));
+        }
+        Err(BodyError::Socket(e)) => Err(e),
+        Ok(()) => Ok(()),
+    };
     // The daemon may have refused early (e.g. a file over the limit): its reply says why.
     let reply = read_replies(&mut reader, &mut writer, &mut NoClientPrompts, None);
     match (sent, reply) {
@@ -412,22 +473,33 @@ pub fn send_file(socket: &Path, name: &str, source: &mut dyn Read) -> Result<Res
     }
 }
 
+/// Why writing a body stopped.
+#[derive(Debug)]
+enum BodyError {
+    /// Reading the local source failed.
+    Source(std::io::Error),
+    /// Writing to the daemon failed.
+    Socket(CoreError),
+}
+
 /// Writes `source` as body frames, then the terminator.
-fn write_body(writer: &mut impl Write, source: &mut dyn Read) -> Result<()> {
+fn write_body(writer: &mut impl Write, source: &mut dyn Read) -> Result<(), BodyError> {
+    let socket = |e: std::io::Error| BodyError::Socket(e.into());
     let mut buf = vec![0u8; BODY_CHUNK];
     loop {
         let n = match source.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(BodyError::Source(e)),
         };
-        let len = u32::try_from(n).map_err(|_| CoreError::Invalid("chunk too large".into()))?;
-        writer.write_all(&len.to_be_bytes())?;
-        writer.write_all(&buf[..n])?;
+        let len = u32::try_from(n)
+            .map_err(|_| BodyError::Socket(CoreError::Invalid("chunk too large".into())))?;
+        writer.write_all(&len.to_be_bytes()).map_err(socket)?;
+        writer.write_all(&buf[..n]).map_err(socket)?;
     }
-    writer.write_all(&0u32.to_be_bytes())?;
-    writer.flush()?;
+    writer.write_all(&0u32.to_be_bytes()).map_err(socket)?;
+    writer.flush().map_err(socket)?;
     Ok(())
 }
 
@@ -545,7 +617,7 @@ mod tests {
     async fn bodies_round_trip_and_truncation_is_detected() -> Result<()> {
         let data: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
         let mut wire = Vec::new();
-        write_body(&mut wire, &mut &data[..])?;
+        write_body(&mut wire, &mut &data[..]).map_err(|e| CoreError::Invalid(format!("{e:?}")))?;
         let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
         pump_body(&mut &wire[..], tx).await;
         let mut back = Vec::new();
