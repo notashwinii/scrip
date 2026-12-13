@@ -28,7 +28,7 @@ export function Composer({ onAdd, onAddFiles }: ComposerProps) {
 
   return (
     <form
-      className="card flex items-end gap-1.5 px-3 py-2 transition-[border-color,box-shadow] duration-150 focus-within:border-line-strong focus-within:shadow-[0_0_0_3px_var(--link-soft)]"
+      className="card flex items-end gap-1.5 px-3 py-2 transition-[border-color,box-shadow] duration-150 focus-within:border-link focus-within:shadow-[0_0_0_3px_var(--link-soft)] has-[textarea:focus-visible]:outline-2 has-[textarea:focus-visible]:outline-offset-2 has-[textarea:focus-visible]:outline-link"
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
@@ -45,7 +45,15 @@ export function Composer({ onAdd, onAddFiles }: ComposerProps) {
         className="max-h-40 min-h-8 flex-1 resize-none border-0 bg-transparent py-1 text-[14px] leading-[1.45] text-ink placeholder:text-faint [field-sizing:content] focus:outline-none"
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+          const coarse =
+            typeof window.matchMedia === "function" &&
+            window.matchMedia("(pointer: coarse)").matches;
+          if (
+            e.key === "Enter" &&
+            !e.nativeEvent.isComposing &&
+            e.nativeEvent.keyCode !== 229 &&
+            ((!coarse && !e.shiftKey) || e.ctrlKey || e.metaKey)
+          ) {
             e.preventDefault();
             void submit();
           }

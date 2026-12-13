@@ -78,30 +78,36 @@ export function ItemCard({ item, nowMs, busy, ...actions }: ItemCardProps) {
       </div>
 
       <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[12px] text-muted">
-        <div className="flex min-w-0 items-center gap-1.5 truncate tabular-nums">
+        <div className="flex min-w-0 items-center gap-1.5 tabular-nums">
           {item.pinned && (
             <>
-              <span className="font-medium text-pin">Pinned</span>
+              <span className="shrink-0 font-medium text-pin">Pinned</span>
               <span aria-hidden="true">·</span>
             </>
           )}
-          {item.author !== "" && <span className="truncate">{item.author} ·</span>}
-          <time dateTime={isoTime(item.createdAtMs)}>{age(nowMs - item.createdAtMs)}</time>
+          {item.author !== "" && (
+            <>
+              <span className="min-w-0 truncate">{item.author}</span>
+              <span aria-hidden="true">·</span>
+            </>
+          )}
+          <time className="shrink-0" dateTime={isoTime(item.createdAtMs)}>
+            {age(nowMs - item.createdAtMs)}
+          </time>
           {!item.pinned && (
             <>
               <span aria-hidden="true">·</span>
-              <span>{expiresIn(item.expiresAtMs, nowMs)}</span>
+              <span className="shrink-0">{expiresIn(item.expiresAtMs, nowMs)}</span>
             </>
           )}
         </div>
 
-        <div className="card-actions flex shrink-0 flex-wrap items-center gap-0.5">
+        <div className="card-actions flex min-w-0 flex-wrap items-center gap-0.5">
           <PrimaryActions item={item} actions={actions} />
           <button
             type="button"
             className="btn-action"
             disabled={busy}
-            aria-pressed={item.pinned}
             onClick={() => actions.onPin(item, !item.pinned)}
           >
             {item.pinned ? "Unpin" : "Pin"}
@@ -189,7 +195,7 @@ function TextBody({ text }: { readonly text: string }) {
       {long && (
         <button
           type="button"
-          className="mt-1.5 text-[12px] font-medium text-link hover:underline"
+          className="mt-1.5 -my-1 py-1 text-[12px] font-medium text-link hover:underline"
           aria-expanded={open}
           onClick={() => setOpen(!open)}
         >

@@ -252,4 +252,15 @@ describe("ScripApp", () => {
     expect(await screen.findByText("Spool set for every device")).toBeInTheDocument();
     expect((await api.status()).spoolUrl).toBe("https://spool.example");
   });
+
+  it("adds files when the Add files button is activated", async () => {
+    const user = userEvent.setup();
+    const base = createMockApi();
+    const addFiles = vi.fn(async () => [await base.addText("dropped-from-picker")]);
+    render(<ScripApp api={{ ...base, addFiles }} pollMs={NO_POLL} />);
+    expect(await screen.findByText("No clips yet")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Add files" }));
+    expect(addFiles).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("File added")).toBeInTheDocument();
+  });
 });

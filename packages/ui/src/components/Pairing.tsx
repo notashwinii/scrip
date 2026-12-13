@@ -185,6 +185,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
               Join with an invite
             </button>
           )}
+          <div className="flex pt-1">{cancelButton}</div>
         </div>
       )}
 
@@ -217,7 +218,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
                 {cancelButton}
               </div>
               <p className="self-start text-[12px] text-muted" aria-live="polite">
-                Expires in 10 min · Waiting for device…
+                Scan or paste on the other device · single use, 10 min
               </p>
             </>
           )}
@@ -252,7 +253,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
               {step.error}
             </p>
           )}
-          <p className="text-[12px] text-muted">Requires an empty device.</p>
+          <p className="text-[12px] text-muted">This device must have no clips yet.</p>
           <div className="flex gap-2">
             <button type="submit" className="btn btn-primary">
               Join
@@ -280,11 +281,15 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
               ? "Continue only if the inviting device shows this exact code."
               : `${step.code.peerName || "A device"} wants to join. Approve only if it shows this exact code.`}
           </p>
-          <p
-            className="rounded-xl bg-surface-subtle py-3 text-center font-mono text-[32px] font-semibold tracking-[0.14em] tabular-nums text-ink"
-            aria-label={`Code ${step.code.code.split("").join(" ")}`}
-          >
-            {step.code.code}
+          <p className="rounded-xl bg-surface-subtle py-3 text-center font-mono text-[32px] font-semibold tracking-[0.14em] tabular-nums text-ink">
+            <span aria-hidden="true">{step.code.code}</span>
+            <span className="sr-only">
+              Code{" "}
+              {step.code.code
+                .replace(/[^0-9]/g, "")
+                .split("")
+                .join(" ")}
+            </span>
           </p>
           {step.code.native === true ? (
             <>

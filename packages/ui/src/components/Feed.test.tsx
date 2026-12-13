@@ -194,7 +194,7 @@ describe("ItemCard", () => {
     expect(screen.getByText(hostile)).toBeInTheDocument();
     expect(screen.getByText(evil)).toBeInTheDocument();
     expect(screen.getByText("<b>title</b>")).toBeInTheDocument();
-    expect(screen.getByText("<i>mallory</i> ·", { exact: false })).toBeInTheDocument();
+    expect(screen.getByText("<i>mallory</i>")).toBeInTheDocument();
     expect((window as unknown as Record<string, unknown>).__pwned).toBeUndefined();
   });
 });

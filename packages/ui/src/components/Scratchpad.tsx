@@ -323,7 +323,9 @@ export function Scratchpad({
       <div id={`${id}-body`} hidden={!open} className="px-3.5 pb-3">
         {changedElsewhere && (
           <div className="mb-2.5 flex flex-wrap items-center gap-2 rounded-lg bg-pin-soft px-3 py-2 text-[12.5px] text-ink">
-            <span className="flex-1">Changed on another device</span>
+            <span className="flex-1">
+              Changed on another device. Your edits are kept until you choose.
+            </span>
             <span className="flex gap-1.5">
               <button
                 type="button"

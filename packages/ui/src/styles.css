@@ -13,7 +13,7 @@
   --ink: #141413;
   --ink-inverted: #ffffff;
   --muted: #6b6b66;
-  --faint: #8a8a84;
+  --faint: #73736d;
   --line: rgba(20, 20, 19, 0.08);
   --line-strong: rgba(20, 20, 19, 0.16);
   --link: #2454c5;
@@ -21,6 +21,7 @@
   --pin: #9a5b00;
   --pin-soft: rgba(154, 91, 0, 0.1);
   --burn: #c23128;
+  --burn-fill: #c23128;
   --burn-soft: rgba(194, 49, 40, 0.09);
   --ok: #1a7f4e;
   --backdrop: rgba(20, 20, 19, 0.3);
@@ -48,7 +49,7 @@
     --ink: #efefec;
     --ink-inverted: #121211;
     --muted: #969690;
-    --faint: #6e6e69;
+    --faint: #82827c;
     --line: rgba(255, 255, 255, 0.08);
     --line-strong: rgba(255, 255, 255, 0.17);
     --link: #7aa2ff;
@@ -56,6 +57,7 @@
     --pin: #e8b04b;
     --pin-soft: rgba(232, 176, 75, 0.14);
     --burn: #f27c72;
+    --burn-fill: #b8322a;
     --burn-soft: rgba(242, 124, 114, 0.14);
     --ok: #4cc98a;
     --backdrop: rgba(0, 0, 0, 0.6);
@@ -81,6 +83,7 @@
   --color-pin: var(--pin);
   --color-pin-soft: var(--pin-soft);
   --color-burn: var(--burn);
+  --color-burn-fill: var(--burn-fill);
   --color-burn-soft: var(--burn-soft);
   --color-ok: var(--ok);
   --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui,
@@ -179,8 +182,8 @@
   }
 
   .btn-danger {
-    background: var(--burn);
-    border-color: var(--burn);
+    background: var(--burn-fill);
+    border-color: var(--burn-fill);
     color: #ffffff;
   }
 
@@ -275,105 +278,94 @@
       transform: translateY(10px) scale(0.96);
     }
   }
-}
 
-@media (hover: hover) and (pointer: fine) {
-  .btn:hover:not(:disabled) {
-    border-color: var(--line-strong);
-  }
+  @media (hover: hover) and (pointer: fine) {
+    .btn:hover:not(:disabled) {
+      border-color: var(--line-strong);
+    }
 
-  .btn-primary:hover:not(:disabled) {
-    border-color: var(--ink);
-    opacity: 0.88;
-  }
+    .btn-primary:hover:not(:disabled) {
+      border-color: var(--ink);
+      opacity: 0.88;
+    }
 
-  .btn-quiet:hover:not(:disabled) {
-    color: var(--ink);
-    border-color: transparent;
-    background: var(--surface-subtle);
-  }
+    .btn-quiet:hover:not(:disabled) {
+      color: var(--ink);
+      border-color: transparent;
+      background: var(--surface-subtle);
+    }
 
-  .btn-danger:hover:not(:disabled) {
-    border-color: var(--burn);
-    opacity: 0.9;
-  }
+    .btn-danger:hover:not(:disabled) {
+      border-color: var(--burn-fill);
+      opacity: 0.9;
+    }
 
-  .btn-action:hover:not(:disabled) {
-    color: var(--ink);
-    background: var(--surface-subtle);
-  }
+    .btn-action:hover:not(:disabled) {
+      color: var(--ink);
+      background: var(--surface-subtle);
+    }
 
-  .btn-action-danger:hover:not(:disabled) {
-    color: var(--burn);
-    background: var(--burn-soft);
-  }
-
-  .card-actions {
-    opacity: 0.65;
-    transition: opacity 150ms ease;
-  }
-
-  .card:hover .card-actions,
-  .card:focus-within .card-actions {
-    opacity: 1;
-  }
-}
-
-@media (pointer: coarse) {
-  .btn {
-    min-height: 2.5rem;
-  }
-
-  .btn-icon {
-    min-width: 2.5rem;
-    width: 2.5rem;
-    min-height: 2.5rem;
-  }
-
-  .btn-action {
-    min-height: 2.25rem;
-    padding: 0 0.625rem;
-  }
-
-  .card-actions {
-    margin-inline: -0.625rem;
-  }
-
-  .field-search {
-    min-height: 2.5rem;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .btn,
-  .btn-action,
-  .card-actions,
-  .field {
-    transition: none;
-  }
-
-  .btn:active:not(:disabled),
-  .btn-action:active:not(:disabled) {
-    transform: none;
-  }
-
-  .dialog-panel {
-    transition: opacity 150ms ease;
-    transform: none;
-
-    @starting-style {
-      opacity: 0;
-      transform: none;
+    .btn-action-danger:hover:not(:disabled) {
+      color: var(--burn);
+      background: var(--burn-soft);
     }
   }
 
-  .toast {
-    transition: opacity 200ms ease;
-    transform: none;
+  @media (pointer: coarse) {
+    .btn {
+      min-height: 2.5rem;
+    }
 
-    @starting-style {
-      opacity: 0;
+    .btn-icon {
+      min-width: 2.5rem;
+      width: 2.5rem;
+      min-height: 2.5rem;
+    }
+
+    .btn-action {
+      min-height: 2.25rem;
+      padding: 0 0.625rem;
+    }
+
+    .card-actions {
+      margin-inline: -0.625rem;
+    }
+
+    .field-search {
+      min-height: 2.5rem;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .btn,
+    .btn-action,
+    .field {
+      transition: none;
+    }
+
+    .btn:active:not(:disabled),
+    .btn-action:active:not(:disabled) {
       transform: none;
+    }
+
+    .dialog-panel {
+      transition: opacity 150ms ease;
+      transform: none;
+
+      @starting-style {
+        opacity: 0;
+        transform: none;
+      }
+    }
+
+    .toast {
+      transition: opacity 200ms ease;
+      transform: none;
+
+      @starting-style {
+        opacity: 0;
+        transform: none;
+      }
     }
   }
 }

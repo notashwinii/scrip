@@ -37,6 +37,9 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, State> {
           <h1 className="mb-2 text-[15px] font-semibold text-ink">
             This window ran into a problem
           </h1>
+          <p className="mb-3 text-[13px] text-muted">
+            Your clips are still saved. Reloading usually fixes this.
+          </p>
           <p className="mb-4 rounded-lg bg-surface-subtle px-3 py-2 font-mono text-[12px] break-words text-ink">
             {error.message || "Unknown error"}
           </p>

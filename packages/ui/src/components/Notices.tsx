@@ -51,8 +51,8 @@ export function NoticeStack({ notices }: { readonly notices: readonly Notice[] }
       {notices.map((n) => (
         <span
           key={n.id}
-          className={`toast block max-w-sm rounded-full px-4 py-2 text-[13px] font-medium ${
-            n.tone === "error" ? "bg-burn text-white" : "bg-ink text-ink-inverted"
+          className={`toast block max-w-sm rounded-xl px-4 py-2 text-[13px] font-medium ${
+            n.tone === "error" ? "bg-burn-fill text-white" : "bg-ink text-ink-inverted"
           }`}
         >
           {n.text}

@@ -205,6 +205,16 @@ describe("PairingDialog", () => {
     expect(screen.getByText(/already in a mesh/i)).toBeInTheDocument();
   });
 
+  it("can be cancelled from the first step without starting a session", async () => {
+    const user = userEvent.setup();
+    const m = manualApi();
+    const props = renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(props.onClose).toHaveBeenCalledTimes(1);
+    expect(m.api.invite).not.toHaveBeenCalled();
+    expect(m.api.join).not.toHaveBeenCalled();
+  });
+
   it("runs end to end against the mock", async () => {
     const user = userEvent.setup();
     const api = createMockApi();

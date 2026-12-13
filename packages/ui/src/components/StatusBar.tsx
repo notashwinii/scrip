@@ -46,7 +46,7 @@ export function StatusBar({
   return (
     <header className="sticky top-[var(--safe-top)] z-30 border-b border-line bg-canvas/90 backdrop-blur-md">
       <div className="mx-auto flex max-w-[640px] items-center gap-2 px-4 py-2.5">
-        <div className="flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           <h1 className="min-w-0 truncate text-[14px] font-semibold tracking-[-0.01em] text-ink">
             {status?.deviceName || "Scrip"}
           </h1>
@@ -80,16 +80,18 @@ export function StatusBar({
                     {others === 1 ? "1 other" : `${others} others`}
                   </span>
                   <span className="sm:hidden" aria-hidden="true">
-                    {others}
+                    {spoolError === undefined ? others : `${others}!`}
                   </span>
                 </>
               )}
             </button>
-          ) : null}
+          ) : (
+            <span className="shrink-0 text-[12px] text-muted">{meshLabel(status)}</span>
+          )}
         </div>
 
-        <div className="ml-auto -mr-2 flex min-w-0 flex-1 items-center justify-end gap-1">
-          <div className="relative min-w-[96px] max-w-[220px] flex-1">
+        <div className="-mr-2 flex shrink-0 items-center gap-1">
+          <div className="relative w-24 sm:w-52">
             <svg
               aria-hidden="true"
               viewBox="0 0 16 16"
