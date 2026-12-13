@@ -63,6 +63,9 @@ class ScripNativePlugin(private val activity: Activity) : Plugin(activity) {
         if (intent == null) return
         // Reopened from recents: the share was already taken when it first arrived.
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        // A share always names its type (the intent filters match on it); one without is not
+        // a share.
+        if (intent.type.isNullOrEmpty()) return
         val shared = when (intent.action) {
             Intent.ACTION_SEND -> listOfNotNull(
                 intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.let { Shared.Text(it.toString()) },
@@ -78,8 +81,11 @@ class ScripNativePlugin(private val activity: Activity) : Plugin(activity) {
             }
             else -> emptyList()
         }
-        // Never this app's own content (the Rust side checks too, with its own parser).
-        val received = shared.filterNot { it is Shared.Stream && isOwn(it.uri) }
+        // Only content handed over by another app: never a file:// path, never this app's own
+        // content (the Rust side checks both again, with its own parser).
+        val received = shared.filterNot {
+            it is Shared.Stream && (it.uri.scheme != "content" || isOwn(it.uri))
+        }
         if (received.isEmpty()) return
         synchronized(pending) { pending.addAll(received) }
         // Taken: the activity keeps this intent, and must not hand the share over twice.

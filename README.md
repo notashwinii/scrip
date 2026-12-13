@@ -381,8 +381,11 @@ ignored). An update must be signed with the same key as the installed app.
   confirmed in a system dialog), the spool, copying, opening links in the browser.
 - **Share to Scrip.** Scrip appears in the share sheet for text, links and files, one or many at
   a time. Text becomes a clip (a lone `http(s)` link becomes a link), text longer than 32 KiB a
-  file named `shared.txt`, and each file a file clip under its name. A toast says what was saved
-  ("Saved to Scrip", or why something was not). Files are read straight from the sharing app,
+  file named `shared.txt`, and each file a file clip under its name. Before anything is read
+  or saved, a system dialog lists what was shared (a preview of each text, each file's name and
+  size, the count and total) and asks **Save to Scrip** or **Cancel**: Android lets any app
+  send straight to Scrip without the share sheet, so nothing is added without you. A toast
+  then says what was saved ("Saved to Scrip", or why something was not). Files are read straight from the sharing app,
   up to 1 GiB each and 100 items per share. Scrip accepts only content handed over by another
   app: a share pointing at a file path, or at Scrip's own files, is refused.
 - **Add files** opens the system file picker. **Save** opens the system's "create document"

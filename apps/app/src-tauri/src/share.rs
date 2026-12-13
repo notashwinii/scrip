@@ -65,7 +65,12 @@ pub enum ShareAction {
     /// Text too long for a clip, kept as a text file.
     TextFile { name: String, text: String },
     /// Read the stream at `uri` into a file item called `name`.
-    File { uri: String, name: String },
+    File {
+        uri: String,
+        name: String,
+        /// What the provider claims (shown when asking; the limit is enforced while reading).
+        size: Option<u64>,
+    },
     /// Not saved, and why (shown to the person).
     Refuse(String),
 }
@@ -126,7 +131,7 @@ fn plan_one(entry: SharedEntry, own_package: &str) -> Option<ShareAction> {
                     format_size(MAX_FILE_SIZE)
                 )));
             }
-            Some(ShareAction::File { uri, name })
+            Some(ShareAction::File { uri, name, size })
         }
     }
 }
@@ -256,7 +261,7 @@ pub async fn route(
                 .add_stream(&name, FileSource::Bytes(text.into_bytes()))
                 .await
                 .map_err(|e| e.message),
-            ShareAction::File { uri, name } => {
+            ShareAction::File { uri, name, .. } => {
                 let opener = opener.clone();
                 let opened = tokio::task::spawn_blocking(move || opener.open(&uri)).await;
                 match opened {
@@ -279,6 +284,129 @@ pub async fn route(
         }
     }
     report
+}
+
+/// Most items listed one by one when asking; the rest are counted.
+pub const MAX_LISTED: usize = 10;
+/// Longest text preview shown when asking, in characters.
+pub const PREVIEW_CHARS: usize = 80;
+
+/// The question put to the person before anything shared is saved, listing exactly what
+/// [`confirm_and_route`] will save: a preview of each text (cleaned and cut short), each file's
+/// name and claimed size, the count and the total. `None` when nothing could be saved (only
+/// refusals), so there is nothing to ask.
+pub fn confirmation_text(actions: &[ShareAction]) -> Option<String> {
+    let mut lines = Vec::new();
+    let (mut count, mut total, mut unknown) = (0usize, 0u64, false);
+    for action in actions {
+        let line = match action {
+            ShareAction::Text(text) => {
+                total += text.len() as u64;
+                format!("• Text: “{}”", preview(text))
+            }
+            ShareAction::TextFile { name, text } => {
+                total += text.len() as u64;
+                format!(
+                    "• Text, as file {name} ({}): “{}”",
+                    format_size(text.len() as u64),
+                    preview(text)
+                )
+            }
+            ShareAction::File { name, size, .. } => {
+                let size = match size {
+                    Some(size) => {
+                        total += size;
+                        format_size(*size)
+                    }
+                    None => {
+                        unknown = true;
+                        "size unknown".to_owned()
+                    }
+                };
+                format!("• File: {} ({size})", preview(name))
+            }
+            ShareAction::Refuse(_) => continue,
+        };
+        count += 1;
+        if lines.len() < MAX_LISTED {
+            lines.push(line);
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    if count > MAX_LISTED {
+        lines.push(format!("…and {} more", count - MAX_LISTED));
+    }
+    let refused = actions
+        .iter()
+        .filter(|a| matches!(a, ShareAction::Refuse(_)))
+        .count();
+    let items = if count == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{count} items")
+    };
+    let mut text = format!(
+        "Another app shared this with Scrip. Save it? It will sync to every device in your \
+         mesh.\n\n{}\n\n{items}, {}{}",
+        lines.join("\n"),
+        format_size(total),
+        if unknown {
+            " plus files of unknown size"
+        } else {
+            ""
+        }
+    );
+    if refused > 0 {
+        text.push_str(&format!("\n{refused} other item(s) cannot be saved."));
+    }
+    Some(text)
+}
+
+/// One line of untrusted text, safe to show: controls, direction marks and invisible
+/// characters become spaces, runs of whitespace one space, and it is cut to
+/// [`PREVIEW_CHARS`] characters.
+pub fn preview(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| {
+            if crate::commands::is_deceptive(c) {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let words = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if words.chars().count() > PREVIEW_CHARS {
+        let cut: String = words.chars().take(PREVIEW_CHARS - 1).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        words
+    }
+}
+
+/// Asks the person (through `confirm`, a system dialog in the app that script in the window
+/// cannot answer) before saving anything shared. On "Save to Scrip" the planned actions are
+/// routed exactly as listed; on "Cancel" nothing is read or saved. Returns `None` when the
+/// person cancelled, else what was saved (refusals only: nothing is asked).
+pub async fn confirm_and_route<F, Fut>(
+    scrip: &Scrip,
+    actions: Vec<ShareAction>,
+    opener: Arc<dyn StreamOpener>,
+    confirm: F,
+) -> Option<ShareReport>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    if let Some(question) = confirmation_text(&actions)
+        && !confirm(question).await
+    {
+        return None;
+    }
+    Some(route(scrip, actions, opener).await)
 }
 
 #[cfg(test)]
@@ -434,16 +562,65 @@ mod tests {
             actions[1],
             ShareAction::File {
                 uri: "content://p/2".into(),
-                name: "ok.iso".into()
+                name: "ok.iso".into(),
+                size: Some(MAX_FILE_SIZE)
             }
         );
         assert_eq!(
             actions[2],
             ShareAction::File {
                 uri: "content://p/3".into(),
-                name: "unknown.bin".into()
+                name: "unknown.bin".into(),
+                size: None
             }
         );
+    }
+
+    #[test]
+    fn the_question_lists_exactly_what_will_be_saved() -> Result<(), &'static str> {
+        let actions = plan(
+            vec![
+                SharedEntry::Text {
+                    text: "line one\nline\u{202E} two\u{1b}[2J".into(),
+                },
+                stream("content://p/1", Some("IMG_1.jpg"), Some(2048), None),
+                stream("content://p/2", Some("clip"), None, Some("video/mp4")),
+                stream("file:///etc/passwd", Some("passwd"), None, None),
+            ],
+            OWN,
+        );
+        let text = confirmation_text(&actions).ok_or("nothing to ask")?;
+        assert!(text.contains("• Text: “line one line two [2J”"), "{text}");
+        assert!(text.contains("• File: IMG_1.jpg (2.0 KiB)"), "{text}");
+        assert!(text.contains("• File: clip.mp4 (size unknown)"), "{text}");
+        assert!(
+            text.contains("3 items, 2.0 KiB plus files of unknown size"),
+            "{text}"
+        );
+        assert!(text.contains("1 other item(s) cannot be saved"), "{text}");
+        assert!(!text.contains("passwd"), "{text}");
+        assert!(!text.chars().any(|c| c == '\u{202E}' || c == '\u{1b}'));
+        // Only refusals: nothing to ask.
+        let refused = plan(vec![stream("file:///x", None, None, None)], OWN);
+        assert_eq!(confirmation_text(&refused), None);
+        Ok(())
+    }
+
+    #[test]
+    fn long_shares_are_summarised() -> Result<(), &'static str> {
+        let entries = (0..MAX_LISTED + 5)
+            .map(|i| SharedEntry::Text {
+                text: format!("clip {i} {}", "word ".repeat(40)),
+            })
+            .collect();
+        let text = confirmation_text(&plan(entries, OWN)).ok_or("nothing to ask")?;
+        assert_eq!(text.matches("• Text").count(), MAX_LISTED);
+        assert!(text.contains("…and 5 more"), "{text}");
+        assert!(text.contains(&format!("{} items", MAX_LISTED + 5)));
+        let long = preview(&"é".repeat(500));
+        assert_eq!(long.chars().count(), PREVIEW_CHARS);
+        assert!(long.ends_with('…'));
+        Ok(())
     }
 
     #[test]

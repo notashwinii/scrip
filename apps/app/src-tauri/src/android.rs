@@ -8,8 +8,12 @@
 //!   background (`WindowEvent::Suspended`).
 //! - **Share to Scrip:** the activity's intent filters take `ACTION_SEND` and
 //!   `ACTION_SEND_MULTIPLE`; the Kotlin plugin `ScripNativePlugin` (in `gen/android`) queues
-//!   what arrives, and this side takes it at start and on every resume, routes it through
-//!   [`crate::share`], and shows the outcome as a toast.
+//!   what arrives (in memory only), and this side takes it at start and on every resume, plans
+//!   it through [`crate::share`], asks the person in a system dialog listing exactly what will
+//!   be saved, and only then reads and saves it, showing the outcome as a toast. Android lets
+//!   any app start an exported activity with an explicit intent (there is no way to require
+//!   the system chooser), so this confirmation is what keeps another app from adding items,
+//!   or making Scrip read the content URIs it hands over, without the person.
 //! - **Files:** the system picker and "create document" dialog hand over `content://` URIs,
 //!   read and written through descriptors from the content resolver (the fs plugin, used from
 //!   Rust only; the window cannot reach it).
@@ -109,8 +113,18 @@ async fn take_shares(app: AppHandle) {
     }
     let actions = share::plan(entries, &app.config().identifier);
     let scrip = app.state::<Scrip>();
-    let report = share::route(&scrip, actions, Arc::new(ContentOpener(app.clone()))).await;
-    if let Some(text) = report.summary() {
+    // The share activity is exported, so any app can send to it directly, without the system
+    // chooser: nothing is read or saved until the person confirms in a system dialog, which
+    // script in the window cannot answer.
+    let ask = |question: String| {
+        crate::handlers::ask_native(&app, "Save to Scrip?", question, "Save to Scrip", "Cancel")
+    };
+    let opener = Arc::new(ContentOpener(app.clone()));
+    let text = match share::confirm_and_route(&scrip, actions, opener, ask).await {
+        Some(report) => report.summary(),
+        None => Some("Nothing saved".to_owned()),
+    };
+    if let Some(text) = text {
         native.toast(text).await;
     }
 }

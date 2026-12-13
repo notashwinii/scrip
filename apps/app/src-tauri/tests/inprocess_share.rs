@@ -186,6 +186,111 @@ async fn shared_text_links_and_files_arrive_as_items() -> TestResult {
     Ok(())
 }
 
+/// Counts every stream opened, so a test can show nothing was read.
+struct Counting(TempProvider, Arc<std::sync::atomic::AtomicUsize>);
+
+impl StreamOpener for Counting {
+    fn open(&self, uri: &str) -> std::io::Result<std::fs::File> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.open(uri)
+    }
+}
+
+fn shared_note_and_file(dir: &Path) -> std::io::Result<(Vec<SharedEntry>, TempProvider)> {
+    let path = dir.join("doc");
+    std::fs::write(&path, b"%PDF-1.7 not really")?;
+    let entries = vec![
+        SharedEntry::Text {
+            text: "a note from another app".into(),
+        },
+        SharedEntry::Stream {
+            uri: "content://com.example.files/doc/1".into(),
+            name: Some("report.pdf".into()),
+            size: Some(19),
+            mime: Some("application/pdf".into()),
+        },
+        SharedEntry::Stream {
+            uri: "file:///data/data/com.ashwini.scrip/files/scrip/meta".into(),
+            name: Some("meta".into()),
+            size: None,
+            mime: None,
+        },
+    ];
+    let provider = TempProvider(HashMap::from([(
+        "content://com.example.files/doc/1".to_owned(),
+        path,
+    )]));
+    Ok((entries, provider))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_share_reads_and_saves_nothing() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (scrip, _service) = phone(&dir.path().join("app"), "phone").await?;
+    let (entries, provider) = shared_note_and_file(dir.path())?;
+    let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked = Arc::new(std::sync::Mutex::new(None::<String>));
+    let report = share::confirm_and_route(
+        &scrip,
+        share::plan(entries, OWN),
+        Arc::new(Counting(provider, opened.clone())),
+        |question| {
+            let asked = asked.clone();
+            async move {
+                *asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(question);
+                false
+            }
+        },
+    )
+    .await;
+    assert!(report.is_none());
+    assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(scrip.feed(None, None).await?.is_empty());
+    let asked = asked.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let asked = asked.ok_or("the person was not asked")?;
+    assert!(asked.contains("a note from another app"), "{asked}");
+    assert!(asked.contains("report.pdf"), "{asked}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_share_saves_exactly_what_was_listed() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (scrip, _service) = phone(&dir.path().join("app"), "phone").await?;
+    let (entries, provider) = shared_note_and_file(dir.path())?;
+    let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let report = share::confirm_and_route(
+        &scrip,
+        share::plan(entries, OWN),
+        Arc::new(Counting(provider, opened.clone())),
+        |question| async move {
+            assert!(question.contains("2 items"), "{question}");
+            assert!(
+                question.contains("1 other item(s) cannot be saved"),
+                "{question}"
+            );
+            true
+        },
+    )
+    .await
+    .ok_or("cancelled")?;
+    assert_eq!(report.saved.len(), 2);
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    // Only the listed file was read.
+    assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let feed = scrip.feed(None, None).await?;
+    assert_eq!(feed.len(), 2);
+    assert!(
+        feed.iter()
+            .any(|i| i.text.as_deref() == Some("a note from another app"))
+    );
+    assert!(
+        feed.iter()
+            .any(|i| i.file.as_ref().is_some_and(|f| f.name == "report.pdf"))
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_service_that_cannot_start_reports_why() -> TestResult {
     let dir = tempfile::tempdir()?;

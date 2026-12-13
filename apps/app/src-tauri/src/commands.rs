@@ -315,7 +315,7 @@ pub struct SpoolChoice {
 
 /// Whether `c` could hide or reorder what a confirmation shows: control characters (which URL
 /// parsing silently drops), direction marks and overrides, and invisible format characters.
-fn is_deceptive(c: char) -> bool {
+pub(crate) fn is_deceptive(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
