@@ -447,11 +447,71 @@ fn connect(socket: &Path) -> Result<std::os::unix::net::UnixStream> {
 
 /// Sends one request over a blocking connection and returns its response.
 pub fn call(socket: &Path, request: &Request, prompts: &mut dyn ClientPrompts) -> Result<Response> {
+    call_cancellable(socket, request, prompts, &Cancel::default())
+}
+
+/// Lets another thread abandon a blocking [`call_cancellable`], e.g. when the person closes an
+/// invite. The connection is shut down, which the daemon sees as the client leaving: a waiting
+/// invite is withdrawn and a join stops.
+#[derive(Debug, Default)]
+pub struct Cancel {
+    cancelled: std::sync::atomic::AtomicBool,
+    stream: std::sync::Mutex<Option<std::os::unix::net::UnixStream>>,
+}
+
+impl Cancel {
+    /// Abandons the call using this handle (now, or as soon as it connects).
+    pub fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let stream = self.stream.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(stream) = stream {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Keeps a handle on the connection; shuts it down at once if already cancelled.
+    fn track(&self, stream: &std::os::unix::net::UnixStream) -> Result<()> {
+        let mut slot = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return Err(cancelled());
+        }
+        *slot = Some(stream.try_clone()?);
+        Ok(())
+    }
+}
+
+fn cancelled() -> CoreError {
+    CoreError::Invalid("cancelled".into())
+}
+
+/// [`call`], abandoned when `cancel` is triggered (the call then fails with "cancelled").
+pub fn call_cancellable(
+    socket: &Path,
+    request: &Request,
+    prompts: &mut dyn ClientPrompts,
+    cancel: &Cancel,
+) -> Result<Response> {
+    if cancel.is_cancelled() {
+        return Err(cancelled());
+    }
     let stream = connect(socket)?;
+    cancel.track(&stream)?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
-    writer.write_all(&encode_line(request)?)?;
-    read_replies(&mut reader, &mut writer, prompts, None)
+    let result = writer
+        .write_all(&encode_line(request)?)
+        .map_err(CoreError::from)
+        .and_then(|()| read_replies(&mut reader, &mut writer, prompts, None));
+    match result {
+        Err(_) if cancel.is_cancelled() => Err(cancelled()),
+        other => other,
+    }
 }
 
 /// Adds a file item named `name` whose bytes are read from `source` and streamed to the daemon.
@@ -651,6 +711,38 @@ mod tests {
         let mut hostile = u32::MAX.to_be_bytes().to_vec();
         hostile.extend_from_slice(b"xx");
         assert!(read_frame(&mut &hostile[..]).await.is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_cancelled_call_returns_and_hangs_up() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scrip.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path)?;
+        let cancel = Arc::new(Cancel::default());
+        let caller = std::thread::spawn({
+            let (path, cancel) = (path.clone(), cancel.clone());
+            move || call_cancellable(&path, &Request::Invite, &mut NoClientPrompts, &cancel)
+        });
+        // A daemon that reads the request and then never answers.
+        let (server, _) = listener.accept()?;
+        let mut line = String::new();
+        BufReader::new(server.try_clone()?).read_line(&mut line)?;
+        assert!(line.contains("invite"));
+        cancel.cancel();
+        let result = caller
+            .join()
+            .map_err(|_| CoreError::Invalid("caller panicked".into()))?;
+        assert!(matches!(result, Err(CoreError::Invalid(m)) if m == "cancelled"));
+        // The daemon sees the client leave.
+        let mut rest = Vec::new();
+        assert_eq!((&server).read_to_end(&mut rest)?, 0);
+
+        // A handle cancelled up front never connects.
+        let early = Cancel::default();
+        early.cancel();
+        let result = call_cancellable(&path, &Request::Status, &mut NoClientPrompts, &early);
+        assert!(matches!(result, Err(CoreError::Invalid(m)) if m == "cancelled"));
         Ok(())
     }
 
