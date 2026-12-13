@@ -65,7 +65,7 @@ pub const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 /// Whole pairing exchange, including the time a person takes to compare codes and approve.
 pub const PAIR_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long a person has to approve a pairing request.
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(150);
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(150);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// How long to try reaching a member before giving up on this round (it is probably offline).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -466,6 +466,13 @@ impl MeshNode {
         })
         .await
         .map_err(|_| CoreError::Net("sync timed out".into()))?
+    }
+
+    /// Withdraws every outstanding invite: a joiner presenting one is refused from now on.
+    pub fn revoke_invites(&self) {
+        if let Ok(mut invites) = self.invites.lock() {
+            invites.clear();
+        }
     }
 
     /// Syncs with the member whose hex node id is `node_id`, dialling it by id: its addresses

@@ -162,7 +162,7 @@ fn two_devices_pair_share_burn_and_edit_the_pad() -> TestResult {
     assert!(devices.contains("laptop  (this device)") && devices.contains("phone"));
 
     // A clip and a link from the phone, piped in and passed as arguments.
-    let added = scrip_with_input(&phone, &["add"], "from the phone\n")?;
+    let added = scrip_with_input(&phone, &["add"], "from the phone")?;
     assert!(added.status.success());
     scrip(&phone, &["add", "https://example.com/page"])?;
     assert!(scrip(&phone, &["sync"])?.contains("laptop: synced"));
@@ -233,5 +233,61 @@ fn the_daemon_is_private_and_sole_owner_of_its_data() -> TestResult {
     assert!(!empty.status.success());
     assert!(scrip(&d, &["get", "zz"]).is_err());
     assert!(scrip(&d, &["join", "scrip://pair/garbage"]).is_err());
+    Ok(())
+}
+
+/// An invite works only while its `scrip invite` runs: once cancelled, it admits nobody.
+#[test]
+fn a_cancelled_invite_cannot_be_used_later() -> TestResult {
+    let laptop = daemon("laptop")?;
+    let phone = daemon("phone")?;
+    let mut invite = scrip_cmd(&laptop, &["invite"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut stdout = BufReader::new(invite.stdout.take().ok_or("no stdout")?);
+    let mut ticket = String::new();
+    stdout.read_line(&mut ticket)?;
+    // The person gives up (Ctrl-C).
+    invite.kill()?;
+    invite.wait()?;
+    std::thread::sleep(Duration::from_millis(300));
+
+    let join = scrip_with_input(&phone, &["join", ticket.trim()], "y\n")?;
+    assert!(!join.status.success());
+    assert!(scrip(&phone, &["status"])?.contains("not paired yet"));
+    assert!(!scrip(&laptop, &["devices"])?.contains("phone"));
+    Ok(())
+}
+
+#[test]
+fn clips_round_trip_exactly_and_print_safely() -> TestResult {
+    let d = daemon("solo")?;
+    // Piped input is stored as given, trailing newline included, and piped back unchanged.
+    let added = scrip_with_input(&d, &["add"], "line one\nline two\n")?;
+    assert!(added.status.success());
+    assert_eq!(scrip(&d, &["paste"])?, "line one\nline two\n");
+
+    // Escape sequences from a clip never reach the terminal through `list`.
+    scrip(&d, &["add", "innocent\u{1b}]0;owned\u{7}\u{1b}[2J"])?;
+    let listed = scrip(&d, &["list"])?;
+    assert!(
+        !listed.contains('\u{1b}') && !listed.contains('\u{7}'),
+        "{listed:?}"
+    );
+
+    // A page of large clips still fits in one reply.
+    let big = "\"quoted\"\n".repeat(3000);
+    for _ in 0..30 {
+        let out = scrip_with_input(&d, &["add"], &big)?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let list = scrip_json(&d, &["list", "-n", "50"])?;
+    assert_eq!(list["items"].as_array().map(Vec::len), Some(32));
     Ok(())
 }

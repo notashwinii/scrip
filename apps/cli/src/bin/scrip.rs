@@ -4,7 +4,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use scrip_cli::{content_text, feed_line, short_id, sync_line};
+use scrip_cli::{content_text, feed_line, short_id, sync_line, terminal_safe};
 use scrip_core::service::ipc::{self, ClientPrompts};
 use scrip_core::service::{Request, Response};
 use scrip_core::{CoreError, Result, now_ms};
@@ -115,7 +115,10 @@ fn run(cli: Cli) -> Result<()> {
             ticket: ticket.clone(),
         },
     };
-    let response = ipc::call(&socket, &request, &mut Terminal)?;
+    let mut terminal = Terminal {
+        joining: matches!(cli.command, Command::Join { .. }),
+    };
+    let response = ipc::call(&socket, &request, &mut terminal)?;
     if cli.json {
         let json = serde_json::to_string_pretty(&response)
             .map_err(|e| CoreError::Invalid(e.to_string()))?;
@@ -132,7 +135,12 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
             let item = items
                 .first()
                 .ok_or_else(|| CoreError::Invalid("no clips yet".into()))?;
-            write_content(&mut out, &content_text(item).unwrap_or_default())?;
+            let text = content_text(item).ok_or_else(|| {
+                CoreError::Invalid(
+                    "the newest clip's content is not here yet; run `scrip sync`".into(),
+                )
+            })?;
+            write_content(&mut out, &text)?;
         }
         (Command::Get { .. }, Response::Item { item }) => {
             let text = content_text(&item).ok_or_else(|| {
@@ -154,7 +162,8 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
         (_, Response::Devices { devices }) => {
             for d in devices {
                 let me = if d.this_device { "  (this device)" } else { "" };
-                writeln!(out, "{}  {}{me}", short_id(&d.node_id), d.name)?;
+                let name = terminal_safe(&d.name, false);
+                writeln!(out, "{}  {name}{me}", short_id(&d.node_id))?;
             }
         }
         (_, Response::Synced { results }) => {
@@ -166,7 +175,8 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
             }
         }
         (_, Response::Status(s)) => {
-            writeln!(out, "device   {} ({})", s.name, short_id(&s.node_id))?;
+            let name = terminal_safe(&s.name, false);
+            writeln!(out, "device   {name} ({})", short_id(&s.node_id))?;
             writeln!(out, "node id  {}", s.node_id)?;
             let mesh = if s.paired {
                 format!("paired, {} devices", s.devices)
@@ -177,7 +187,8 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
             writeln!(out, "clips    {}", s.items)?;
         }
         (_, Response::Approved { peer_name, .. }) => {
-            writeln!(out, "approved {peer_name}; it is joining and syncing now")?;
+            let name = terminal_safe(&peer_name, false);
+            writeln!(out, "approved {name}; it is joining and syncing now")?;
         }
         (_, Response::Joined { .. }) => writeln!(out, "joined the mesh and synced")?,
         (_, Response::Done) => {}
@@ -185,10 +196,15 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
     Ok(())
 }
 
-/// Writes content as-is, adding a final newline only on a terminal (pipes get exact bytes).
+/// Writes content exactly when piped. On a terminal, controls that could rewrite the screen are
+/// neutralised (clips come from other devices) and a final newline is added.
 fn write_content(out: &mut impl Write, text: &str) -> Result<()> {
-    out.write_all(text.as_bytes())?;
-    if std::io::stdout().is_terminal() && !text.ends_with('\n') {
+    if !std::io::stdout().is_terminal() {
+        out.write_all(text.as_bytes())?;
+        return Ok(());
+    }
+    out.write_all(terminal_safe(text, true).as_bytes())?;
+    if !text.ends_with('\n') {
         out.write_all(b"\n")?;
     }
     Ok(())
@@ -206,21 +222,22 @@ fn args_or_stdin(args: &[String]) -> Result<String> {
     Ok(args.join(" "))
 }
 
+/// Reads standard input exactly as given, refusing more than one request can carry.
 fn read_stdin() -> Result<String> {
     let mut text = String::new();
-    std::io::stdin().read_to_string(&mut text)?;
-    // A single trailing newline is how shells end input, not part of the clip.
-    if text.ends_with('\n') {
-        text.pop();
-        if text.ends_with('\r') {
-            text.pop();
-        }
+    let limit = u64::try_from(ipc::MAX_LINE).unwrap_or(u64::MAX);
+    std::io::stdin().take(limit + 1).read_to_string(&mut text)?;
+    if text.len() > ipc::MAX_LINE {
+        return Err(CoreError::Invalid("input is too large for one clip".into()));
     }
     Ok(text)
 }
 
 /// Shows invites and asks pairing questions on the terminal.
-struct Terminal;
+struct Terminal {
+    /// This device is the one joining (it confirms first, before connecting).
+    joining: bool,
+}
 
 impl ClientPrompts for Terminal {
     fn ticket(&mut self, ticket: &str) {
@@ -235,12 +252,21 @@ impl ClientPrompts for Terminal {
         let who = if peer_name.is_empty() {
             short_id(peer_id).to_owned()
         } else {
-            format!("{peer_name} ({})", short_id(peer_id))
+            format!(
+                "{} ({})",
+                terminal_safe(peer_name, false),
+                short_id(peer_id)
+            )
         };
         eprintln!();
         eprintln!("Pairing with {who}");
-        eprintln!("Code: {code}");
-        eprint!("Does the other device show exactly this code? [y/N] ");
+        eprintln!("Code: {}", terminal_safe(code, false));
+        if self.joining {
+            eprintln!("The inviting device will show a code too; it must be this one.");
+            eprint!("Continue? [y/N] ");
+        } else {
+            eprint!("Does the joining device show exactly this code? [y/N] ");
+        }
         let _ = std::io::stderr().flush();
         let mut answer = String::new();
         if std::io::stdin().read_line(&mut answer).is_err() {

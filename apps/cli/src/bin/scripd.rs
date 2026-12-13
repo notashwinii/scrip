@@ -80,12 +80,18 @@ async fn run(args: Args) -> Result<()> {
         "scripd ready"
     );
 
-    let server = tokio::spawn(ipc::serve(service.clone(), listener));
-    let syncer = tokio::spawn(sync_loop(
+    let mut server = tokio::spawn(ipc::serve(service.clone(), listener));
+    let mut syncer = tokio::spawn(sync_loop(
         service.clone(),
         Duration::from_secs(args.sync_interval.max(5)),
     ));
-    shutdown_signal().await;
+    // Either task ending means the daemon can no longer do its job: exit with an error so a
+    // supervisor restarts it, rather than running on half-dead.
+    let failed = tokio::select! {
+        () = shutdown_signal() => None,
+        _ = &mut server => Some("the CLI socket server stopped"),
+        _ = &mut syncer => Some("the sync loop stopped"),
+    };
     tracing::info!("shutting down");
     server.abort();
     syncer.abort();
@@ -100,7 +106,10 @@ async fn run(args: Args) -> Result<()> {
     if let Ok(service) = Arc::try_unwrap(service) {
         service.shutdown().await?;
     }
-    Ok(())
+    match failed {
+        Some(why) => Err(CoreError::Invalid(why.into())),
+        None => Ok(()),
+    }
 }
 
 /// Syncs with every device on a timer, and soon after each local change.

@@ -21,10 +21,12 @@ use tokio::net::{UnixListener, UnixStream};
 
 use super::{Prompter, Request, Response, Service};
 use crate::error::{CoreError, Result};
-use crate::net::PairingPrompt;
+use crate::net::{APPROVAL_TIMEOUT, PairingPrompt};
 
-/// Longest line either side accepts (a request carries at most one clip of inline text).
+/// Longest line the server accepts (a request carries at most one clip of inline text).
 pub const MAX_LINE: usize = 1024 * 1024;
+/// Longest reply line the client accepts (a feed page holds many clips, JSON-escaped).
+pub const MAX_REPLY: usize = 256 * 1024 * 1024;
 
 /// Messages from the server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,11 +95,19 @@ pub fn bind(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// Serves `service` until the listener fails. Each connection runs one request.
-pub async fn serve(service: Arc<Service>, listener: UnixListener) -> Result<()> {
+/// Serves `service` forever. Each connection runs one request.
+pub async fn serve(service: Arc<Service>, listener: UnixListener) {
     let uid = rustix::process::geteuid().as_raw();
     loop {
-        let (stream, _) = listener.accept().await?;
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            // Transient (e.g. out of file descriptors): back off and keep serving.
+            Err(e) => {
+                tracing::warn!(error = %e, "accepting a client failed");
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                continue;
+            }
+        };
         // Only the daemon's own user may drive it.
         if !stream.peer_cred().is_ok_and(|c| c.uid() == uid) {
             continue;
@@ -181,12 +191,37 @@ impl<R: tokio::io::AsyncBufRead + Unpin + Send> Prompter for SocketPrompter<'_, 
         if self.writer.write_all(&line).await.is_err() {
             return false;
         }
-        // Anything but an explicit approval (a hang-up, garbage) declines.
-        match read_line(self.reader).await {
-            Ok(Some(line)) => serde_json::from_str::<Answer>(&line).is_ok_and(|a| a.approve),
+        // Anything but an explicit approval in time (a hang-up, garbage, silence) declines.
+        match tokio::time::timeout(APPROVAL_TIMEOUT, read_line(self.reader)).await {
+            Ok(Ok(Some(line))) => serde_json::from_str::<Answer>(&line).is_ok_and(|a| a.approve),
             _ => false,
         }
     }
+
+    async fn closed(&mut self) {
+        // The client sends nothing between its request and a prompt, so any read completing
+        // (end of stream, or unexpected bytes) means it is gone.
+        let mut byte = [0u8; 1];
+        let _ = self.reader.read(&mut byte).await;
+    }
+}
+
+/// Refuses a socket served by another user (a planted socket in a shared directory would
+/// otherwise receive every clip sent to it).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn check_server_owner(stream: &std::os::unix::net::UnixStream) -> Result<()> {
+    let cred = rustix::net::sockopt::socket_peercred(stream).map_err(std::io::Error::from)?;
+    if cred.uid != rustix::process::geteuid() {
+        return Err(CoreError::Invalid(
+            "the scrip socket belongs to another user; refusing to use it".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn check_server_owner(_stream: &std::os::unix::net::UnixStream) -> Result<()> {
+    Ok(())
 }
 
 /// What the client shows the person while a request runs.
@@ -204,17 +239,18 @@ pub fn call(socket: &Path, request: &Request, prompts: &mut dyn ClientPrompts) -
             socket.display()
         ))
     })?;
+    check_server_owner(&stream)?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     writer.write_all(&encode_line(request)?)?;
     loop {
         let mut line = String::new();
-        let limit = u64::try_from(MAX_LINE + 1).unwrap_or(u64::MAX);
+        let limit = u64::try_from(MAX_REPLY + 1).unwrap_or(u64::MAX);
         let n = std::io::Read::take(&mut reader, limit).read_line(&mut line)?;
         if n == 0 {
             return Err(CoreError::Invalid("scripd closed the connection".into()));
         }
-        if line.len() > MAX_LINE {
+        if line.len() > MAX_REPLY {
             return Err(CoreError::Invalid("reply too long".into()));
         }
         match serde_json::from_str::<ServerMessage>(&line).map_err(json)? {

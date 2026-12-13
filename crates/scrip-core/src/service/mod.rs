@@ -129,6 +129,9 @@ pub trait Prompter: Send {
     fn ticket(&mut self, ticket: &str) -> impl Future<Output = Result<()>> + Send;
     /// Asks whether the other device shows the same code; `true` only on explicit approval.
     fn confirm(&mut self, prompt: &PairingPrompt) -> impl Future<Output = bool> + Send;
+    /// Resolves once the person has gone (e.g. the CLI was interrupted); pending forever if
+    /// that cannot be observed.
+    fn closed(&mut self) -> impl Future<Output = ()> + Send;
 }
 
 /// A prompter for requests that never pair: shows nothing and approves nothing.
@@ -141,6 +144,10 @@ impl Prompter for NoPrompts {
 
     async fn confirm(&mut self, _prompt: &PairingPrompt) -> bool {
         false
+    }
+
+    async fn closed(&mut self) {
+        std::future::pending::<()>().await;
     }
 }
 
@@ -171,11 +178,14 @@ impl Approver {
         (id, rx)
     }
 
-    fn close(&self, id: u64) {
+    /// Ends session `id`; `false` if a newer session had already replaced it.
+    fn close(&self, id: u64) -> bool {
         let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         if session.as_ref().is_some_and(|(open, _)| *open == id) {
             *session = None;
+            return true;
         }
+        false
     }
 
     fn current(&self) -> Option<mpsc::Sender<Ask>> {
@@ -187,12 +197,20 @@ impl Approver {
     }
 }
 
-/// Closes an invite session however its request ends.
-struct SessionGuard<'a>(&'a Approver, u64);
+/// Closes an invite session, and withdraws its invite, however its request ends.
+struct SessionGuard<'a> {
+    approver: &'a Approver,
+    node: &'a MeshNode,
+    session: u64,
+    /// Set once a joiner is approved: it still has to redeem the invite, which also uses it up.
+    approved: bool,
+}
 
 impl Drop for SessionGuard<'_> {
     fn drop(&mut self) {
-        self.0.close(self.1);
+        if self.approver.close(self.session) && !self.approved {
+            self.node.revoke_invites();
+        }
     }
 }
 
@@ -431,18 +449,39 @@ impl Service {
     }
 
     async fn invite<P: Prompter>(&self, prompter: &mut P) -> Result<Response> {
-        let ticket = self.node.invite().await?;
+        // Only the invite shown now is ever honoured: older ones (abandoned, screenshotted) are
+        // withdrawn, and this one is withdrawn as soon as this request ends.
+        // Open the session first, so an older request ending now cannot withdraw this invite.
         let (session, mut asks) = self.approver.open();
-        let _guard = SessionGuard(&self.approver, session);
+        let mut guard = SessionGuard {
+            approver: &self.approver,
+            node: &self.node,
+            session,
+            approved: false,
+        };
+        self.node.revoke_invites();
+        let ticket = self.node.invite().await?;
         prompter.ticket(&ticket.encode()?).await?;
         let wait = Duration::from_secs(TICKET_TTL_SECS);
-        let Ok(Some((prompt, answer))) = tokio::time::timeout(wait, asks.recv()).await else {
-            return Err(CoreError::Invalid(
-                "the invite expired before a device used it".into(),
-            ));
+        let (prompt, answer) = tokio::select! {
+            asked = tokio::time::timeout(wait, asks.recv()) => match asked {
+                Ok(Some(ask)) => ask,
+                Ok(None) => return Err(CoreError::Invalid(
+                    "a newer invite replaced this one".into(),
+                )),
+                Err(_) => return Err(CoreError::Invalid(
+                    "the invite expired before a device used it".into(),
+                )),
+            },
+            () = prompter.closed() => return Err(CoreError::Invalid("invite cancelled".into())),
         };
         let approved = prompter.confirm(&prompt).await;
-        let _ = answer.send(approved);
+        guard.approved = approved;
+        if answer.send(approved).is_err() {
+            return Err(CoreError::Invalid(
+                "the joining device stopped waiting; run `scrip invite` again".into(),
+            ));
+        }
         if !approved {
             return Err(CoreError::Invalid("pairing declined on this device".into()));
         }

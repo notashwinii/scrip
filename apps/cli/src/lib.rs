@@ -76,9 +76,42 @@ pub fn feed_line(item: &Item, now_ms: i64) -> String {
     )
 }
 
-/// Collapses whitespace and cuts to `max` characters, marking the cut.
+/// Whether `c` could rewrite or disguise what a terminal shows: control characters (escape
+/// sequences start with one) and bidirectional overrides.
+fn is_unsafe_for_terminal(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{061C}'
+        )
+}
+
+/// Text from other devices made safe to print on a terminal: unsafe characters become `?`,
+/// except newlines and tabs when `keep_lines` is set.
+pub fn terminal_safe(text: &str, keep_lines: bool) -> String {
+    text.chars()
+        .map(|c| {
+            if keep_lines && matches!(c, '\n' | '\t') {
+                c
+            } else if is_unsafe_for_terminal(c) {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Collapses whitespace, neutralises terminal controls, and cuts to `max` characters.
 pub fn one_line(text: &str, max: usize) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = terminal_safe(
+        &text.split_whitespace().collect::<Vec<_>>().join(" "),
+        false,
+    );
     if flat.chars().count() <= max {
         return flat;
     }
@@ -103,7 +136,7 @@ pub fn sync_line(outcome: &SyncOutcome) -> String {
     let who = if outcome.name.is_empty() {
         short_id(&outcome.node_id).to_owned()
     } else {
-        outcome.name.clone()
+        terminal_safe(&outcome.name, false)
     };
     match &outcome.error {
         None => format!(
@@ -130,6 +163,17 @@ mod tests {
             expires_at_ms: i64::MAX,
             content,
         }
+    }
+
+    #[test]
+    fn terminal_controls_are_neutralised() {
+        let hostile = "ok\u{1b}[2J\u{1b}]0;pwned\u{7}\u{202E}gpj.exe\r";
+        let safe = terminal_safe(hostile, true);
+        assert!(!safe.chars().any(is_unsafe_for_terminal), "{safe:?}");
+        assert!(safe.starts_with("ok?[2J"));
+        assert_eq!(terminal_safe("a\nb\tc", true), "a\nb\tc");
+        assert_eq!(terminal_safe("a\nb", false), "a?b");
+        assert!(!one_line(hostile, 80).contains('\u{1b}'));
     }
 
     #[test]
