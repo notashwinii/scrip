@@ -11,6 +11,8 @@ pub enum ErrorKind {
     Unreachable,
     /// The person (or a newer pairing) abandoned the request.
     Cancelled,
+    /// The scratchpad changed on another device since the editor read it; nothing was saved.
+    Conflict,
     /// The request reached scripd and failed; the message says why.
     Failed,
 }
@@ -58,7 +60,10 @@ impl From<CoreError> for CommandError {
             return Self::failed(e.to_string());
         };
         // The socket client reports these two before or instead of any reply.
-        if detail.starts_with("cannot reach scripd") || detail == "scripd closed the connection" {
+        if detail.starts_with("cannot reach scripd")
+            || detail == "scripd closed the connection"
+            || detail.starts_with(scrip_core::service::ipc::NO_ANSWER)
+        {
             return Self::unreachable(detail.clone());
         }
         if detail == "cancelled" {
@@ -69,6 +74,12 @@ impl From<CoreError> for CommandError {
         let mut message = detail.as_str();
         while let Some(rest) = message.strip_prefix("invalid input: ") {
             message = rest;
+        }
+        if message == scrip_core::PAD_CHANGED {
+            return Self {
+                kind: ErrorKind::Conflict,
+                message: message.to_owned(),
+            };
         }
         Self::failed(message)
     }
@@ -109,6 +120,20 @@ mod tests {
         ));
         assert_eq!(refused.kind, ErrorKind::Failed);
         assert_eq!(refused.message, "no item matches abcd");
+        let silent = CommandError::from(CoreError::Invalid(
+            "scripd did not answer within 15 s".into(),
+        ));
+        assert_eq!(silent.kind, ErrorKind::Unreachable);
+        // Locally, and as the daemon's error text over the socket.
+        for changed in [
+            scrip_core::PAD_CHANGED.to_owned(),
+            format!("invalid input: {}", scrip_core::PAD_CHANGED),
+        ] {
+            assert_eq!(
+                CommandError::from(CoreError::Invalid(changed)).kind,
+                ErrorKind::Conflict
+            );
+        }
         let io = CommandError::from(CoreError::Io(std::io::Error::other("disk full")));
         assert_eq!(io.kind, ErrorKind::Failed);
         assert!(io.message.contains("disk full"));

@@ -3,6 +3,7 @@
 //! layer serves the desktop app, a future mobile build (with an in-process backend), and the
 //! tests (which drive it with no window at all).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +11,7 @@ use scrip_core::service::{Request, Response};
 
 use crate::backend::Backend;
 use crate::error::{CommandError, CommandResult};
-use crate::pairing::{PairingSession, PairingSink};
+use crate::pairing::{NativeConfirm, PairingSession, PairingSink, Role, check_session_id};
 use crate::view::{
     DeviceInfo, InviteResult, ItemView, JoinResult, PeerSync, SpoolView, StatusView, SyncView,
 };
@@ -19,11 +20,18 @@ use crate::view::{
 pub const DEFAULT_FEED_LIMIT: u32 = 200;
 /// Most feed entries one request returns.
 pub const MAX_FEED_LIMIT: u32 = 1000;
+/// Cancellations remembered for sessions that had not started yet.
+const EARLY_CANCELS: usize = 16;
 
 pub struct Scrip {
     backend: Backend,
     /// The pairing in progress, if any (one at a time).
     pairing: Mutex<Option<Arc<PairingSession>>>,
+    /// Sessions cancelled before their request registered them (the window may cancel while
+    /// its invite or join call is still on its way).
+    early_cancels: Mutex<VecDeque<String>>,
+    /// Asks for the pairing code in a system dialog, where one exists.
+    native_confirm: Option<NativeConfirm>,
 }
 
 impl Scrip {
@@ -31,7 +39,16 @@ impl Scrip {
         Self {
             backend,
             pairing: Mutex::new(None),
+            early_cancels: Mutex::new(VecDeque::new()),
+            native_confirm: None,
         }
+    }
+
+    /// Confirms pairing codes with `confirm` (a system dialog) instead of the window.
+    #[must_use]
+    pub fn with_native_confirm(mut self, confirm: NativeConfirm) -> Self {
+        self.native_confirm = Some(confirm);
+        self
     }
 
     /// Makes sure `scripd` answers (starting it if needed), then returns the status.
@@ -109,8 +126,11 @@ impl Scrip {
         }
     }
 
-    pub async fn set_pad(&self, text: String) -> CommandResult<()> {
-        self.done(Request::SetPad { text, base: None }).await
+    /// Replaces the scratchpad with `text`. With `base` (the text the editor started from) it
+    /// fails with [`crate::error::ErrorKind::Conflict`] if another device changed the
+    /// scratchpad since, changing nothing.
+    pub async fn set_pad(&self, text: String, base: Option<String>) -> CommandResult<()> {
+        self.done(Request::SetPad { text, base }).await
     }
 
     pub async fn sync(&self) -> CommandResult<SyncView> {
@@ -134,9 +154,14 @@ impl Scrip {
         Ok(path)
     }
 
-    /// Invites another device: `sink` receives the invite, then the code to compare.
-    pub async fn invite(&self, sink: Arc<dyn PairingSink>) -> CommandResult<InviteResult> {
-        let session = self.begin_pairing(sink);
+    /// Invites another device as pairing session `session` (an id the window chose): `sink`
+    /// receives the session id, the invite, then the code to compare.
+    pub async fn invite(
+        &self,
+        session: &str,
+        sink: Arc<dyn PairingSink>,
+    ) -> CommandResult<InviteResult> {
+        let session = self.begin_pairing(session, Role::Inviter, sink)?;
         let result = self
             .backend
             .call_pairing(Request::Invite, session.clone())
@@ -148,14 +173,16 @@ impl Scrip {
         }
     }
 
-    /// Joins the mesh behind `ticket`: `sink` receives the code to compare.
+    /// Joins the mesh behind `ticket` as pairing session `session`: `sink` receives the
+    /// session id, then the code to compare.
     pub async fn join(
         &self,
         ticket: &str,
+        session: &str,
         sink: Arc<dyn PairingSink>,
     ) -> CommandResult<JoinResult> {
         let request = join_request(ticket)?;
-        let session = self.begin_pairing(sink);
+        let session = self.begin_pairing(session, Role::Joiner, sink)?;
         let result = self.backend.call_pairing(request, session.clone()).await;
         self.end_pairing(&session);
         match result? {
@@ -164,25 +191,60 @@ impl Scrip {
         }
     }
 
-    /// Answers the running pairing's question; `false` if nothing is waiting for an answer.
-    pub fn answer_pairing(&self, approve: bool) -> bool {
+    /// Answers pairing session `session`'s question; `false` if that session is not running
+    /// or nothing is waiting for an answer.
+    pub fn answer_pairing(&self, session: &str, approve: bool) -> bool {
         self.current_pairing()
-            .is_some_and(|session| session.answer(approve))
+            .filter(|s| s.id() == session)
+            .is_some_and(|s| s.answer(approve))
     }
 
-    /// Abandons the running pairing, declining any open question.
-    pub fn cancel_pairing(&self) {
+    /// Abandons pairing session `session`, declining any open question. A session that has
+    /// not started yet is cancelled as soon as it starts; another session is left alone.
+    pub fn cancel_pairing(&self, session: &str) {
+        let mut current = self.lock_pairing();
+        if current.as_ref().is_some_and(|s| s.id() == session) {
+            if let Some(s) = current.take() {
+                s.cancel();
+            }
+            return;
+        }
+        drop(current);
+        let mut early = self.early_cancels.lock().unwrap_or_else(|e| e.into_inner());
+        if early.len() >= EARLY_CANCELS {
+            early.pop_front();
+        }
+        early.push_back(session.to_owned());
+    }
+
+    /// Abandons whatever pairing is running (the window was hidden).
+    pub fn cancel_current_pairing(&self) {
         if let Some(session) = self.lock_pairing().take() {
             session.cancel();
         }
     }
 
-    fn begin_pairing(&self, sink: Arc<dyn PairingSink>) -> Arc<PairingSession> {
-        let session = PairingSession::new(sink);
+    fn begin_pairing(
+        &self,
+        id: &str,
+        role: Role,
+        sink: Arc<dyn PairingSink>,
+    ) -> CommandResult<Arc<PairingSession>> {
+        check_session_id(id)?;
+        let session = PairingSession::new(id, role, sink, self.native_confirm.clone());
         if let Some(older) = self.lock_pairing().replace(session.clone()) {
             older.cancel();
         }
-        session
+        // A cancel that arrived before this session was registered still counts.
+        let mut early = self.early_cancels.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = early.iter().position(|c| c == id) {
+            early.remove(at);
+            drop(early);
+            session.cancel();
+            self.end_pairing(&session);
+            return Err(CommandError::cancelled());
+        }
+        Ok(session)
     }
 
     fn end_pairing(&self, session: &Arc<PairingSession>) {
@@ -367,8 +429,9 @@ mod tests {
             dir.path().join("scrip.sock"),
             crate::daemon::Launcher::default(),
         ));
-        assert!(!scrip.answer_pairing(true));
-        scrip.cancel_pairing();
+        assert!(!scrip.answer_pairing("s", true));
+        scrip.cancel_pairing("s");
+        scrip.cancel_current_pairing();
         Ok(())
     }
 }

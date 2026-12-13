@@ -2,7 +2,8 @@
 //!
 //! Handlers unwrap their arguments and call [`Scrip`]. Native pieces stay on this side: the
 //! save and open dialogs run here (the frontend never hands over a path), links open only if
-//! they are http(s), and the clipboard is written here. None of the plugins is exposed to the
+//! they are http(s), and the clipboard is written here. Pairing codes and spool changes are
+//! confirmed in system dialogs, which script in the window cannot answer. None of the plugins is exposed to the
 //! frontend directly (see `capabilities/default.json`).
 
 use std::path::PathBuf;
@@ -14,12 +15,13 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State, WindowEvent};
 use tauri_plugin_clipboard_manager::ClipboardExt;
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 use crate::backend::Backend;
 use crate::commands::Scrip;
 use crate::daemon::Launcher;
 use crate::error::{CommandError, CommandResult};
+use crate::pairing::{ConfirmFuture, NativeConfirm, Role};
 use crate::view::{
     DeviceInfo, InviteResult, ItemView, JoinResult, PairingEvent, StatusView, SyncView,
 };
@@ -34,9 +36,11 @@ pub fn run() -> tauri::Result<()> {
     tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
-        .manage(Scrip::new(Backend::socket(socket, Launcher::default())))
         .manage(Tray::default())
-        .setup(|app| {
+        .setup(move |app| {
+            let scrip = Scrip::new(Backend::socket(socket.clone(), Launcher::default()))
+                .with_native_confirm(native_confirm(app.handle().clone()));
+            app.manage(scrip);
             match build_tray(app.handle()) {
                 Ok(()) => app.state::<Tray>().0.store(true, Ordering::SeqCst),
                 // No tray (e.g. no indicator support): closing the window quits instead.
@@ -49,7 +53,7 @@ pub fn run() -> tauri::Result<()> {
                 && window.state::<Tray>().0.load(Ordering::SeqCst)
             {
                 api.prevent_close();
-                let _ = window.hide();
+                hide_window(window.app_handle());
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -114,10 +118,65 @@ fn show_window(app: &AppHandle) {
     }
 }
 
+/// Hides the window to the tray. A pairing in progress is cancelled: its invite must not stay
+/// usable while nobody can see it.
+fn hide_window(app: &AppHandle) {
+    if let Some(scrip) = app.try_state::<Scrip>() {
+        scrip.cancel_current_pairing();
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+}
+
+/// Asks a yes/no question in a system dialog, outside the web view.
+fn ask_native(app: &AppHandle, title: &str, text: String, yes: &str, no: &str) -> ConfirmFuture {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message(text)
+        .title(title)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancelCustom(yes.into(), no.into()))
+        .show(move |ok| {
+            let _ = tx.send(ok);
+        });
+    Box::pin(async move { rx.await.unwrap_or(false) })
+}
+
+/// Pairing codes are confirmed in a system dialog, so script running in the window can never
+/// approve a device on the person's behalf.
+fn native_confirm(app: AppHandle) -> NativeConfirm {
+    Arc::new(move |role: Role, peer_name: &str, code: &str| {
+        let name = if peer_name.is_empty() {
+            "A device"
+        } else {
+            peer_name
+        };
+        let (text, yes) = match role {
+            Role::Inviter => (
+                format!(
+                    "{name} wants to join your devices.\n\nDoes it show this code?\n\n    {code}\n\n\
+                     Approve only if it is exactly the same. A different code means someone \
+                     else is using your invite."
+                ),
+                "Codes match, approve",
+            ),
+            Role::Joiner => (
+                format!(
+                    "Does the inviting device show this code?\n\n    {code}\n\n\
+                     Continue only if it is exactly the same."
+                ),
+                "Codes match",
+            ),
+        };
+        ask_native(&app, "Check the pairing code", text, yes, "They differ")
+    })
+}
+
 fn toggle_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         if window.is_visible().unwrap_or(false) {
-            let _ = window.hide();
+            hide_window(app);
         } else {
             show_window(app);
         }
@@ -190,8 +249,8 @@ async fn pad(scrip: State<'_, Scrip>) -> CommandResult<String> {
 }
 
 #[tauri::command]
-async fn set_pad(scrip: State<'_, Scrip>, text: String) -> CommandResult<()> {
-    scrip.set_pad(text).await
+async fn set_pad(scrip: State<'_, Scrip>, text: String, base: Option<String>) -> CommandResult<()> {
+    scrip.set_pad(text, base).await
 }
 
 #[tauri::command]
@@ -200,7 +259,23 @@ async fn sync(scrip: State<'_, Scrip>) -> CommandResult<SyncView> {
 }
 
 #[tauri::command]
-async fn set_spool(scrip: State<'_, Scrip>, url: Option<String>) -> CommandResult<()> {
+async fn set_spool(
+    app: AppHandle,
+    scrip: State<'_, Scrip>,
+    url: Option<String>,
+) -> CommandResult<()> {
+    // The spool receives every device's changes (encrypted), so changing it is confirmed
+    // outside the window.
+    let text = match url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        Some(url) => format!(
+            "Send this mesh's changes for offline devices through this spool?\n\n    {url}\n\n\
+             This applies to every device in the mesh."
+        ),
+        None => "Turn the spool off for every device in the mesh?".to_owned(),
+    };
+    if !ask_native(&app, "Change the spool", text, "Change spool", "Cancel").await {
+        return Err(CommandError::cancelled());
+    }
     scrip.set_spool(url).await
 }
 
@@ -238,28 +313,32 @@ async fn save_file(
 #[tauri::command]
 async fn invite(
     scrip: State<'_, Scrip>,
+    session: String,
     events: Channel<PairingEvent>,
 ) -> CommandResult<InviteResult> {
-    scrip.invite(channel_sink(events)).await
+    scrip.invite(&session, channel_sink(events)).await
 }
 
 #[tauri::command]
 async fn join(
     scrip: State<'_, Scrip>,
     ticket: String,
+    session: String,
     events: Channel<PairingEvent>,
 ) -> CommandResult<JoinResult> {
-    scrip.join(&ticket, channel_sink(events)).await
+    scrip.join(&ticket, &session, channel_sink(events)).await
+}
+
+/// Answers pairing session `session` from the window (only where codes are not confirmed in a
+/// system dialog; on the desktop this always returns `false`).
+#[tauri::command]
+fn answer_pairing(scrip: State<'_, Scrip>, session: String, approve: bool) -> bool {
+    scrip.answer_pairing(&session, approve)
 }
 
 #[tauri::command]
-fn answer_pairing(scrip: State<'_, Scrip>, approve: bool) -> bool {
-    scrip.answer_pairing(approve)
-}
-
-#[tauri::command]
-fn cancel_pairing(scrip: State<'_, Scrip>) {
-    scrip.cancel_pairing();
+fn cancel_pairing(scrip: State<'_, Scrip>, session: String) {
+    scrip.cancel_pairing(&session);
 }
 
 #[tauri::command]

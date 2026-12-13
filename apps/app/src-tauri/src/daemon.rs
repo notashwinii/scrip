@@ -56,6 +56,12 @@ impl Launcher {
                          it with `scripd` or `systemctl --user start scripd`.",
                 )
             })?;
+            if !program.is_absolute() {
+                return Err(CommandError::unreachable(format!(
+                    "refusing to start scripd from a relative path ({})",
+                    program.display()
+                )));
+            }
             *started = Some(spawn(&program, socket)?);
         }
         let start = Instant::now();
@@ -90,17 +96,27 @@ pub fn answers(socket: &Path) -> bool {
 
 /// `scripd` next to this executable (an installed bundle), else the first on `PATH`.
 pub fn find_scripd() -> Option<PathBuf> {
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("scripd")));
-    let on_path: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|path| {
-            std::env::split_paths(&path)
-                .map(|dir| dir.join("scripd"))
-                .collect()
-        })
-        .unwrap_or_default();
-    beside.into_iter().chain(on_path).find(|p| is_executable(p))
+    let exe = std::env::current_exe().ok();
+    let path = std::env::var_os("PATH");
+    candidates(exe.as_deref(), path.as_deref())
+        .into_iter()
+        .find(|p| is_executable(p))
+}
+
+/// Where to look for `scripd`, in order, absolute paths only: a relative `PATH` entry (such as
+/// `.` or an empty one) would make the app run whatever `scripd` sits in its working directory.
+pub fn candidates(exe: Option<&Path>, path: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let beside = exe.and_then(Path::parent).map(|dir| dir.join("scripd"));
+    let on_path = path
+        .map(|p| std::env::split_paths(p).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|dir| dir.join("scripd"));
+    beside
+        .into_iter()
+        .chain(on_path)
+        .filter(|p| p.is_absolute())
+        .collect()
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -158,6 +174,23 @@ mod tests {
             err.message
         );
         Ok(())
+    }
+
+    #[test]
+    fn only_absolute_places_are_searched() {
+        let found = candidates(
+            Some(Path::new("/opt/scrip/scrip-app")),
+            Some(std::ffi::OsStr::new(".:bin::/usr/local/bin:/usr/bin")),
+        );
+        assert_eq!(
+            found,
+            vec![
+                PathBuf::from("/opt/scrip/scripd"),
+                PathBuf::from("/usr/local/bin/scripd"),
+                PathBuf::from("/usr/bin/scripd"),
+            ]
+        );
+        assert!(candidates(Some(Path::new("scrip-app")), None).is_empty());
     }
 
     #[test]

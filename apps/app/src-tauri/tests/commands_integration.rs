@@ -107,8 +107,26 @@ async fn the_feed_scratchpad_and_files_work_over_the_socket() -> TestResult {
     assert!(d.scrip.feed(None, None).await?.iter().all(|i| !i.pinned));
 
     // Scratchpad round trip.
-    d.scrip.set_pad("first line\nsecond line".into()).await?;
+    d.scrip
+        .set_pad("first line\nsecond line".into(), None)
+        .await?;
     assert_eq!(d.scrip.pad().await?, "first line\nsecond line");
+    // A save based on the text the editor read goes through...
+    d.scrip
+        .set_pad(
+            "first line\nmine".into(),
+            Some("first line\nsecond line".into()),
+        )
+        .await?;
+    // ...one based on an older text is refused as a conflict and changes nothing.
+    let err = d
+        .scrip
+        .set_pad("stale edit".into(), Some("first line\nsecond line".into()))
+        .await
+        .err()
+        .ok_or("a stale save must be refused")?;
+    assert_eq!(err.kind, ErrorKind::Conflict);
+    assert_eq!(d.scrip.pad().await?, "first line\nmine");
 
     // A file goes in from disk and comes back out byte for byte, to exactly the chosen path.
     let (source, bytes) = write_sample(d.dir.path(), "photo.jpg", 700_000)?;
@@ -184,9 +202,11 @@ async fn the_feed_scratchpad_and_files_work_over_the_socket() -> TestResult {
     Ok(())
 }
 
-/// Records pairing events and approves every code it is shown.
+/// Records pairing events and approves every code session `session` is shown. An answer
+/// naming another session is ignored first.
 fn approver(
-    scrip: Arc<Mutex<Option<Arc<Scrip>>>>,
+    scrip: Arc<Scrip>,
+    session: &'static str,
     seen: Arc<Mutex<Vec<PairingEvent>>>,
 ) -> Arc<dyn PairingSink> {
     Arc::new(move |event: PairingEvent| {
@@ -194,8 +214,8 @@ fn approver(
         seen.lock().unwrap_or_else(|e| e.into_inner()).push(event);
         if confirm {
             // The question is open before its event is sent, so it can be answered here.
-            let scrip = scrip.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            assert!(scrip.is_some_and(|s| s.answer_pairing(true)));
+            assert!(!scrip.answer_pairing("some-other-session", true));
+            assert!(scrip.answer_pairing(session, true));
         }
     })
 }
@@ -207,7 +227,7 @@ fn codes(events: &Mutex<Vec<PairingEvent>>) -> Vec<String> {
         .iter()
         .filter_map(|e| match e {
             PairingEvent::Confirm { code, .. } => Some(code.clone()),
-            PairingEvent::Ticket { .. } => None,
+            _ => None,
         })
         .collect()
 }
@@ -222,7 +242,7 @@ async fn wait_for_ticket(
             .iter()
             .find_map(|e| match e {
                 PairingEvent::Ticket { ticket } => Some(ticket.clone()),
-                PairingEvent::Confirm { .. } => None,
+                _ => None,
             });
         if let Some(ticket) = ticket {
             return Ok(ticket);
@@ -241,22 +261,34 @@ async fn two_devices_pair_through_the_app_and_share_a_clip() -> TestResult {
     let b = Arc::new(Scrip::new(Backend::InProcess(b_service.clone())));
 
     let (a_seen, b_seen) = (Arc::default(), Arc::default());
-    let a_sink = approver(
-        Arc::new(Mutex::new(Some(a.scrip.clone()))),
-        Arc::clone(&a_seen),
-    );
-    let b_sink = approver(Arc::new(Mutex::new(Some(b.clone()))), Arc::clone(&b_seen));
+    let a_sink = approver(a.scrip.clone(), "laptop-invite", Arc::clone(&a_seen));
+    let b_sink = approver(b.clone(), "phone-join", Arc::clone(&b_seen));
 
     let inviting = tokio::spawn({
         let scrip = a.scrip.clone();
-        async move { scrip.invite(a_sink).await }
+        async move { scrip.invite("laptop-invite", a_sink).await }
     });
     let ticket = wait_for_ticket(&a_seen).await?;
     assert!(ticket.starts_with("scrip://pair/"), "{ticket}");
-    let joined = b.join(&format!("  {ticket}\n"), b_sink).await?;
+    let joined = b
+        .join(&format!("  {ticket}\n"), "phone-join", b_sink)
+        .await?;
     let invited = inviting.await??;
     assert_eq!(invited.peer_name, "phone");
     let _ = joined.synced;
+
+    // Each channel named its session first.
+    let first = a_seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .first()
+        .cloned();
+    assert_eq!(
+        first,
+        Some(PairingEvent::Started {
+            session: "laptop-invite".into()
+        })
+    );
 
     // Both people were shown the same code.
     let (a_codes, b_codes) = (codes(&a_seen), codes(&b_seen));
@@ -294,10 +326,13 @@ async fn cancelling_an_invite_withdraws_it() -> TestResult {
     });
     let inviting = tokio::spawn({
         let scrip = a.scrip.clone();
-        async move { scrip.invite(sink).await }
+        async move { scrip.invite("invite-1", sink).await }
     });
     let ticket = wait_for_ticket(&seen).await?;
-    a.scrip.cancel_pairing();
+    // A cancel naming another session leaves this one running.
+    a.scrip.cancel_pairing("invite-0");
+    assert!(!inviting.is_finished());
+    a.scrip.cancel_pairing("invite-1");
     let result = tokio::time::timeout(Duration::from_secs(10), inviting).await??;
     assert_eq!(result.err().map(|e| e.kind), Some(ErrorKind::Cancelled));
 
@@ -306,9 +341,51 @@ async fn cancelling_an_invite_withdraws_it() -> TestResult {
     let b_service = start_service(b_dir.path(), "phone").await?;
     let b = Arc::new(Scrip::new(Backend::InProcess(b_service.clone())));
     // The person on the joining device approves the code it shows; the inviter is gone.
-    let b_sink = approver(Arc::new(Mutex::new(Some(b.clone()))), Arc::default());
-    let joined = tokio::time::timeout(Duration::from_secs(60), b.join(&ticket, b_sink)).await?;
+    let b_sink = approver(b.clone(), "join-1", Arc::default());
+    let joined =
+        tokio::time::timeout(Duration::from_secs(60), b.join(&ticket, "join-1", b_sink)).await?;
     assert!(joined.is_err());
     assert!(!a.scrip.status().await?.paired);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_that_arrives_first_still_stops_the_pairing() -> TestResult {
+    let a = device("laptop").await?;
+    // The window closed the dialog before its invite call reached the app.
+    a.scrip.cancel_pairing("raced-1");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink: Arc<dyn PairingSink> = Arc::new({
+        let seen = seen.clone();
+        move |e: PairingEvent| seen.lock().unwrap_or_else(|e| e.into_inner()).push(e)
+    });
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        a.scrip.invite("raced-1", sink.clone()),
+    )
+    .await?;
+    assert_eq!(result.err().map(|e| e.kind), Some(ErrorKind::Cancelled));
+    assert!(
+        !seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|e| matches!(e, PairingEvent::Ticket { .. })),
+        "no invite may be shown"
+    );
+
+    // A later session is not affected by that cancel.
+    let inviting = tokio::spawn({
+        let scrip = a.scrip.clone();
+        async move { scrip.invite("fresh-2", sink).await }
+    });
+    wait_for_ticket(&seen).await?;
+    // Hiding the window cancels whatever pairing runs.
+    a.scrip.cancel_current_pairing();
+    let result = tokio::time::timeout(Duration::from_secs(10), inviting).await??;
+    assert_eq!(result.err().map(|e| e.kind), Some(ErrorKind::Cancelled));
+    // A malformed session id is refused before anything starts.
+    let bad: Arc<dyn PairingSink> = Arc::new(|_e: PairingEvent| {});
+    assert!(a.scrip.invite("not an id", bad).await.is_err());
     Ok(())
 }

@@ -83,7 +83,11 @@ impl ItemView {
             }
             ItemKind::File => {
                 view.file = c.blob.as_ref().map(|blob| FileView {
-                    name: c.title.clone().unwrap_or_else(|| "file".into()),
+                    // Shown and suggested for saving exactly as it will be written: no
+                    // separators, controls or direction overrides from another device.
+                    name: scrip_core::files::sanitize_file_name(
+                        c.title.as_deref().unwrap_or("file"),
+                    ),
                     size: blob.size,
                     mime: c.mime.clone(),
                     downloaded,
@@ -235,13 +239,19 @@ pub struct JoinResult {
     rename_all_fields = "camelCase"
 )]
 pub enum PairingEvent {
+    /// Always first: the session this channel belongs to, which `answer_pairing` and
+    /// `cancel_pairing` must name.
+    Started { session: String },
     /// The invite to show (text and QR) until a device uses it.
     Ticket { ticket: String },
-    /// Compare this code with the other device's and answer.
+    /// Compare this code with the other device's. With `native`, the person answers in a
+    /// system dialog the app shows (the window only displays the code); otherwise the window
+    /// answers with `answer_pairing`.
     Confirm {
         peer_id: String,
         peer_name: String,
         code: String,
+        native: bool,
     },
 }
 
@@ -311,6 +321,24 @@ mod tests {
     }
 
     #[test]
+    fn file_names_are_shown_as_they_would_be_saved() {
+        let content = ItemContent {
+            title: Some("../../.bashrc\u{202e}fdp.exe\n".into()),
+            blob: Some(BlobRef {
+                hash: "ab".repeat(32),
+                size: 1,
+            }),
+            ..ItemContent::default()
+        };
+        let view = ItemView::from_item(&item(ItemKind::File, Some(content)), true);
+        let name = view.file.map(|f| f.name).unwrap_or_default();
+        assert!(!name.contains('/'), "{name}");
+        assert!(!name.contains('\u{202e}'), "{name}");
+        assert!(!name.contains('\n'), "{name}");
+        assert!(!name.starts_with('.'), "{name}");
+    }
+
+    #[test]
     fn missing_content_is_pending() {
         for kind in [ItemKind::Text, ItemKind::Link, ItemKind::File] {
             let view = ItemView::from_item(&item(kind, None), false);
@@ -342,10 +370,18 @@ mod tests {
             peer_id: "ab".into(),
             peer_name: "phone".into(),
             code: "123-456".into(),
+            native: true,
         })?;
         assert_eq!(
             event,
-            serde_json::json!({"type": "confirm", "peerId": "ab", "peerName": "phone", "code": "123-456"})
+            serde_json::json!({"type": "confirm", "peerId": "ab", "peerName": "phone", "code": "123-456", "native": true})
+        );
+        let started = serde_json::to_value(PairingEvent::Started {
+            session: "s1".into(),
+        })?;
+        assert_eq!(
+            started,
+            serde_json::json!({"type": "started", "session": "s1"})
         );
         Ok(())
     }

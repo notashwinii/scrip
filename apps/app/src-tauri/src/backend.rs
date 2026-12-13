@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use scrip_core::files::{MAX_FILE_SIZE, OutputFile, format_size};
 use scrip_core::service::{NoPrompts, Request, Response, Service};
@@ -52,8 +53,9 @@ impl Backend {
             #[cfg(unix)]
             Self::Socket { path, .. } => {
                 let path = path.clone();
+                let idle = answer_within(&request);
                 let response = tokio::task::spawn_blocking(move || {
-                    scrip_core::service::ipc::call(&path, &request, &mut NoClientPrompts)
+                    scrip_core::service::ipc::call_with_timeout(&path, &request, idle)
                 })
                 .await??;
                 Ok(response)
@@ -182,6 +184,20 @@ impl Backend {
     }
 }
 
+/// How long scripd may stay silent on a request before the app treats it as gone. A sync
+/// waits on other devices, so it gets longer.
+pub fn answer_within(request: &Request) -> Duration {
+    match request {
+        Request::Sync => SYNC_ANSWER,
+        _ => ANSWER,
+    }
+}
+
+/// Requests that need no person must be answered within this long.
+pub const ANSWER: Duration = Duration::from_secs(15);
+/// A sync waits on every other device.
+pub const SYNC_ANSWER: Duration = Duration::from_secs(180);
+
 /// The directory and file name of a save target.
 fn split_target(target: &Path) -> CommandResult<(PathBuf, String)> {
     let name = target
@@ -194,18 +210,6 @@ fn split_target(target: &Path) -> CommandResult<(PathBuf, String)> {
         .filter(|d| !d.as_os_str().is_empty())
         .ok_or_else(|| CommandError::failed("choose a folder to save into"))?;
     Ok((dir.to_owned(), name))
-}
-
-#[cfg(unix)]
-struct NoClientPrompts;
-
-#[cfg(unix)]
-impl scrip_core::service::ipc::ClientPrompts for NoClientPrompts {
-    fn ticket(&mut self, _ticket: &str) {}
-
-    fn confirm(&mut self, _peer_id: &str, _peer_name: &str, _code: &str) -> bool {
-        false
-    }
 }
 
 /// Receives a file from `scripd` into a temporary file beside the chosen target.
@@ -229,6 +233,12 @@ impl scrip_core::service::ipc::FileSink for TargetSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sync_may_take_longer_than_other_requests() {
+        assert_eq!(answer_within(&Request::Status), ANSWER);
+        assert_eq!(answer_within(&Request::Sync), SYNC_ANSWER);
+    }
 
     #[test]
     fn save_targets_split_into_folder_and_name() -> CommandResult<()> {
