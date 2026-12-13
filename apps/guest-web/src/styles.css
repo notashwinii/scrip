@@ -5,12 +5,11 @@
   --ink: #141413;
   --ink-inverted: #ffffff;
   --muted: #6b6b66;
-  --faint: #8a8a84;
+  --faint: #73736d;
   --line: rgba(20, 20, 19, 0.08);
   --line-strong: rgba(20, 20, 19, 0.16);
   --link: #2454c5;
   --link-soft: rgba(36, 84, 197, 0.1);
-  --mine: rgba(20, 20, 19, 0.025);
   --burn: #c23128;
   --soon: #9a5b00;
   --soon-soft: rgba(154, 91, 0, 0.12);
@@ -33,12 +32,11 @@
     --ink: #efefec;
     --ink-inverted: #121211;
     --muted: #969690;
-    --faint: #6e6e69;
+    --faint: #82827c;
     --line: rgba(255, 255, 255, 0.08);
     --line-strong: rgba(255, 255, 255, 0.17);
     --link: #7aa2ff;
     --link-soft: rgba(122, 162, 255, 0.16);
-    --mine: rgba(255, 255, 255, 0.03);
     --burn: #f27c72;
     --soon: #e8b04b;
     --soon-soft: rgba(232, 176, 75, 0.16);
@@ -147,8 +145,13 @@ main {
 }
 
 .composer-card:focus-within {
-  border-color: var(--line-strong);
+  border-color: var(--link);
   box-shadow: 0 0 0 3px var(--link-soft);
+}
+
+.composer-card:has(textarea:focus-visible) {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
 }
 
 .composer-card.dragging {
@@ -289,14 +292,9 @@ button:disabled {
     min-height: 2.25rem;
     padding: 0 0.625rem;
   }
-
-  .actions {
-    margin-inline: -0.625rem;
-  }
 }
 
-#files:focus-visible ~ label.action-btn,
-.composer-bar:focus-within label.action-btn:focus {
+#files:focus-visible ~ label.action-btn {
   outline: 2px solid var(--link);
   outline-offset: 2px;
 }
@@ -379,7 +377,7 @@ progress::-moz-progress-bar {
 }
 
 .item.mine {
-  background: color-mix(in srgb, var(--surface) 92%, var(--ink) 4%);
+  background: color-mix(in srgb, var(--surface) 96%, var(--ink) 4%);
 }
 
 .text {
@@ -470,6 +468,12 @@ progress::-moz-progress-bar {
   margin-inline: -0.5rem;
 }
 
+@media (pointer: coarse) {
+  .actions {
+    margin-inline: -0.625rem;
+  }
+}
+
 .error {
   margin: 0.25rem 0 0;
   color: var(--burn);
@@ -504,7 +508,7 @@ progress::-moz-progress-bar {
 .hint {
   margin: 0;
   flex: 1 1 20rem;
-  color: var(--faint);
+  color: var(--muted);
   font-size: 12px;
   line-height: 1.5;
 }

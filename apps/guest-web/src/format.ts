@@ -51,3 +51,20 @@ export function oneLine(text: string, max: number): string {
   const chars = Array.from(clean);
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : clean;
 }
+
+export interface EnterKeyEvent {
+  readonly key: string;
+  readonly shiftKey: boolean;
+  readonly ctrlKey: boolean;
+  readonly metaKey: boolean;
+  readonly isComposing: boolean;
+  readonly keyCode: number;
+}
+
+/** Enter sends on desktop (Shift+Enter inserts a newline); phones require Send or Ctrl/Cmd+Enter. */
+export function shouldSubmitOnEnter(event: EnterKeyEvent, coarse: boolean): boolean {
+  if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) {
+    return false;
+  }
+  return (!coarse && !event.shiftKey) || event.ctrlKey || event.metaKey;
+}

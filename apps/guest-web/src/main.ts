@@ -12,9 +12,9 @@ import "./styles.css";
 import { viewForBlob } from "./bytes.js";
 import { type GuestCard, MAX_CARD_FILE, MAX_CARD_TEXT, isValidMime, textCard } from "./card.js";
 import { CancelledError, type CryptoOps, inlineCrypto, workerCrypto } from "./crypto.js";
-import { describeCard } from "./describe.js";
+import { describeCard, linkHost } from "./describe.js";
 import { byId, h } from "./dom.js";
-import { describeRemaining, formatCountdown, formatSize } from "./format.js";
+import { describeRemaining, formatCountdown, formatSize, shouldSubmitOnEnter } from "./format.js";
 import { LinkError, parseLink } from "./link.js";
 import { sanitizeFileName } from "./names.js";
 import { Room, type RoomItem } from "./room.js";
@@ -36,14 +36,6 @@ function errorText(e: unknown): string {
   return e instanceof Error ? e.message : "Something went wrong.";
 }
 
-function linkHost(raw: string): string {
-  try {
-    return new URL(raw).hostname.replace(/^www\./, "") || raw;
-  } catch {
-    return raw;
-  }
-}
-
 function makeCrypto(): CryptoOps {
   if (typeof Worker === "undefined") return inlineCrypto;
   return workerCrypto(
@@ -53,18 +45,24 @@ function makeCrypto(): CryptoOps {
 
 const status = byId<HTMLParagraphElement>("status");
 let statusTimer: ReturnType<typeof setTimeout> | null = null;
-function say(text: string, options?: { readonly transient?: boolean }): void {
+function say(
+  text: string,
+  options?: { readonly transient?: boolean; readonly net?: boolean },
+): void {
   if (statusTimer !== null) {
     clearTimeout(statusTimer);
     statusTimer = null;
+  }
+  if (options?.net === true) {
+    status.dataset.kind = "net";
+  } else {
+    delete status.dataset.kind;
   }
   status.textContent = text;
   if (text !== "" && options?.transient === true) {
     statusTimer = setTimeout(() => {
       statusTimer = null;
-      if (status.dataset.kind !== "net") {
-        status.textContent = "";
-      }
+      status.textContent = "";
     }, 3200);
   }
 }
@@ -128,7 +126,6 @@ function start(): void {
     for (const url of previews.values()) URL.revokeObjectURL(url);
     previews.clear();
     say("");
-    delete status.dataset.kind;
   }
 
   function leave(panel: Panel, reason?: string): void {
@@ -139,11 +136,11 @@ function start(): void {
     if (reason) byId("nolink-reason").textContent = reason;
   }
 
-  function copyButton(text: string, id: string): HTMLButtonElement {
+  function copyButton(text: string, id: string, what: "text" | "link"): HTMLButtonElement {
     return h("button", {
       text: "Copy",
       className: "inline-action",
-      attrs: { type: "button", "data-focus": `copy-${id}` },
+      attrs: { type: "button", "aria-label": `Copy ${what}`, "data-focus": `copy-${id}` },
       onClick: () => {
         navigator.clipboard.writeText(text).then(
           () => say("Copied", { transient: true }),
@@ -198,11 +195,14 @@ function start(): void {
       const body = item.card.body;
       if (body.kind === "text") {
         li.append(h("pre", { className: "text", text: body.text }));
-        li.append(footerRow(metaText, [copyButton(body.text, item.id)]));
+        li.append(footerRow(metaText, [copyButton(body.text, item.id, "text")]));
       } else if (body.kind === "link") {
-        li.append(h("p", { className: "link-title", text: linkHost(body.url) }));
+        const host = linkHost(body.url);
+        if (host !== "" && host !== body.url) {
+          li.append(h("p", { className: "link-title", text: host }));
+        }
         li.append(h("p", { className: "link-url", text: body.url }));
-        const buttons: HTMLElement[] = [copyButton(body.url, item.id)];
+        const buttons: HTMLElement[] = [copyButton(body.url, item.id, "link")];
         if (view.href) {
           buttons.unshift(
             h("a", {
@@ -229,7 +229,12 @@ function start(): void {
         if (previewUrl) {
           const img = h("img", {
             className: "preview",
-            attrs: { src: previewUrl, alt: `Preview of ${view.title}` },
+            attrs: {
+              src: previewUrl,
+              alt: `Preview of ${view.title}`,
+              tabindex: "-1",
+              "data-focus": `preview-${item.id}`,
+            },
           });
           img.addEventListener("error", () => img.remove(), { once: true });
           li.append(img);
@@ -327,12 +332,10 @@ function start(): void {
       await room.refresh();
       if (status.dataset.kind === "net") {
         say("");
-        delete status.dataset.kind;
       }
     } catch (e) {
       if (!stopped) {
-        say(`${errorText(e)} Retrying…`);
-        status.dataset.kind = "net";
+        say(`${errorText(e)} Retrying…`, { net: true });
       }
     } finally {
       refreshing = false;
@@ -352,7 +355,7 @@ function start(): void {
   }
 
   const STAGES: Record<UploadStage, string> = {
-    "proof-of-work": "Preparing room…",
+    "proof-of-work": "Preparing room (may take a moment on slower phones)…",
     uploading: "Sending…",
   };
 
@@ -396,7 +399,8 @@ function start(): void {
   const textInput = byId<HTMLTextAreaElement>("text");
   const sendForm = byId<HTMLFormElement>("send-form");
   textInput.addEventListener("keydown", (event) => {
-    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
+    if (shouldSubmitOnEnter(event, coarse)) {
       event.preventDefault();
       sendForm.requestSubmit();
     }

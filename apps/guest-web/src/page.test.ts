@@ -2,7 +2,14 @@ import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { base64urlDecode, base64urlEncode, fromHex } from "./bytes.js";
 import { CONTENT_SECURITY_POLICY } from "./csp.js";
-import { describeRemaining, formatCountdown, formatSize, oneLine } from "./format.js";
+import { linkHost } from "./describe.js";
+import {
+  describeRemaining,
+  formatCountdown,
+  formatSize,
+  oneLine,
+  shouldSubmitOnEnter,
+} from "./format.js";
 import { type KeyValue, RoomMemory, wipeExpired } from "./storage.js";
 
 describe("countdown", () => {
@@ -32,6 +39,32 @@ describe("countdown", () => {
     expect(formatSize(25 * 1024 * 1024)).toBe("25.0 MiB");
     expect(oneLine("a\n\tb", 10)).toBe("a b");
     expect(oneLine("abcdef", 4)).toBe("abc…");
+  });
+
+  it("extracts display hosts safely without echoing invalid URLs", () => {
+    expect(linkHost("https://www.rust-lang.org/learn")).toBe("rust-lang.org");
+    expect(linkHost("https://example.com:8443/path")).toBe("example.com");
+    expect(linkHost("http:///")).toBe("");
+    expect(linkHost("not a url")).toBe("");
+  });
+
+  it("submits on Enter for fine pointers only unless Ctrl/Cmd is held", () => {
+    const base = {
+      key: "Enter",
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      isComposing: false,
+      keyCode: 13,
+    };
+    expect(shouldSubmitOnEnter(base, false)).toBe(true);
+    expect(shouldSubmitOnEnter({ ...base, shiftKey: true }, false)).toBe(false);
+    expect(shouldSubmitOnEnter({ ...base, isComposing: true }, false)).toBe(false);
+    expect(shouldSubmitOnEnter({ ...base, keyCode: 229 }, false)).toBe(false);
+    expect(shouldSubmitOnEnter(base, true)).toBe(false);
+    expect(shouldSubmitOnEnter({ ...base, ctrlKey: true }, true)).toBe(true);
+    expect(shouldSubmitOnEnter({ ...base, metaKey: true }, true)).toBe(true);
+    expect(shouldSubmitOnEnter({ ...base, key: "a" }, false)).toBe(false);
   });
 });
 
