@@ -23,9 +23,14 @@ fn io<E: std::fmt::Display>(e: E) -> CoreError {
 }
 
 async fn peer(name: &str) -> Result<Peer> {
+    peer_with_gc(name, Duration::from_millis(100)).await
+}
+
+/// A peer whose blob collector runs every `gc_interval`.
+async fn peer_with_gc(name: &str, gc_interval: Duration) -> Result<Peer> {
     let dir = tempfile::tempdir()?;
     let engine: SharedEngine = Arc::new(Mutex::new(Engine::open(dir.path(), name)?));
-    let blobs = BlobStore::open_with(&dir.path().join("blobs"), Duration::from_millis(100)).await?;
+    let blobs = BlobStore::open_with(&dir.path().join("blobs"), gc_interval).await?;
     let config = NetConfig {
         device_name: name.to_owned(),
         offline: true,
@@ -776,5 +781,30 @@ async fn unreachable_peers_do_not_count_as_failures() -> Result<()> {
     a.node.shutdown().await?;
     assert!(b.node.fetch_file(&big.id).await.is_err());
     assert_eq!(b.node.fetch_failures(&big.id), 0);
+    Ok(())
+}
+
+/// A downloaded blob stays protected until its item tag is set: with the collector running
+/// constantly, every fetched file must survive.
+#[tokio::test(flavor = "multi_thread")]
+async fn downloads_survive_a_busy_collector() -> Result<()> {
+    let a = peer("laptop").await?;
+    let b = peer_with_gc("phone", Duration::from_millis(1)).await?;
+    b.node.join(&a.node.invite().await?, &approve_all()).await?;
+    let mut blobs = Vec::new();
+    for i in 0..20u8 {
+        let data = [sample(3000), vec![i]].concat();
+        let item = a.node.add_file(&format!("f{i}.bin"), chunks(&data)).await?;
+        blobs.push(blob_of(&item)?);
+    }
+    b.node.sync_with(a.node.addr()).await?;
+    for blob in &blobs {
+        has_eventually(&b, blob).await?;
+    }
+    // Still there a while later: tagged, not just briefly present.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for blob in &blobs {
+        assert!(b.node.blobs().has(blob).await?);
+    }
     Ok(())
 }

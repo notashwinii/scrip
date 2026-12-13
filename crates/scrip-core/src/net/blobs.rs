@@ -693,10 +693,12 @@ impl Fetcher {
             .map_err(|_| CoreError::Net("fetcher stopped".into()))?;
         let mut lock = HashLock::new(&inner.hashes, hash);
         lock.acquire().await;
+        // Held from before the download until after the item tag is set (it must outlive the
+        // tagging below): between the two, a collector run would otherwise see neither tag and
+        // delete the freshly downloaded blob. It also keeps partial data across attempts.
+        let _protected = inner.blobs.protect(hash).await?;
         if !inner.blobs.has(blob).await? {
             inner.blobs.check_space(blob.size)?;
-            // Held across attempts (so partial data survives) until the blob is tagged.
-            let _protected = inner.blobs.protect(hash).await?;
             let connection = conn.get().await?;
             tokio::time::timeout(
                 FETCH_MAX_TIME,
