@@ -120,6 +120,10 @@ async fn sync_loop(service: Arc<Service>, interval: Duration) {
             () = tokio::time::sleep(interval) => {}
             () = changed.notified() => tokio::time::sleep(DEBOUNCE).await,
         }
+        // Expired content and the bytes of burned or expired files go, paired or not.
+        if let Err(e) = service.maintain().await {
+            tracing::warn!(error = %e, "housekeeping failed");
+        }
         if !service.is_paired().await.unwrap_or(false) {
             continue;
         }

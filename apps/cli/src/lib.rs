@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+use scrip_core::files::format_size;
+use scrip_core::model::MAX_INLINE_TEXT;
 use scrip_core::service::SyncOutcome;
 use scrip_core::{Item, ItemKind};
 
@@ -61,12 +63,27 @@ pub fn content_text(item: &Item) -> Option<String> {
     }
 }
 
+/// A file item's name and size, e.g. `photo.jpg (1.5 MiB)`.
+pub fn file_label(item: &Item) -> Option<String> {
+    let c = item.content.as_ref()?;
+    let blob = c.blob.as_ref()?;
+    let name = c.title.as_deref().unwrap_or("file");
+    Some(format!(
+        "{} ({})",
+        one_line(name, 50),
+        format_size(blob.size)
+    ))
+}
+
 /// One feed line: `<ref>  <kind>  <age>  <preview>`, the preview on one line and truncated.
+/// Files show their name and size.
 pub fn feed_line(item: &Item, now_ms: i64) -> String {
-    let preview = content_text(item).map_or_else(
-        || "(content not here yet; run `scrip sync`)".to_owned(),
-        |t| one_line(&t, 60),
-    );
+    let preview = if item.kind == ItemKind::File {
+        file_label(item)
+    } else {
+        content_text(item).map(|t| one_line(&t, 60))
+    }
+    .unwrap_or_else(|| "(content not here yet; run `scrip sync`)".to_owned());
     let pin = if item.pinned { " pinned" } else { "" };
     format!(
         "{}  {:<4}  {:>4}{pin}  {preview}",
@@ -74,6 +91,43 @@ pub fn feed_line(item: &Item, now_ms: i64) -> String {
         item.kind.as_str(),
         age(now_ms.saturating_sub(item.created_at_ms)),
     )
+}
+
+/// What piped input becomes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Clip {
+    /// Valid UTF-8 that fits a text clip.
+    Text(String),
+    /// Anything else, stored as a file: `name` is `clip.txt` for (long) text and `clip.bin`
+    /// otherwise; `prefix` is what was already read.
+    File { name: &'static str, prefix: Vec<u8> },
+}
+
+/// Classifies piped input from its first bytes. `prefix` holds up to `MAX_INLINE_TEXT + 1`
+/// bytes and `complete` says whether that was all of it. Text that is valid UTF-8 and fits a
+/// text clip ([`MAX_INLINE_TEXT`] bytes) stays text; binary data, or text too long to be a
+/// clip, becomes a file.
+pub fn classify_input(prefix: Vec<u8>, complete: bool) -> Clip {
+    if complete && prefix.len() <= MAX_INLINE_TEXT {
+        match String::from_utf8(prefix) {
+            Ok(text) => return Clip::Text(text),
+            Err(e) => {
+                return Clip::File {
+                    name: "clip.bin",
+                    prefix: e.into_bytes(),
+                };
+            }
+        }
+    }
+    // Cut mid-stream, a valid prefix may end inside a multi-byte character.
+    let text = match std::str::from_utf8(&prefix) {
+        Ok(_) => true,
+        Err(e) => !complete && e.error_len().is_none(),
+    };
+    Clip::File {
+        name: if text { "clip.txt" } else { "clip.bin" },
+        prefix,
+    }
 }
 
 /// Whether `c` could rewrite or disguise what a terminal shows: control characters (escape
@@ -219,6 +273,76 @@ mod tests {
         assert_eq!(content_text(&link).as_deref(), Some("https://example.com"));
         assert!(feed_line(&item(ItemKind::Text, None), 0).contains("scrip sync"));
         assert_eq!(short_id("abc"), "abc");
+    }
+
+    #[test]
+    fn files_list_with_name_and_size() {
+        let file = item(
+            ItemKind::File,
+            Some(ItemContent {
+                title: Some("holiday\u{1b}[2J.jpg".into()),
+                blob: Some(scrip_core::BlobRef {
+                    hash: "ab".repeat(32),
+                    size: 1536,
+                }),
+                ..ItemContent::default()
+            }),
+        );
+        let line = feed_line(&file, 0);
+        assert!(line.starts_with("deadbeef  file"), "{line}");
+        assert!(line.ends_with("holiday?[2J.jpg (1.5 KiB)"), "{line}");
+        assert!(feed_line(&item(ItemKind::File, None), 0).contains("scrip sync"));
+    }
+
+    #[test]
+    fn piped_input_is_text_only_when_short_valid_utf8() {
+        assert_eq!(
+            classify_input(b"hello\n".to_vec(), true),
+            Clip::Text("hello\n".into())
+        );
+        assert_eq!(classify_input(Vec::new(), true), Clip::Text(String::new()));
+        let binary = vec![0xff, 0xfe, 0x00, 0x01];
+        assert_eq!(
+            classify_input(binary.clone(), true),
+            Clip::File {
+                name: "clip.bin",
+                prefix: binary
+            }
+        );
+        // Exactly at the cap is still text; one byte more is a file.
+        let at_cap = "a".repeat(MAX_INLINE_TEXT);
+        assert!(matches!(
+            classify_input(at_cap.clone().into_bytes(), true),
+            Clip::Text(_)
+        ));
+        let over = format!("{at_cap}a").into_bytes();
+        assert!(matches!(
+            classify_input(over, false),
+            Clip::File {
+                name: "clip.txt",
+                ..
+            }
+        ));
+        // Long text cut inside a multi-byte character is still text.
+        let mut cut = "é".repeat(MAX_INLINE_TEXT / 2).into_bytes();
+        cut.push(0xc3);
+        assert!(matches!(
+            classify_input(cut, false),
+            Clip::File {
+                name: "clip.txt",
+                ..
+            }
+        ));
+        // Long input with invalid bytes is binary.
+        let mut bad = vec![b'a'; MAX_INLINE_TEXT];
+        bad[10] = 0xff;
+        assert!(matches!(
+            classify_input(bad, false),
+            Clip::File {
+                name: "clip.bin",
+                ..
+            }
+        ));
     }
 
     #[test]

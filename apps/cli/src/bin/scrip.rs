@@ -1,15 +1,22 @@
 //! `scrip`: the command line for Scrip. Talks to the local `scripd`, which does the work.
 
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
-use scrip_cli::{content_text, feed_line, short_id, sync_line, terminal_safe};
-use scrip_core::service::ipc::{self, ClientPrompts};
+use scrip_cli::{
+    Clip, classify_input, content_text, feed_line, short_id, sync_line, terminal_safe,
+};
+use scrip_core::files::{MAX_FILE_SIZE, OutputFile, format_size};
+use scrip_core::model::MAX_INLINE_TEXT;
+use scrip_core::service::ipc::{self, ClientPrompts, FileSink};
 use scrip_core::service::{Request, Response};
-use scrip_core::{CoreError, Result, now_ms};
+use scrip_core::{CoreError, Item, ItemKind, Result, now_ms};
 
-/// Share clips, links and notes between your own devices.
+/// Items searched for the newest file or clip.
+const NEWEST_WINDOW: u32 = 1000;
+
+/// Share clips, links, notes and files between your own devices.
 #[derive(Parser, Debug)]
 #[command(name = "scrip", version)]
 struct Cli {
@@ -25,8 +32,26 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Add a clip: the arguments, or standard input when there are none.
+    /// Add a clip: the arguments, or standard input when there are none. Piped input that is
+    /// binary or longer than 32 KiB is added as a file.
     Add { text: Vec<String> },
+    /// Add files (up to 1 GiB each). Other devices fetch files up to 64 MiB on their next
+    /// sync and larger ones when they are grabbed.
+    Drop {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Save a file into a directory: the newest file, or the one given by reference.
+    Grab {
+        /// The file's reference from `scrip list` [default: the newest file].
+        reference: Option<String>,
+        /// Directory to save into.
+        #[arg(short = 'o', long = "dir", default_value = ".")]
+        dir: PathBuf,
+        /// Replace a file of the same name in that directory.
+        #[arg(short, long)]
+        force: bool,
+    },
     /// Show recent clips, newest first.
     #[command(alias = "ls")]
     List {
@@ -37,9 +62,10 @@ enum Command {
         #[arg(short, long)]
         query: Option<String>,
     },
-    /// Print a clip's content (by the reference `scrip list` shows).
+    /// Print a clip's content (by the reference `scrip list` shows). A file's bytes are
+    /// printed only into a pipe or redirect (`scrip get ab12 > photo.jpg`).
     Get { id: String },
-    /// Print the newest clip's content (handy in pipes: `scrip paste | less`).
+    /// Print the newest text or link clip (handy in pipes: `scrip paste | less`).
     Paste,
     /// Destroy a clip on every device.
     Burn { id: String },
@@ -76,19 +102,34 @@ fn main() -> std::process::ExitCode {
 fn run(cli: Cli) -> Result<()> {
     let socket = cli
         .socket
+        .clone()
         .or_else(scrip_cli::default_socket)
         .ok_or_else(|| CoreError::Invalid("no socket path; pass --socket".into()))?;
     let request = match &cli.command {
+        Command::Drop { files } => return drop_files(&socket, files, cli.json),
+        Command::Grab {
+            reference,
+            dir,
+            force,
+        } => return grab(&socket, reference.as_deref(), dir, *force, cli.json),
+        Command::Get { id } => return get(&socket, id, cli.json),
+        Command::Add { text } if is_stdin(text) => match read_clip()? {
+            Clip::Text(text) => Request::Add { text },
+            Clip::File { name, prefix } => {
+                let mut source = std::io::Cursor::new(prefix).chain(std::io::stdin().lock());
+                let response = ipc::send_file(&socket, name, &mut source)?;
+                return finish(&cli, response);
+            }
+        },
         Command::Add { text } => Request::Add {
-            text: args_or_stdin(text)?,
+            text: text.join(" "),
         },
         Command::List { limit, query } => Request::List {
             limit: *limit,
             query: query.clone(),
         },
-        Command::Get { id } => Request::Get { id: id.clone() },
         Command::Paste => Request::List {
-            limit: 1,
+            limit: NEWEST_WINDOW,
             query: None,
         },
         Command::Burn { id } => Request::Burn { id: id.clone() },
@@ -120,13 +161,156 @@ fn run(cli: Cli) -> Result<()> {
         joining: matches!(cli.command, Command::Join { .. }),
     };
     let response = ipc::call(&socket, &request, &mut terminal)?;
+    finish(&cli, response)
+}
+
+fn finish(cli: &Cli, response: Response) -> Result<()> {
     if cli.json {
-        let json = serde_json::to_string_pretty(&response)
-            .map_err(|e| CoreError::Invalid(e.to_string()))?;
-        println!("{json}");
-        return Ok(());
+        return print_json(&response);
     }
     print_response(&cli.command, response)
+}
+
+fn print_json(response: &Response) -> Result<()> {
+    let json =
+        serde_json::to_string_pretty(response).map_err(|e| CoreError::Invalid(e.to_string()))?;
+    println!("{json}");
+    Ok(())
+}
+
+/// Adds each file, streaming it to the daemon; stops at the first one that fails.
+fn drop_files(socket: &Path, files: &[PathBuf], json: bool) -> Result<()> {
+    for path in files {
+        let shown = terminal_safe(&path.display().to_string(), false);
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| CoreError::Invalid(format!("cannot open {shown}: {e}")))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(CoreError::Invalid(format!("{shown} is not a regular file")));
+        }
+        if meta.len() > MAX_FILE_SIZE {
+            return Err(CoreError::Invalid(format!(
+                "{shown} is larger than the {} limit",
+                format_size(MAX_FILE_SIZE)
+            )));
+        }
+        let name = path
+            .file_name()
+            .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+        let response = ipc::send_file(socket, &name, &mut file)?;
+        if json {
+            print_json(&response)?;
+        } else if let Response::Item { item } = &response {
+            let label = scrip_cli::file_label(item).unwrap_or_default();
+            println!("added {}  {label}", short_id(&item.id));
+        }
+    }
+    Ok(())
+}
+
+/// Saves a file item into `dir` (never over an existing file unless `force`).
+fn grab(socket: &Path, reference: Option<&str>, dir: &Path, force: bool, json: bool) -> Result<()> {
+    if !dir.is_dir() {
+        return Err(CoreError::Invalid(format!(
+            "{} is not a directory",
+            terminal_safe(&dir.display().to_string(), false)
+        )));
+    }
+    let id = match reference {
+        Some(r) => r.to_owned(),
+        None => {
+            newest(socket, |i| i.kind == ItemKind::File)
+                .ok_or_else(|| CoreError::Invalid("no files yet".into()))??
+                .id
+        }
+    };
+    let mut sink = DirSink {
+        dir: dir.to_owned(),
+        output: None,
+    };
+    let item = ipc::read_file(socket, &id, &mut sink)?;
+    let output = sink
+        .output
+        .ok_or_else(|| CoreError::Invalid("scripd sent no file".into()))?;
+    let path = output.commit(force)?;
+    if json {
+        return print_json(&Response::Item { item });
+    }
+    println!("{}", terminal_safe(&path.display().to_string(), false));
+    Ok(())
+}
+
+/// Prints an item's content; a file's bytes only when stdout is not a terminal.
+fn get(socket: &Path, id: &str, json: bool) -> Result<()> {
+    let request = Request::Get { id: id.to_owned() };
+    let response = ipc::call(socket, &request, &mut Terminal { joining: false })?;
+    if json {
+        return print_json(&response);
+    }
+    let Response::Item { item } = response else {
+        return Err(CoreError::Invalid("unexpected reply from scripd".into()));
+    };
+    if item.kind != ItemKind::File {
+        return print_text(
+            &item,
+            "this clip's content is not here yet; run `scrip sync`",
+        );
+    }
+    if std::io::stdout().is_terminal() {
+        return Err(CoreError::Invalid(
+            "this is a file; save it with `scrip grab <ref>`, or redirect: `scrip get <ref> > out`"
+                .into(),
+        ));
+    }
+    let mut sink = StdoutSink(std::io::stdout().lock());
+    ipc::read_file(socket, &item.id, &mut sink)?;
+    Ok(())
+}
+
+/// The newest feed item matching `pick`, if any.
+fn newest(socket: &Path, pick: impl Fn(&Item) -> bool) -> Option<Result<Item>> {
+    let request = Request::List {
+        limit: NEWEST_WINDOW,
+        query: None,
+    };
+    match ipc::call(socket, &request, &mut Terminal { joining: false }) {
+        Ok(Response::Items { items }) => items.into_iter().find(|i| pick(i)).map(Ok),
+        Ok(_) => Some(Err(CoreError::Invalid(
+            "unexpected reply from scripd".into(),
+        ))),
+        Err(e) => Some(Err(e)),
+    }
+}
+
+fn print_text(item: &Item, missing: &str) -> Result<()> {
+    let text = content_text(item).ok_or_else(|| CoreError::Invalid(missing.into()))?;
+    write_content(&mut std::io::stdout().lock(), &text)
+}
+
+/// Writes a received file into a directory, under its sanitized name.
+struct DirSink {
+    dir: PathBuf,
+    output: Option<OutputFile>,
+}
+
+impl FileSink for DirSink {
+    fn begin(&mut self, item: &Item, _size: u64) -> Result<&mut dyn Write> {
+        let name = item
+            .content
+            .as_ref()
+            .and_then(|c| c.title.as_deref())
+            .unwrap_or("file");
+        let output = self.output.insert(OutputFile::create(&self.dir, name)?);
+        Ok(output.file()?)
+    }
+}
+
+struct StdoutSink<'a>(std::io::StdoutLock<'a>);
+
+impl FileSink for StdoutSink<'_> {
+    fn begin(&mut self, _item: &Item, _size: u64) -> Result<&mut dyn Write> {
+        Ok(&mut self.0)
+    }
 }
 
 fn print_response(command: &Command, response: Response) -> Result<()> {
@@ -134,7 +318,8 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
     match (command, response) {
         (Command::Paste, Response::Items { items }) => {
             let item = items
-                .first()
+                .iter()
+                .find(|i| i.kind != ItemKind::File)
                 .ok_or_else(|| CoreError::Invalid("no clips yet".into()))?;
             let text = content_text(item).ok_or_else(|| {
                 CoreError::Invalid(
@@ -143,11 +328,9 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
             })?;
             write_content(&mut out, &text)?;
         }
-        (Command::Get { .. }, Response::Item { item }) => {
-            let text = content_text(&item).ok_or_else(|| {
-                CoreError::Invalid("this clip's content is not here yet; run `scrip sync`".into())
-            })?;
-            write_content(&mut out, &text)?;
+        (_, Response::Item { item }) if item.kind == ItemKind::File => {
+            let label = scrip_cli::file_label(&item).unwrap_or_default();
+            writeln!(out, "added {}  {label}", short_id(&item.id))?;
         }
         (_, Response::Item { item }) => writeln!(out, "added {}", short_id(&item.id))?,
         (_, Response::Items { items }) => {
@@ -215,16 +398,24 @@ fn write_content(out: &mut impl Write, text: &str) -> Result<()> {
     Ok(())
 }
 
-fn args_or_stdin(args: &[String]) -> Result<String> {
-    if args.is_empty() || (args.len() == 1 && args[0] == "-") {
-        if std::io::stdin().is_terminal() && args.is_empty() {
-            return Err(CoreError::Invalid(
-                "nothing to add: pass text, or pipe it in (`echo hi | scrip add`)".into(),
-            ));
-        }
-        return read_stdin();
+/// Whether `scrip add` takes its clip from standard input.
+fn is_stdin(args: &[String]) -> bool {
+    args.is_empty() || (args.len() == 1 && args[0] == "-")
+}
+
+/// Reads enough of standard input to classify it (see [`classify_input`]).
+fn read_clip() -> Result<Clip> {
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err(CoreError::Invalid(
+            "nothing to add: pass text, or pipe it in (`echo hi | scrip add`)".into(),
+        ));
     }
-    Ok(args.join(" "))
+    let limit = u64::try_from(MAX_INLINE_TEXT + 1).unwrap_or(u64::MAX);
+    let mut prefix = Vec::new();
+    stdin.lock().take(limit).read_to_end(&mut prefix)?;
+    let complete = prefix.len() <= MAX_INLINE_TEXT;
+    Ok(classify_input(prefix, complete))
 }
 
 /// Reads standard input exactly as given, refusing more than one request can carry.

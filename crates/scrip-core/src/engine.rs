@@ -8,6 +8,9 @@
 //!
 //! Burns are final locally: every burn this device sees is recorded in its own `burned` table,
 //! so nothing a peer later writes to the CRDT can bring an item or its content back.
+//!
+//! A file item's content is only its name, MIME type and [`BlobRef`]; the bytes live in the blob
+//! store ([`crate::blobs`]), which keeps exactly the blobs [`Engine::retained_blobs`] names.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;

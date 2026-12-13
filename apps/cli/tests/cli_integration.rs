@@ -67,15 +67,39 @@ fn scrip_cmd(d: &Daemon, args: &[&str]) -> Command {
 }
 
 fn scrip_with_input(d: &Daemon, args: &[&str], input: &str) -> std::io::Result<Output> {
+    scrip_with_bytes(d, args, input.as_bytes())
+}
+
+fn scrip_with_bytes(d: &Daemon, args: &[&str], input: &[u8]) -> std::io::Result<Output> {
     let mut child = scrip_cmd(d, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes())?;
+        stdin.write_all(input)?;
     }
     child.wait_with_output()
+}
+
+/// Runs `scrip`, requiring success; returns raw stdout.
+fn scrip_bytes(d: &Daemon, args: &[&str]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let out = scrip_with_bytes(d, args, b"")?;
+    if !out.status.success() {
+        return Err(format!(
+            "scrip {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into());
+    }
+    Ok(out.stdout)
+}
+
+/// Bytes that are not UTF-8 and span many socket frames.
+fn binary_sample(len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| u8::try_from((i * 31 + i / 997) % 256).unwrap_or(0))
+        .collect()
 }
 
 /// Runs `scrip`, requiring success; returns stdout.
@@ -333,5 +357,84 @@ fn a_newer_invite_replaces_the_older_one() -> TestResult {
     std::io::Read::read_to_string(&mut second_out, &mut rest)?;
     assert!(second.wait_with_output()?.status.success());
     assert!(scrip(&laptop, &["devices"])?.contains("phone"));
+    Ok(())
+}
+
+#[test]
+fn a_dropped_file_is_grabbed_byte_identical_on_another_device() -> TestResult {
+    let laptop = daemon("laptop")?;
+    let phone = daemon("phone")?;
+    let (invite, join) = pair(&laptop, &phone, "y\n")?;
+    assert!(invite.status.success() && join.status.success());
+
+    let work = tempfile::tempdir()?;
+    let data = binary_sample(1_500_000);
+    let source = work.path().join("scan.pdf");
+    std::fs::write(&source, &data)?;
+    let added = scrip(&laptop, &["drop", source.to_str().ok_or("path")?])?;
+    assert!(
+        added.starts_with("added ") && added.contains("scan.pdf (1.4 MiB)"),
+        "{added}"
+    );
+    let listed = scrip(&laptop, &["list"])?;
+    assert!(
+        listed.contains("file") && listed.contains("scan.pdf (1.4 MiB)"),
+        "{listed}"
+    );
+    // Only regular files can be dropped.
+    assert!(scrip(&laptop, &["drop", work.path().to_str().ok_or("path")?]).is_err());
+
+    scrip(&laptop, &["sync"])?;
+    let out = work.path().join("out");
+    std::fs::create_dir(&out)?;
+    let out_str = out.to_str().ok_or("path")?;
+    let saved = scrip(&phone, &["grab", "-o", out_str])?;
+    assert_eq!(saved.trim(), out.join("scan.pdf").display().to_string());
+    assert_eq!(std::fs::read(out.join("scan.pdf"))?, data);
+    // Never over an existing file unless forced.
+    assert!(scrip(&phone, &["grab", "-o", out_str]).is_err());
+    assert_eq!(std::fs::read(out.join("scan.pdf"))?, data);
+    scrip(&phone, &["grab", "-o", out_str, "--force"])?;
+
+    // Piped, `get` prints the bytes themselves.
+    let list = scrip_json(&phone, &["list"])?;
+    let id = list["items"][0]["id"].as_str().ok_or("no id")?.to_owned();
+    assert_eq!(scrip_bytes(&phone, &["get", &id[id.len() - 8..]])?, data);
+    // Burned on the phone, the file is gone from the laptop after a sync.
+    scrip(&phone, &["burn", &id])?;
+    scrip(&phone, &["sync"])?;
+    assert!(scrip(&laptop, &["grab", "-o", out_str, &id]).is_err());
+    Ok(())
+}
+
+#[test]
+fn binary_and_long_stdin_become_files() -> TestResult {
+    let d = daemon("solo")?;
+    let data = binary_sample(200_000);
+    let added = scrip_with_bytes(&d, &["add"], &data)?;
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    assert!(String::from_utf8(added.stdout)?.contains("clip.bin"));
+    let list = scrip_json(&d, &["list"])?;
+    let id = list["items"][0]["id"].as_str().ok_or("no id")?.to_owned();
+    assert_eq!(list["items"][0]["kind"], "file");
+    assert_eq!(scrip_bytes(&d, &["get", &id])?, data);
+
+    // Valid UTF-8 too long for a clip is a text file; short text stays a clip.
+    let long = "line of text\n".repeat(5000);
+    let added = scrip_with_input(&d, &["add"], &long)?;
+    assert!(String::from_utf8(added.stdout)?.contains("clip.txt"));
+    scrip_with_input(&d, &["add"], "short note")?;
+    let list = scrip_json(&d, &["list"])?;
+    let long_id = list["items"][1]["id"].as_str().ok_or("no id")?.to_owned();
+    assert_eq!(scrip_bytes(&d, &["get", &long_id])?, long.as_bytes());
+    assert_eq!(scrip(&d, &["paste"])?, "short note");
+
+    // A tiny binary blob (not valid UTF-8) is a file too.
+    let added = scrip_with_bytes(&d, &["add"], &[0xff, 0x00, 0xfe])?;
+    assert!(String::from_utf8(added.stdout)?.contains("clip.bin (3 B)"));
     Ok(())
 }
