@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use scrip_app::backend::{Backend, ServiceHandle};
+use scrip_app::backend::{Backend, FileSource, ServiceHandle};
 use scrip_app::commands::Scrip;
 use scrip_app::error::ErrorKind;
 use scrip_app::inprocess::{self, SyncTrigger};
 use scrip_app::pairing::PairingSink;
-use scrip_app::share::{self, SharedEntry, StreamOpener};
+use scrip_app::share::{self, OpenFuture, SharedEntry, StreamOpener};
 use scrip_app::view::PairingEvent;
 use scrip_core::ItemKind;
 use scrip_core::model::MAX_INLINE_TEXT;
@@ -26,12 +26,14 @@ const OWN: &str = "com.ashwini.scrip";
 struct TempProvider(HashMap<String, PathBuf>);
 
 impl StreamOpener for TempProvider {
-    fn open(&self, uri: &str) -> std::io::Result<std::fs::File> {
-        let path = self
-            .0
-            .get(uri)
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, uri.to_owned()))?;
-        std::fs::File::open(path)
+    fn open<'a>(&'a self, uri: &'a str) -> OpenFuture<'a> {
+        Box::pin(async move {
+            let path = self
+                .0
+                .get(uri)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, uri.to_owned()))?;
+            Ok(FileSource::File(std::fs::File::open(path)?))
+        })
     }
 }
 
@@ -190,7 +192,7 @@ async fn shared_text_links_and_files_arrive_as_items() -> TestResult {
 struct Counting(TempProvider, Arc<std::sync::atomic::AtomicUsize>);
 
 impl StreamOpener for Counting {
-    fn open(&self, uri: &str) -> std::io::Result<std::fs::File> {
+    fn open<'a>(&'a self, uri: &'a str) -> OpenFuture<'a> {
         self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.0.open(uri)
     }
@@ -386,5 +388,106 @@ async fn the_sync_loop_carries_shares_to_a_paired_device() -> TestResult {
     }
     syncing.abort();
     drop(laptop_service);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn framed_socket_streams_import_and_reject_truncation() -> TestResult {
+    use tokio::io::AsyncWriteExt;
+
+    fn parse_token(hex: &str) -> Result<[u8; share::STREAM_TOKEN_LEN], &'static str> {
+        if hex.len() != share::STREAM_TOKEN_LEN * 2 {
+            return Err("unexpected token length");
+        }
+        let mut out = [0u8; share::STREAM_TOKEN_LEN];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| "bad hex")?;
+        }
+        Ok(out)
+    }
+
+    struct SocketOpener {
+        streams_dir: PathBuf,
+        payloads: HashMap<String, (Vec<u8>, bool)>,
+    }
+
+    impl StreamOpener for SocketOpener {
+        fn open<'a>(&'a self, uri: &'a str) -> OpenFuture<'a> {
+            Box::pin(async move {
+                let (bytes, complete) = self
+                    .payloads
+                    .get(uri)
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, uri))?
+                    .clone();
+                let listener = share::bind_stream_socket(&self.streams_dir)?;
+                let sock_path = listener.socket_path().to_owned();
+                let token = parse_token(&listener.token_hex()).map_err(std::io::Error::other)?;
+                tokio::spawn(async move {
+                    if let Ok(mut sock) = tokio::net::UnixStream::connect(&sock_path).await {
+                        let _ = sock.write_all(&token).await;
+                        for chunk in bytes.chunks(16 * 1024) {
+                            let len = u32::try_from(chunk.len()).unwrap_or(0);
+                            let _ = sock.write_all(&len.to_be_bytes()).await;
+                            let _ = sock.write_all(chunk).await;
+                        }
+                        if complete {
+                            let _ = sock.write_all(&0u32.to_be_bytes()).await;
+                        }
+                        let _ = sock.flush().await;
+                    }
+                });
+                let stream = listener.accept(Duration::from_secs(5)).await?;
+                Ok(FileSource::Stream(stream))
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let (scrip, _service) = phone(&dir.path().join("phone"), "phone").await?;
+    let payload: Vec<u8> = (0..100_000u32).map(|i| (i * 13 % 251) as u8).collect();
+    let opener = SocketOpener {
+        streams_dir: dir.path().join("streams"),
+        payloads: HashMap::from([
+            (
+                "content://com.android.providers.media/good.bin".to_owned(),
+                (payload.clone(), true),
+            ),
+            (
+                "content://com.android.providers.media/cut.bin".to_owned(),
+                (b"partial".to_vec(), false),
+            ),
+        ]),
+    };
+
+    let entries = vec![
+        SharedEntry::Stream {
+            uri: "content://com.android.providers.media/good.bin".into(),
+            name: Some("good.bin".into()),
+            size: Some(payload.len() as u64),
+            mime: None,
+        },
+        SharedEntry::Stream {
+            uri: "content://com.android.providers.media/cut.bin".into(),
+            name: Some("cut.bin".into()),
+            size: Some(7),
+            mime: None,
+        },
+    ];
+    let report = share::route(&scrip, share::plan(entries, OWN), Arc::new(opener)).await;
+    assert_eq!(report.saved.len(), 1, "{:?}", report.failed);
+    assert_eq!(report.failed.len(), 1);
+    assert!(report.failed[0].contains("cut.bin"), "{:?}", report.failed);
+
+    let feed = scrip.feed(None, None).await?;
+    assert_eq!(feed.len(), 1);
+    let saved_item = &feed[0];
+    assert_eq!(
+        saved_item.file.as_ref().map(|f| f.name.as_str()),
+        Some("good.bin")
+    );
+    let out_path = dir.path().join("roundtrip.bin");
+    let saved_path = scrip.save_file(&saved_item.id, &out_path).await?;
+    assert_eq!(std::fs::read(saved_path)?, payload);
     Ok(())
 }

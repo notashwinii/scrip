@@ -80,10 +80,15 @@ impl ServiceStarter {
     }
 }
 
-/// Bytes for a new file item: an open file (or descriptor), or bytes already in memory.
+/// Async stream of file bytes (e.g. from a background Android content-resolver pipe).
+pub type ByteStream =
+    std::pin::Pin<Box<dyn futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send>>;
+
+/// Bytes for a new file item: an open file (or descriptor), bytes in memory, or a byte stream.
 pub enum FileSource {
     File(std::fs::File),
     Bytes(Vec<u8>),
+    Stream(ByteStream),
 }
 
 impl Backend {
@@ -275,11 +280,21 @@ impl Backend {
         match self {
             #[cfg(all(unix, desktop))]
             Self::Socket { path, .. } => {
+                if matches!(source, FileSource::Stream(_)) {
+                    return Err(CommandError::failed(
+                        "streaming sources need the in-process service",
+                    ));
+                }
                 let (path, name) = (path.clone(), name.to_owned());
                 let response = tokio::task::spawn_blocking(move || {
                     let mut reader: Box<dyn std::io::Read + Send> = match source {
                         FileSource::File(file) => Box::new(file),
                         FileSource::Bytes(bytes) => Box::new(std::io::Cursor::new(bytes)),
+                        FileSource::Stream(_) => {
+                            return Err(CoreError::Invalid(
+                                "streaming sources need the in-process service".into(),
+                            ));
+                        }
                     };
                     scrip_core::service::ipc::send_file(&path, &name, &mut reader)
                 })
@@ -303,6 +318,7 @@ impl Backend {
                             .add_file(name, futures_util::stream::iter([chunk]))
                             .await?
                     }
+                    FileSource::Stream(stream) => service.add_file(name, stream).await?,
                 };
                 Ok(item)
             }

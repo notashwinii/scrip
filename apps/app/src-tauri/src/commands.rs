@@ -316,16 +316,7 @@ pub struct SpoolChoice {
 /// Whether `c` could hide or reorder what a confirmation shows: control characters (which URL
 /// parsing silently drops), direction marks and overrides, and invisible format characters.
 pub(crate) fn is_deceptive(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
+    c.is_control() || scrip_core::files::is_format_char(c)
 }
 
 /// The spool URL the person typed, checked and made canonical before they are asked to
@@ -482,6 +473,10 @@ mod tests {
             "https://spool.example.com/\u{1b}[2J",
             "\u{FEFF}https://spool.example.com",
             "https://spool.example.com\u{061C}",
+            "https://spool.\u{00AD}example.com",
+            "https://spool.\u{180E}example.com",
+            "https://spool.example.com/\u{FFF9}live",
+            "https://spool.example.com/\u{E0041}live",
         ] {
             let refused = spool_choice(Some(sneaky));
             assert!(refused.is_err(), "{sneaky:?}");

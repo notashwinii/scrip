@@ -26,6 +26,7 @@ bytes.workspace = true
 futures-util.workspace = true
 scrip-core = { path = "../../../crates/scrip-core" }
 serde.workspace = true
+serde_json.workspace = true
 tauri = { version = "2.13", features = ["tray-icon"] }
 tauri-plugin-clipboard-manager = "2.5"
 tauri-plugin-dialog = "2.9"
@@ -45,6 +46,5 @@ scrip-cli = { path = "../../cli" }
 tauri-plugin-fs = "2.8"
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

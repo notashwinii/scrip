@@ -1,23 +1,34 @@
 package com.ashwini.scrip
 
+import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import android.view.View
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import java.lang.ref.WeakReference
 
 class MainActivity : TauriActivity() {
   companion object {
-    /**
-     * The activity was re-created from saved state (e.g. after Android ended the process in
-     * the background): its intent is the one it was first started with, already handled then.
-     */
     @Volatile
-    var restored = false
+    private var activeRef: WeakReference<Activity>? = null
+
+    /** The live foreground/created activity, if any (never a finishing or destroyed instance). */
+    fun currentActivity(): Activity? {
+      val current = activeRef?.get() ?: return null
+      return if (!current.isFinishing && !current.isDestroyed) current else null
+    }
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
-    restored = savedInstanceState != null
+    activeRef = WeakReference(this)
+    // A share that started the activity lands directly in the process-wide inbox; when Android
+    // recreates the activity from saved state (e.g. after background process death), its launch
+    // intent was already handled earlier and must not be re-queued.
+    if (savedInstanceState == null) {
+      ShareInbox.receive(intent, applicationContext.packageName)
+    }
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
     // Drawing edge to edge, the web view would sit under the status bar, the navigation bar,
@@ -34,5 +45,23 @@ class MainActivity : TauriActivity() {
       view.setPadding(visible.left, visible.top, visible.right, visible.bottom)
       WindowInsetsCompat.CONSUMED
     }
+  }
+
+  override fun onResume() {
+    super.onResume()
+    activeRef = WeakReference(this)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    // Queue before super so shares arriving before plugin registration are never lost.
+    ShareInbox.receive(intent, applicationContext.packageName)
+    super.onNewIntent(intent)
+  }
+
+  override fun onDestroy() {
+    if (activeRef?.get() === this) {
+      activeRef = null
+    }
+    super.onDestroy()
   }
 }

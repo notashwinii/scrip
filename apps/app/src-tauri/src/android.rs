@@ -1,5 +1,6 @@
 //! The Android shell. There is no `scripd` on a phone: the app runs the core in-process
-//! ([`Backend::InProcess`]), keeping its data in the app's private data directory.
+//! ([`Backend::InProcess`]), keeping its data in the app's private data directory (with cloud
+//! backup and device-to-device transfer disabled so device keys never leave the phone).
 //!
 //! - **Start:** the window comes up at once; the service starts in a task and requests wait for
 //!   it (see [`crate::inprocess`]).
@@ -7,18 +8,18 @@
 //!   foreground, at once when it comes back (`WindowEvent::Resumed`), and pauses in the
 //!   background (`WindowEvent::Suspended`).
 //! - **Share to Scrip:** the activity's intent filters take `ACTION_SEND` and
-//!   `ACTION_SEND_MULTIPLE`; the Kotlin plugin `ScripNativePlugin` (in `gen/android`) queues
-//!   what arrives (in memory only), and this side takes it at start and on every resume, plans
-//!   it through [`crate::share`], asks the person in a system dialog listing exactly what will
-//!   be saved, and only then reads and saves it, showing the outcome as a toast. Android lets
-//!   any app start an exported activity with an explicit intent (there is no way to require
-//!   the system chooser), so this confirmation is what keeps another app from adding items,
-//!   or making Scrip read the content URIs it hands over, without the person.
-//! - **Files:** the system picker and "create document" dialog hand over `content://` URIs,
-//!   read and written through descriptors from the content resolver (the fs plugin, used from
-//!   Rust only; the window cannot reach it).
+//!   `ACTION_SEND_MULTIPLE` into a process-wide bounded `ShareInbox` (in Kotlin) that survives
+//!   activity recreation. Rust serializes confirmation through a mutex, queries provider details
+//!   off the UI thread, asks the person in a system dialog listing what will be saved, and only
+//!   then streams approved external `content://` URIs over single-use local Unix sockets on
+//!   background threads, showing the outcome as a toast.
+//! - **Files:** the system picker hands over `content://` URIs streamed the same way; "create
+//!   document" writes through an open descriptor from the content resolver (used from Rust only;
+//!   the window cannot reach it).
 
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::plugin::{PluginHandle, TauriPlugin};
@@ -26,17 +27,24 @@ use tauri::{AppHandle, Manager, RunEvent, WindowEvent, Wry};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tauri_plugin_fs::{FsExt, OpenOptions};
 
-use crate::backend::{Backend, ServiceHandle, ServiceStarter};
+use crate::backend::{Backend, FileSource, ServiceHandle, ServiceStarter};
 use crate::commands::Scrip;
 use crate::error::{CommandError, CommandResult};
 use crate::handlers::native_confirm;
 use crate::inprocess::{SYNC_INTERVAL, SyncTrigger};
-use crate::share::{self, SharedBatch, SharedEntry, StreamOpener};
+use crate::share::{self, OpenFuture, SharedBatch, SharedEntry, StreamOpener};
 use crate::view::ItemView;
 
 /// The Kotlin plugin's package and class (`gen/android/app/src/main/java/...`).
 const NATIVE_PACKAGE: &str = "com.ashwini.scrip";
 const NATIVE_CLASS: &str = "ScripNativePlugin";
+
+/// Serializes share prompts and routing so two quick shares never stack confirmation dialogs.
+struct ShareGate(tokio::sync::Mutex<()>);
+
+/// Private directory under cache holding ephemeral single-use stream sockets.
+#[derive(Clone)]
+struct StreamDir(PathBuf);
 
 /// Runs the Android app until the system ends it.
 pub fn run() -> tauri::Result<()> {
@@ -50,10 +58,13 @@ pub fn run() -> tauri::Result<()> {
             let trigger = trigger.clone();
             move |app| {
                 let data = app.path().app_data_dir()?;
+                let stream_dir = app.path().app_cache_dir()?.join("streams");
                 let (service, starter) = ServiceHandle::starting();
                 let scrip = Scrip::new(Backend::InProcess(service))
                     .with_native_confirm(native_confirm(app.handle().clone()));
                 app.manage(scrip);
+                app.manage(ShareGate(tokio::sync::Mutex::new(())));
+                app.manage(StreamDir(stream_dir));
                 tauri::async_runtime::spawn(start(app.handle().clone(), data, starter, trigger));
                 Ok(())
             }
@@ -93,39 +104,49 @@ async fn start(
         return;
     };
     tauri::async_runtime::spawn(crate::inprocess::sync_loop(service, trigger, SYNC_INTERVAL));
+    let stream_dir = app.state::<StreamDir>().0.clone();
+    share::cleanup_stream_sockets(&stream_dir);
     take_shares(app).await;
 }
 
 /// Adds everything other apps shared since the last call, and says how it went in a toast.
 async fn take_shares(app: AppHandle) {
+    let gate = app.state::<ShareGate>();
+    let _guard = gate.0.lock().await;
     let Some(native) = native(&app) else {
         return;
     };
-    let entries = match native.take_shared().await {
-        Ok(batch) => batch.entries,
-        Err(e) => {
-            tracing::warn!(error = %e, "could not take shared items");
+    let stream_dir = app.state::<StreamDir>().0.clone();
+    loop {
+        let batch = match native.take_shared().await {
+            Ok(batch) => batch,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not take shared items");
+                return;
+            }
+        };
+        if batch.is_empty() {
             return;
         }
-    };
-    if entries.is_empty() {
-        return;
-    }
-    let actions = share::plan(entries, &app.config().identifier);
-    let scrip = app.state::<Scrip>();
-    // The share activity is exported, so any app can send to it directly, without the system
-    // chooser: nothing is read or saved until the person confirms in a system dialog, which
-    // script in the window cannot answer.
-    let ask = |question: String| {
-        crate::handlers::ask_native(&app, "Save to Scrip?", question, "Save to Scrip", "Cancel")
-    };
-    let opener = Arc::new(ContentOpener(app.clone()));
-    let text = match share::confirm_and_route(&scrip, actions, opener, ask).await {
-        Some(report) => report.summary(),
-        None => Some("Nothing saved".to_owned()),
-    };
-    if let Some(text) = text {
-        native.toast(text).await;
+        let actions = share::plan_batch(batch, &app.config().identifier);
+        let scrip = app.state::<Scrip>();
+        // The share activity is exported, so any app can send to it directly, without the system
+        // chooser: nothing is read or saved until the person confirms in a system dialog, which
+        // script in the window cannot answer.
+        let ask = |question: String| {
+            crate::handlers::ask_native(&app, "Save to Scrip?", question, "Save to Scrip", "Cancel")
+        };
+        let opener = Arc::new(ContentOpener {
+            native: native.clone(),
+            stream_dir: stream_dir.clone(),
+        });
+        let text = match share::confirm_and_route(&scrip, actions, opener, ask).await {
+            Some(report) => report.summary(),
+            None => Some("Nothing saved".to_owned()),
+        };
+        if let Some(text) = text {
+            native.toast(text).await;
+        }
     }
 }
 
@@ -150,7 +171,16 @@ pub(crate) async fn add_files(app: &AppHandle, scrip: &Scrip) -> CommandResult<V
         }
     }
     let actions = share::plan(entries, &app.config().identifier);
-    let mut report = share::route(scrip, actions, Arc::new(ContentOpener(app.clone()))).await;
+    let stream_dir = app.state::<StreamDir>().0.clone();
+    let mut report = share::route(
+        scrip,
+        actions,
+        Arc::new(ContentOpener {
+            native: native.clone(),
+            stream_dir,
+        }),
+    )
+    .await;
     report.saved.extend(from_paths);
     match (report.saved.is_empty(), report.failed.first()) {
         (true, Some(why)) => Err(CommandError::failed(why.clone())),
@@ -220,15 +250,24 @@ pub(crate) async fn open_link(app: &AppHandle, url: &url::Url) -> CommandResult<
         .map_err(|e| CommandError::failed(format!("opening the link failed: {e}")))
 }
 
-/// Opens shared `content://` streams through the content resolver.
-struct ContentOpener(AppHandle);
+/// Streams external `content://` URIs through the Kotlin plugin over a single-use Unix socket.
+struct ContentOpener {
+    native: Native,
+    stream_dir: PathBuf,
+}
 
 impl StreamOpener for ContentOpener {
-    fn open(&self, uri: &str) -> std::io::Result<std::fs::File> {
-        let url = url::Url::parse(uri).map_err(std::io::Error::other)?;
-        let mut options = OpenOptions::new();
-        options.read(true);
-        self.0.fs().open(FilePath::Url(url), options)
+    fn open<'a>(&'a self, uri: &'a str) -> OpenFuture<'a> {
+        Box::pin(async move {
+            let listener = share::bind_stream_socket(&self.stream_dir)?;
+            let sock_path = listener.socket_path().to_string_lossy().into_owned();
+            let token_hex = listener.token_hex();
+            if let Err(e) = self.native.open_stream(uri, &sock_path, &token_hex).await {
+                return Err(std::io::Error::other(e.to_string()));
+            }
+            let stream = listener.accept(Duration::from_secs(10)).await?;
+            Ok(FileSource::Stream(stream))
+        })
     }
 }
 
@@ -258,6 +297,14 @@ struct DeviceNameReply {
     manufacturer: Option<String>,
     #[serde(default)]
     model: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenStreamArgs<'a> {
+    uri: &'a str,
+    socket_path: &'a str,
+    token_hex: &'a str,
 }
 
 #[derive(Serialize)]
@@ -296,6 +343,25 @@ impl Native {
 
     async fn take_shared(&self) -> Result<SharedBatch, tauri::plugin::mobile::PluginInvokeError> {
         self.0.run_mobile_plugin_async("takeShared", ()).await
+    }
+
+    async fn open_stream(
+        &self,
+        uri: &str,
+        socket_path: &str,
+        token_hex: &str,
+    ) -> Result<(), tauri::plugin::mobile::PluginInvokeError> {
+        self.0
+            .run_mobile_plugin_async::<serde::de::IgnoredAny>(
+                "openStream",
+                OpenStreamArgs {
+                    uri,
+                    socket_path,
+                    token_hex,
+                },
+            )
+            .await
+            .map(|_| ())
     }
 
     /// What the provider says about `uri`; just the URI if it says nothing.

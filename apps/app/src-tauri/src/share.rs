@@ -12,6 +12,8 @@
 //! URI, or one from this app's own provider, could make Scrip read its own private files (its
 //! keys and database) and send them to every device in the mesh.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use scrip_core::files::{MAX_FILE_SIZE, format_size, sanitize_file_name};
@@ -21,6 +23,12 @@ use serde::Deserialize;
 use crate::backend::FileSource;
 use crate::commands::Scrip;
 use crate::view::ItemView;
+
+#[cfg(unix)]
+pub use stream_socket::{
+    MAX_STREAM_CHUNK, STREAM_ERROR_FRAME, STREAM_TOKEN_LEN, StreamListener, bind_stream_socket,
+    cleanup_stream_sockets,
+};
 
 /// Most entries taken from one share; the rest are reported as not saved.
 pub const MAX_SHARED_ENTRIES: usize = 100;
@@ -43,18 +51,86 @@ pub enum SharedEntry {
         uri: String,
         #[serde(default)]
         name: Option<String>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_optional_size")]
         size: Option<u64>,
         #[serde(default)]
         mime: Option<String>,
     },
 }
 
+/// Accepts signed integers such as Android's `OpenableColumns.SIZE = -1` (unknown size) and
+/// turns negatives into `None` instead of failing the batch.
+fn deserialize_optional_size<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum RawSize {
+        Unsigned(u64),
+        Signed(i64),
+    }
+
+    match Option::<RawSize>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(RawSize::Unsigned(n)) => Ok(Some(n)),
+        Some(RawSize::Signed(n)) => Ok(u64::try_from(n).ok()),
+    }
+}
+
 /// Everything waiting since the last time the native side was asked.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SharedBatch {
-    #[serde(default)]
     pub entries: Vec<SharedEntry>,
+    pub dropped: usize,
+    pub oversized_texts: usize,
+    pub malformed: usize,
+}
+
+impl SharedBatch {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+            && self.dropped == 0
+            && self.oversized_texts == 0
+            && self.malformed == 0
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedBatch {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawBatch {
+            #[serde(default)]
+            entries: Vec<serde_json::Value>,
+            #[serde(default)]
+            dropped: usize,
+            #[serde(default)]
+            oversized_texts: usize,
+        }
+
+        let raw = RawBatch::deserialize(deserializer)?;
+        let mut entries = Vec::with_capacity(raw.entries.len());
+        let mut malformed = 0usize;
+        for item in raw.entries {
+            match serde_json::from_value::<SharedEntry>(item) {
+                Ok(entry) => entries.push(entry),
+                Err(e) => {
+                    tracing::warn!(error = %e, "ignoring unreadable shared entry");
+                    malformed = malformed.saturating_add(1);
+                }
+            }
+        }
+        Ok(Self {
+            entries,
+            dropped: raw.dropped,
+            oversized_texts: raw.oversized_texts,
+            malformed,
+        })
+    }
 }
 
 /// What to do with one shared entry.
@@ -78,16 +154,53 @@ pub enum ShareAction {
 /// Decides what becomes of each entry of a share. `own_package` is this app's id: streams from
 /// its own content providers are refused (see the module docs).
 pub fn plan(entries: Vec<SharedEntry>, own_package: &str) -> Vec<ShareAction> {
-    let total = entries.len();
-    let mut actions: Vec<ShareAction> = entries
+    plan_batch(
+        SharedBatch {
+            entries,
+            ..Default::default()
+        },
+        own_package,
+    )
+}
+
+/// Decides what becomes of each entry of a batch, including counts dropped or refused before
+/// reaching Rust (excess entries, over-long texts, unreadable payloads).
+pub fn plan_batch(batch: SharedBatch, own_package: &str) -> Vec<ShareAction> {
+    let total = batch.entries.len();
+    let mut actions: Vec<ShareAction> = batch
+        .entries
         .into_iter()
         .take(MAX_SHARED_ENTRIES)
         .filter_map(|entry| plan_one(entry, own_package))
         .collect();
-    if total > MAX_SHARED_ENTRIES {
+    let left_out = total
+        .saturating_sub(MAX_SHARED_ENTRIES)
+        .saturating_add(batch.dropped);
+    if left_out > 0 {
         actions.push(ShareAction::Refuse(format!(
-            "only {MAX_SHARED_ENTRIES} items are taken from one share; {} were left out",
-            total - MAX_SHARED_ENTRIES
+            "only {MAX_SHARED_ENTRIES} items are taken from one share; {left_out} were left out"
+        )));
+    }
+    if batch.oversized_texts == 1 {
+        actions.push(ShareAction::Refuse(format!(
+            "the shared text is longer than {}",
+            format_size(MAX_SHARED_TEXT as u64)
+        )));
+    } else if batch.oversized_texts > 1 {
+        actions.push(ShareAction::Refuse(format!(
+            "{} shared texts are longer than {}",
+            batch.oversized_texts,
+            format_size(MAX_SHARED_TEXT as u64)
+        )));
+    }
+    if batch.malformed == 1 {
+        actions.push(ShareAction::Refuse(
+            "a shared item could not be read".to_owned(),
+        ));
+    } else if batch.malformed > 1 {
+        actions.push(ShareAction::Refuse(format!(
+            "{} shared items could not be read",
+            batch.malformed
         )));
     }
     actions
@@ -214,9 +327,12 @@ pub fn extension_for(mime: &str) -> Option<&'static str> {
     Some(ext)
 }
 
+/// Future resolving to an open stream or file for one shared URI.
+pub type OpenFuture<'a> = Pin<Box<dyn Future<Output = std::io::Result<FileSource>> + Send + 'a>>;
+
 /// Opens a shared stream for reading.
 pub trait StreamOpener: Send + Sync {
-    fn open(&self, uri: &str) -> std::io::Result<std::fs::File>;
+    fn open<'a>(&'a self, uri: &'a str) -> OpenFuture<'a>;
 }
 
 /// What a share achieved.
@@ -261,18 +377,13 @@ pub async fn route(
                 .add_stream(&name, FileSource::Bytes(text.into_bytes()))
                 .await
                 .map_err(|e| e.message),
-            ShareAction::File { uri, name, .. } => {
-                let opener = opener.clone();
-                let opened = tokio::task::spawn_blocking(move || opener.open(&uri)).await;
-                match opened {
-                    Ok(Ok(file)) => scrip
-                        .add_stream(&name, FileSource::File(file))
-                        .await
-                        .map_err(|e| format!("{name}: {}", e.message)),
-                    Ok(Err(e)) => Err(format!("{name} could not be read: {e}")),
-                    Err(e) => Err(format!("{name} could not be read: {e}")),
-                }
-            }
+            ShareAction::File { uri, name, .. } => match opener.open(&uri).await {
+                Ok(source) => scrip
+                    .add_stream(&name, source)
+                    .await
+                    .map_err(|e| format!("{name}: {}", e.message)),
+                Err(e) => Err(format!("{name} could not be read: {e}")),
+            },
             ShareAction::Refuse(why) => Err(why),
         };
         match added {
@@ -297,15 +408,15 @@ pub const PREVIEW_CHARS: usize = 80;
 /// refusals), so there is nothing to ask.
 pub fn confirmation_text(actions: &[ShareAction]) -> Option<String> {
     let mut lines = Vec::new();
-    let (mut count, mut total, mut unknown) = (0usize, 0u64, false);
+    let (mut count, mut total, mut has_files, mut unknown) = (0usize, 0u64, false, false);
     for action in actions {
         let line = match action {
             ShareAction::Text(text) => {
-                total += text.len() as u64;
+                total = total.saturating_add(text.len() as u64);
                 format!("• Text: “{}”", preview(text))
             }
             ShareAction::TextFile { name, text } => {
-                total += text.len() as u64;
+                total = total.saturating_add(text.len() as u64);
                 format!(
                     "• Text, as file {name} ({}): “{}”",
                     format_size(text.len() as u64),
@@ -313,10 +424,11 @@ pub fn confirmation_text(actions: &[ShareAction]) -> Option<String> {
                 )
             }
             ShareAction::File { name, size, .. } => {
+                has_files = true;
                 let size = match size {
                     Some(size) => {
-                        total += size;
-                        format_size(*size)
+                        total = total.saturating_add(*size);
+                        format!("{} reported", format_size(*size))
                     }
                     None => {
                         unknown = true;
@@ -347,16 +459,25 @@ pub fn confirmation_text(actions: &[ShareAction]) -> Option<String> {
     } else {
         format!("{count} items")
     };
+    let summary_size = if has_files {
+        let limit = format_size(MAX_FILE_SIZE);
+        if unknown && total == 0 {
+            format!("size unknown (up to {limit} per file)")
+        } else if unknown {
+            format!(
+                "{} reported plus files of unknown size (up to {limit} per file)",
+                format_size(total)
+            )
+        } else {
+            format!("{} reported (up to {limit} per file)", format_size(total))
+        }
+    } else {
+        format_size(total)
+    };
     let mut text = format!(
         "Another app shared this with Scrip. Save it? It will sync to every device in your \
-         mesh.\n\n{}\n\n{items}, {}{}",
+         mesh.\n\n{}\n\n{items}, {summary_size}",
         lines.join("\n"),
-        format_size(total),
-        if unknown {
-            " plus files of unknown size"
-        } else {
-            ""
-        }
     );
     if refused > 0 {
         text.push_str(&format!("\n{refused} other item(s) cannot be saved."));
@@ -409,6 +530,177 @@ where
     Some(route(scrip, actions, opener).await)
 }
 
+#[cfg(unix)]
+mod stream_socket {
+    use std::fmt::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use bytes::BytesMut;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{UnixListener, UnixStream};
+
+    use crate::backend::ByteStream;
+
+    /// Length in bytes of the handshake token required on each single-use stream connection.
+    pub const STREAM_TOKEN_LEN: usize = 32;
+    /// Largest payload chunk accepted per frame (headroom over the 64 KiB reader chunks).
+    pub const MAX_STREAM_CHUNK: usize = 256 * 1024;
+    /// Frame header sentinel sent by the peer when the underlying stream fails mid-read.
+    pub const STREAM_ERROR_FRAME: u32 = u32::MAX;
+
+    /// Single-use local Unix socket waiting for one content stream. Unlinks the socket file on
+    /// accept or when dropped.
+    pub struct StreamListener {
+        listener: UnixListener,
+        path: PathBuf,
+        token: [u8; STREAM_TOKEN_LEN],
+    }
+
+    impl StreamListener {
+        pub fn socket_path(&self) -> &Path {
+            &self.path
+        }
+
+        pub fn token_hex(&self) -> String {
+            let mut out = String::with_capacity(self.token.len() * 2);
+            for b in self.token {
+                let _ = write!(out, "{b:02x}");
+            }
+            out
+        }
+
+        /// Waits at most `timeout` for the writer to connect and send the 32-byte token, unlinks
+        /// the socket file immediately, and returns the framed stream of payload chunks.
+        pub async fn accept(mut self, timeout: Duration) -> std::io::Result<ByteStream> {
+            let (mut stream, _) = tokio::time::timeout(timeout, self.listener.accept())
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for the stream",
+                    )
+                })??;
+            let _ = std::fs::remove_file(&self.path);
+            self.path.clear();
+
+            let mut offered = [0u8; STREAM_TOKEN_LEN];
+            tokio::time::timeout(timeout, stream.read_exact(&mut offered))
+                .await
+                .map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for stream authentication",
+                    )
+                })??;
+            let diff = offered
+                .iter()
+                .zip(self.token.iter())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+            if diff != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "unexpected stream client",
+                ));
+            }
+            Ok(framed_stream(stream))
+        }
+    }
+
+    impl Drop for StreamListener {
+        fn drop(&mut self) {
+            if !self.path.as_os_str().is_empty() {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    /// Creates `dir` (`0700`) if needed and binds a fresh single-use Unix socket inside it.
+    pub fn bind_stream_socket(dir: &Path) -> std::io::Result<StreamListener> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        let name: [u8; 8] = scrip_core::random_bytes().map_err(std::io::Error::other)?;
+        let token: [u8; STREAM_TOKEN_LEN] =
+            scrip_core::random_bytes().map_err(std::io::Error::other)?;
+        let mut hex_name = String::with_capacity(name.len() * 2 + 7);
+        hex_name.push_str("s-");
+        for b in name {
+            let _ = write!(hex_name, "{b:02x}");
+        }
+        hex_name.push_str(".sock");
+        let path = dir.join(hex_name);
+        let listener = UnixListener::bind(&path)?;
+        Ok(StreamListener {
+            listener,
+            path,
+            token,
+        })
+    }
+
+    /// Removes stale `*.sock` files left behind in `dir` after a crash.
+    pub fn cleanup_stream_sockets(dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "sock") {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn framed_stream(stream: UnixStream) -> ByteStream {
+        Box::pin(futures_util::stream::try_unfold(
+            stream,
+            |mut stream| async move {
+                let mut header = [0u8; 4];
+                if let Err(e) = stream.read_exact(&mut header).await {
+                    return Err(if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "the provider stopped sending the file",
+                        )
+                    } else {
+                        e
+                    });
+                }
+                let len = u32::from_be_bytes(header);
+                if len == 0 {
+                    return Ok(None);
+                }
+                if len == STREAM_ERROR_FRAME {
+                    return Err(std::io::Error::other(
+                        "the provider failed while reading the file",
+                    ));
+                }
+                let len = usize::try_from(len).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, "stream chunk too large")
+                })?;
+                if len > MAX_STREAM_CHUNK {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "stream chunk exceeded limit",
+                    ));
+                }
+                let mut buf = BytesMut::zeroed(len);
+                stream.read_exact(&mut buf).await.map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                        std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "the provider stopped sending the file",
+                        )
+                    } else {
+                        e
+                    }
+                })?;
+                Ok(Some((buf.freeze(), stream)))
+            },
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,13 +717,15 @@ mod tests {
     }
 
     #[test]
-    fn the_native_payload_parses() -> Result<(), serde_json::Error> {
+    fn the_native_payload_parses_resiliently() -> Result<(), serde_json::Error> {
         let batch: SharedBatch = serde_json::from_str(
             r#"{"entries":[
                 {"kind":"text","text":"https://example.com/a"},
                 {"kind":"stream","uri":"content://media/external/images/1","name":"IMG_1.jpg","size":42,"mime":"image/jpeg"},
+                {"kind":"stream","uri":"content://media/external/docs/2","size":-1},
+                {"kind":"blob"},
                 {"kind":"stream","uri":"content://x/y"}
-            ]}"#,
+            ],"dropped":3,"oversizedTexts":1}"#,
         )?;
         assert_eq!(
             batch.entries,
@@ -445,12 +739,15 @@ mod tests {
                     Some(42),
                     Some("image/jpeg")
                 ),
+                stream("content://media/external/docs/2", None, None, None),
                 stream("content://x/y", None, None, None),
             ]
         );
+        assert_eq!(batch.dropped, 3);
+        assert_eq!(batch.oversized_texts, 1);
+        assert_eq!(batch.malformed, 1);
         let empty: SharedBatch = serde_json::from_str("{}")?;
-        assert!(empty.entries.is_empty());
-        assert!(serde_json::from_str::<SharedBatch>(r#"{"entries":[{"kind":"blob"}]}"#).is_err());
+        assert!(empty.is_empty());
         Ok(())
     }
 
@@ -591,10 +888,15 @@ mod tests {
         );
         let text = confirmation_text(&actions).ok_or("nothing to ask")?;
         assert!(text.contains("• Text: “line one line two [2J”"), "{text}");
-        assert!(text.contains("• File: IMG_1.jpg (2.0 KiB)"), "{text}");
+        assert!(
+            text.contains("• File: IMG_1.jpg (2.0 KiB reported)"),
+            "{text}"
+        );
         assert!(text.contains("• File: clip.mp4 (size unknown)"), "{text}");
         assert!(
-            text.contains("3 items, 2.0 KiB plus files of unknown size"),
+            text.contains(
+                "3 items, 2.0 KiB reported plus files of unknown size (up to 1.0 GiB per file)"
+            ),
             "{text}"
         );
         assert!(text.contains("1 other item(s) cannot be saved"), "{text}");
@@ -603,6 +905,47 @@ mod tests {
         // Only refusals: nothing to ask.
         let refused = plan(vec![stream("file:///x", None, None, None)], OWN);
         assert_eq!(confirmation_text(&refused), None);
+
+        // Files whose size is completely unknown avoid implying "0 B reported".
+        let unknown_only = plan(
+            vec![stream("content://p/1", Some("doc.pdf"), None, None)],
+            OWN,
+        );
+        let unknown_text = confirmation_text(&unknown_only).ok_or("nothing to ask")?;
+        assert!(
+            unknown_text.contains("1 item, size unknown (up to 1.0 GiB per file)"),
+            "{unknown_text}"
+        );
+
+        // Reported-size-only file batch omits "plus files of unknown size".
+        let reported_only = plan(
+            vec![stream("content://p/1", Some("doc.pdf"), Some(4096), None)],
+            OWN,
+        );
+        let reported_text = confirmation_text(&reported_only).ok_or("nothing to ask")?;
+        assert!(
+            reported_text.contains("1 item, 4.0 KiB reported (up to 1.0 GiB per file)"),
+            "{reported_text}"
+        );
+
+        // Text-only batch prints exact text length without "reported".
+        let text_only = plan(
+            vec![SharedEntry::Text {
+                text: "hello".into(),
+            }],
+            OWN,
+        );
+        let text_only_prompt = confirmation_text(&text_only).ok_or("nothing to ask")?;
+        assert!(
+            text_only_prompt.contains("1 item, 5 B"),
+            "{text_only_prompt}"
+        );
+        assert!(!text_only_prompt.contains("reported"), "{text_only_prompt}");
+
+        // Preview strips full Unicode Cf range (soft hyphen, Mongolian vowel sep, interlinear, tag).
+        let sneak = "he\u{00AD}ll\u{180E}o\u{FFF9}\u{E0041}world";
+        let shown = preview(sneak);
+        assert_eq!(shown, "he ll o world");
         Ok(())
     }
 
@@ -634,6 +977,24 @@ mod tests {
         assert_eq!(actions.len(), MAX_SHARED_ENTRIES + 1);
         assert!(
             matches!(actions.last(), Some(ShareAction::Refuse(why)) if why.contains("3 were left out"))
+        );
+
+        let batch = SharedBatch {
+            entries: vec![SharedEntry::Text { text: "ok".into() }],
+            dropped: 2,
+            oversized_texts: 2,
+            malformed: 1,
+        };
+        let batch_actions = plan_batch(batch, OWN);
+        assert_eq!(batch_actions.len(), 4);
+        assert!(
+            matches!(&batch_actions[1], ShareAction::Refuse(why) if why.contains("2 were left out"))
+        );
+        assert!(
+            matches!(&batch_actions[2], ShareAction::Refuse(why) if why.contains("2 shared texts are longer"))
+        );
+        assert!(
+            matches!(&batch_actions[3], ShareAction::Refuse(why) if why == "a shared item could not be read")
         );
     }
 
@@ -691,5 +1052,176 @@ mod tests {
             summary_line(0, &failed).as_deref(),
             Some("Not saved: big.iso is larger than the 1.0 GiB limit")
         );
+    }
+
+    #[cfg(unix)]
+    fn decode_hex_32(hex: &str) -> Result<[u8; STREAM_TOKEN_LEN], &'static str> {
+        if hex.len() != STREAM_TOKEN_LEN * 2 {
+            return Err("bad hex token length");
+        }
+        let mut out = [0u8; STREAM_TOKEN_LEN];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| "bad hex")?;
+        }
+        Ok(out)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_socket_transfers_chunks_and_unlinks_socket()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use futures_util::TryStreamExt;
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir()?;
+        let streams = dir.path().join("streams");
+        let stale = streams.join("stale.sock");
+        std::fs::create_dir_all(&streams)?;
+        std::fs::write(&stale, b"stale")?;
+        let keep = streams.join("keep.txt");
+        std::fs::write(&keep, b"keep")?;
+        cleanup_stream_sockets(&streams);
+        assert!(!stale.exists());
+        assert!(keep.exists());
+
+        // Multi-chunk transfer succeeds and unlinks its socket on accept.
+        let listener = bind_stream_socket(&streams)?;
+        let sock_path = listener.socket_path().to_owned();
+        let token = decode_hex_32(&listener.token_hex())?;
+        assert!(sock_path.exists());
+        let writer = tokio::spawn({
+            let sock_path = sock_path.clone();
+            async move {
+                let mut sock = tokio::net::UnixStream::connect(&sock_path).await?;
+                sock.write_all(&token).await?;
+                sock.write_all(&5u32.to_be_bytes()).await?;
+                sock.write_all(b"hello").await?;
+                sock.write_all(&6u32.to_be_bytes()).await?;
+                sock.write_all(b" world").await?;
+                sock.write_all(&0u32.to_be_bytes()).await?;
+                sock.flush().await?;
+                Ok::<_, std::io::Error>(())
+            }
+        });
+        let stream = listener.accept(std::time::Duration::from_secs(5)).await?;
+        assert!(!sock_path.exists());
+        let chunks: Vec<bytes::Bytes> = stream.try_collect().await?;
+        writer.await??;
+        let combined: Vec<u8> = chunks.into_iter().flat_map(|c| c.to_vec()).collect();
+        assert_eq!(combined, b"hello world");
+
+        // Zero-byte file (EOF trailer immediately after handshake) produces empty bytes.
+        let listener = bind_stream_socket(&streams)?;
+        let sock_path = listener.socket_path().to_owned();
+        let token = decode_hex_32(&listener.token_hex())?;
+        let writer = tokio::spawn(async move {
+            let mut sock = tokio::net::UnixStream::connect(&sock_path).await?;
+            sock.write_all(&token).await?;
+            sock.write_all(&0u32.to_be_bytes()).await?;
+            sock.flush().await?;
+            Ok::<_, std::io::Error>(())
+        });
+        let stream = listener.accept(std::time::Duration::from_secs(5)).await?;
+        let chunks: Vec<bytes::Bytes> = stream.try_collect().await?;
+        writer.await??;
+        assert!(chunks.is_empty());
+
+        // Dropping an unused listener removes the socket file.
+        let unused = bind_stream_socket(&streams)?;
+        let unused_path = unused.socket_path().to_owned();
+        assert!(unused_path.exists());
+        drop(unused);
+        assert!(!unused_path.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stream_socket_rejects_bad_auth_truncation_errors_and_oversized_frames()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use futures_util::TryStreamExt;
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir()?;
+        let streams = dir.path().join("streams");
+
+        // Wrong handshake token -> PermissionDenied.
+        let listener = bind_stream_socket(&streams)?;
+        let sock_path = listener.socket_path().to_owned();
+        let writer = tokio::spawn(async move {
+            let mut sock = tokio::net::UnixStream::connect(&sock_path).await?;
+            sock.write_all(&[0xAAu8; STREAM_TOKEN_LEN]).await?;
+            sock.flush().await?;
+            Ok::<_, std::io::Error>(())
+        });
+        let err = match listener.accept(std::time::Duration::from_secs(5)).await {
+            Ok(_) => return Err("expected permission denied".into()),
+            Err(e) => e,
+        };
+        writer.await??;
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // Truncated stream (closes without 0-length EOF trailer) -> UnexpectedEof.
+        let listener = bind_stream_socket(&streams)?;
+        let sock_path = listener.socket_path().to_owned();
+        let token = decode_hex_32(&listener.token_hex())?;
+        let writer = tokio::spawn(async move {
+            let mut sock = tokio::net::UnixStream::connect(&sock_path).await?;
+            sock.write_all(&token).await?;
+            sock.write_all(&4u32.to_be_bytes()).await?;
+            sock.write_all(b"part").await?;
+            sock.flush().await?;
+            Ok::<_, std::io::Error>(())
+        });
+        let stream = listener.accept(std::time::Duration::from_secs(5)).await?;
+        let err = stream
+            .try_collect::<Vec<_>>()
+            .await
+            .err()
+            .ok_or("expected truncation error")?;
+        writer.await??;
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // Error frame from provider -> error.
+        let listener = bind_stream_socket(&streams)?;
+        let sock_path = listener.socket_path().to_owned();
+        let token = decode_hex_32(&listener.token_hex())?;
+        let writer = tokio::spawn(async move {
+            let mut sock = tokio::net::UnixStream::connect(&sock_path).await?;
+            sock.write_all(&token).await?;
+            sock.write_all(&STREAM_ERROR_FRAME.to_be_bytes()).await?;
+            sock.flush().await?;
+            Ok::<_, std::io::Error>(())
+        });
+        let stream = listener.accept(std::time::Duration::from_secs(5)).await?;
+        let err = stream
+            .try_collect::<Vec<_>>()
+            .await
+            .err()
+            .ok_or("expected error frame failure")?;
+        writer.await??;
+        assert!(err.to_string().contains("failed while reading"));
+
+        // Oversized chunk frame -> InvalidData.
+        let listener = bind_stream_socket(&streams)?;
+        let sock_path = listener.socket_path().to_owned();
+        let token = decode_hex_32(&listener.token_hex())?;
+        let writer = tokio::spawn(async move {
+            let mut sock = tokio::net::UnixStream::connect(&sock_path).await?;
+            sock.write_all(&token).await?;
+            let too_big = u32::try_from(MAX_STREAM_CHUNK + 1).unwrap_or(u32::MAX - 1);
+            sock.write_all(&too_big.to_be_bytes()).await?;
+            sock.flush().await?;
+            Ok::<_, std::io::Error>(())
+        });
+        let stream = listener.accept(std::time::Duration::from_secs(5)).await?;
+        let err = stream
+            .try_collect::<Vec<_>>()
+            .await
+            .err()
+            .ok_or("expected invalid data")?;
+        writer.await??;
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        Ok(())
     }
 }
