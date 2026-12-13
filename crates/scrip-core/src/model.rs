@@ -182,7 +182,7 @@ fn put_str(h: &mut blake3::Hasher, s: &str) -> Option<()> {
 }
 
 /// What the feed shows: metadata plus content once this device has it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
     pub kind: ItemKind,

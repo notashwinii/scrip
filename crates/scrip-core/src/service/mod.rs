@@ -1,0 +1,632 @@
+//! The device service: one engine plus its mesh node, driven by [`Request`]s.
+//!
+//! [`Service`] is the in-process form (mobile apps embed it directly). On desktop, `scripd`
+//! owns the one [`Service`] for a data directory and serves it to the `scrip` CLI over a local
+//! Unix socket ([`ipc`]), so a single process ever touches the database.
+//!
+//! Pairing needs a person: [`Prompter`] carries the invite text out to them and asks them to
+//! confirm the six-digit code. An inviting device approves joiners only while an
+//! [`Request::Invite`] is running, so a leaked invite is useless once nobody is waiting on it.
+
+#[cfg(unix)]
+pub mod ipc;
+
+use std::future::Future;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, mpsc, oneshot};
+
+use crate::engine::{DB_FILE, Engine, now_ms};
+use crate::error::{CoreError, Result};
+use crate::model::{Item, NewItem};
+use crate::net::{Confirm, MeshNode, NetConfig, PairingPrompt, SharedEngine, with_engine};
+use scrip_proto::ticket::{PairingTicket, TICKET_TTL_SECS};
+
+/// Most items a reference is resolved against (the feed is far smaller in practice).
+const RESOLVE_WINDOW: u32 = 10_000;
+
+/// One operation on the service.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+    /// This device's identity and mesh summary.
+    Status,
+    /// Adds a clip: a lone http(s) URL becomes a link, anything else text.
+    Add { text: String },
+    /// The feed, newest first, optionally filtered by a search query.
+    List {
+        limit: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+    },
+    /// One item, by full id or a unique suffix of it.
+    Get { id: String },
+    /// Burns an item on every device: its content is destroyed everywhere.
+    Burn { id: String },
+    /// Pins or unpins an item (pinned items do not expire).
+    Pin { id: String, pinned: bool },
+    /// The shared scratchpad.
+    Pad,
+    /// Replaces the shared scratchpad.
+    SetPad { text: String },
+    /// The devices in this mesh.
+    Devices,
+    /// Syncs with every other device now.
+    Sync,
+    /// Mints an invite, hands it to the [`Prompter`], and waits for one device to join.
+    Invite,
+    /// Joins the mesh behind an invite (after the person confirms the code).
+    Join { ticket: String },
+}
+
+/// What a [`Request`] returns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Response {
+    Status(Status),
+    Item {
+        item: Item,
+    },
+    Items {
+        items: Vec<Item>,
+    },
+    Pad {
+        text: String,
+    },
+    Devices {
+        devices: Vec<DeviceView>,
+    },
+    Synced {
+        results: Vec<SyncOutcome>,
+    },
+    /// The person approved a joiner; it is now adopting the mesh and syncing.
+    Approved {
+        peer_id: String,
+        peer_name: String,
+    },
+    /// This device joined a mesh and ran its first sync.
+    Joined {
+        inviter_id: String,
+    },
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub node_id: String,
+    pub name: String,
+    pub paired: bool,
+    pub devices: usize,
+    pub items: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceView {
+    pub node_id: String,
+    pub name: String,
+    pub this_device: bool,
+}
+
+/// The outcome of syncing with one device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncOutcome {
+    pub node_id: String,
+    pub name: String,
+    /// `None` on success, else why the device could not be synced (often: it is offline).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub received: usize,
+    pub sent: usize,
+}
+
+/// Reaches the person using the service while pairing.
+pub trait Prompter: Send {
+    /// Shows a freshly minted invite to pass to the joining device.
+    fn ticket(&mut self, ticket: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Asks whether the other device shows the same code; `true` only on explicit approval.
+    fn confirm(&mut self, prompt: &PairingPrompt) -> impl Future<Output = bool> + Send;
+}
+
+/// A prompter for requests that never pair: shows nothing and approves nothing.
+pub struct NoPrompts;
+
+impl Prompter for NoPrompts {
+    async fn ticket(&mut self, _ticket: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn confirm(&mut self, _prompt: &PairingPrompt) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ServiceConfig {
+    pub data_dir: PathBuf,
+    pub device_name: String,
+    /// No relays or address lookup: direct addresses only (tests, offline LAN).
+    pub offline: bool,
+    pub bind: SocketAddr,
+}
+
+type Ask = (PairingPrompt, oneshot::Sender<bool>);
+
+/// The invite session currently allowed to approve joiners, if any.
+#[derive(Default)]
+struct Approver {
+    session: Mutex<Option<(u64, mpsc::Sender<Ask>)>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+impl Approver {
+    fn open(&self) -> (u64, mpsc::Receiver<Ask>) {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(1);
+        // A newer invite replaces an older one still waiting.
+        *self.session.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, tx));
+        (id, rx)
+    }
+
+    fn close(&self, id: u64) {
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if session.as_ref().is_some_and(|(open, _)| *open == id) {
+            *session = None;
+        }
+    }
+
+    fn current(&self) -> Option<mpsc::Sender<Ask>> {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|(_, tx)| tx.clone())
+    }
+}
+
+/// Closes an invite session however its request ends.
+struct SessionGuard<'a>(&'a Approver, u64);
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.close(self.1);
+    }
+}
+
+/// A confirm callback that forwards each prompt into `tx` and waits for the answer.
+fn forwarding_confirm(tx: mpsc::Sender<Ask>) -> Confirm {
+    Arc::new(move |prompt| {
+        let tx = tx.clone();
+        Box::pin(async move { ask(&tx, prompt).await })
+    })
+}
+
+async fn ask(tx: &mpsc::Sender<Ask>, prompt: PairingPrompt) -> bool {
+    let (answer, reply) = oneshot::channel();
+    if tx.send((prompt, answer)).await.is_err() {
+        return false;
+    }
+    reply.await.unwrap_or(false)
+}
+
+pub struct Service {
+    engine: SharedEngine,
+    node: MeshNode,
+    approver: Arc<Approver>,
+    changed: Arc<Notify>,
+    /// Held for the service's lifetime: one owner per data directory.
+    #[cfg(unix)]
+    _lock: std::fs::File,
+}
+
+impl Service {
+    /// Opens the data directory (refusing one another live service owns) and starts the mesh
+    /// node.
+    pub async fn start(config: ServiceConfig) -> Result<Self> {
+        let dir = config.data_dir.clone();
+        #[cfg(unix)]
+        let lock = tokio::task::spawn_blocking({
+            let dir = dir.clone();
+            move || lock_data_dir(&dir)
+        })
+        .await
+        .map_err(|e| CoreError::Invalid(e.to_string()))??;
+        let name = config.device_name.clone();
+        let engine = tokio::task::spawn_blocking(move || Engine::open(&dir, name))
+            .await
+            .map_err(|e| CoreError::Invalid(e.to_string()))??;
+        let engine: SharedEngine = Arc::new(Mutex::new(engine));
+        let approver = Arc::new(Approver::default());
+        let approve_joiner: Confirm = {
+            let approver = approver.clone();
+            Arc::new(move |prompt| {
+                let session = approver.current();
+                Box::pin(async move {
+                    match session {
+                        Some(tx) => ask(&tx, prompt).await,
+                        None => false,
+                    }
+                })
+            })
+        };
+        let node = MeshNode::spawn(
+            engine.clone(),
+            NetConfig {
+                device_name: config.device_name,
+                offline: config.offline,
+                bind: config.bind,
+                approve_joiner,
+            },
+        )
+        .await?;
+        Ok(Self {
+            engine,
+            node,
+            approver,
+            changed: Arc::default(),
+            #[cfg(unix)]
+            _lock: lock,
+        })
+    }
+
+    /// Signalled whenever local data changes, so a background loop can sync soon.
+    pub fn changed(&self) -> Arc<Notify> {
+        self.changed.clone()
+    }
+
+    pub async fn is_paired(&self) -> Result<bool> {
+        with_engine(&self.engine, |e| Ok(e.is_paired())).await
+    }
+
+    pub async fn handle<P: Prompter>(
+        &self,
+        request: Request,
+        prompter: &mut P,
+    ) -> Result<Response> {
+        let now = now_ms();
+        match request {
+            Request::Status => self.status().await.map(Response::Status),
+            Request::Add { text } => {
+                let new = new_item(&text)?;
+                let item = with_engine(&self.engine, move |e| e.add(new, now)).await?;
+                self.changed.notify_one();
+                Ok(Response::Item { item })
+            }
+            Request::List { limit, query } => {
+                let items = with_engine(&self.engine, move |e| {
+                    e.feed(now, query.as_deref(), limit, 0)
+                })
+                .await?;
+                Ok(Response::Items { items })
+            }
+            Request::Get { id } => {
+                let id = self.resolve(&id).await?;
+                let item = with_engine(&self.engine, move |e| e.item(&id)).await?;
+                Ok(Response::Item { item })
+            }
+            Request::Burn { id } => {
+                let id = self.resolve(&id).await?;
+                with_engine(&self.engine, move |e| e.burn(&id)).await?;
+                self.changed.notify_one();
+                Ok(Response::Done)
+            }
+            Request::Pin { id, pinned } => {
+                let id = self.resolve(&id).await?;
+                with_engine(&self.engine, move |e| e.set_pinned(&id, pinned)).await?;
+                self.changed.notify_one();
+                Ok(Response::Done)
+            }
+            Request::Pad => {
+                let text = with_engine(&self.engine, |e| Ok(e.scratchpad())).await?;
+                Ok(Response::Pad { text })
+            }
+            Request::SetPad { text } => {
+                with_engine(&self.engine, move |e| e.set_scratchpad(&text)).await?;
+                self.changed.notify_one();
+                Ok(Response::Done)
+            }
+            Request::Devices => Ok(Response::Devices {
+                devices: self.devices().await?,
+            }),
+            Request::Sync => Ok(Response::Synced {
+                results: self.sync_now().await?,
+            }),
+            Request::Invite => self.invite(prompter).await,
+            Request::Join { ticket } => self.join(&ticket, prompter).await,
+        }
+    }
+
+    /// Syncs with every other device; each outcome says whether that device was reached.
+    pub async fn sync_now(&self) -> Result<Vec<SyncOutcome>> {
+        let names: std::collections::HashMap<String, String> = self
+            .devices()
+            .await?
+            .into_iter()
+            .map(|d| (d.node_id, d.name))
+            .collect();
+        Ok(self
+            .node
+            .sync_all()
+            .await?
+            .into_iter()
+            .map(|(node_id, result)| {
+                let name = names.get(&node_id).cloned().unwrap_or_default();
+                match result {
+                    Ok(r) => SyncOutcome {
+                        node_id,
+                        name,
+                        error: None,
+                        received: r.content_received + r.burns_received,
+                        sent: r.content_sent,
+                    },
+                    Err(e) => SyncOutcome {
+                        node_id,
+                        name,
+                        error: Some(e.to_string()),
+                        received: 0,
+                        sent: 0,
+                    },
+                }
+            })
+            .collect())
+    }
+
+    pub async fn shutdown(self) -> Result<()> {
+        self.node.shutdown().await
+    }
+
+    async fn status(&self) -> Result<Status> {
+        let node_id = hex::encode(self.node.id().as_bytes());
+        let id = node_id.clone();
+        with_engine(&self.engine, move |e| {
+            let devices = e.devices();
+            let name = devices
+                .iter()
+                .find(|d| d.node_id == id)
+                .map(|d| d.name.clone())
+                .unwrap_or_default();
+            Ok(Status {
+                node_id: id,
+                name,
+                paired: e.is_paired(),
+                devices: devices.len(),
+                items: e.feed(now_ms(), None, RESOLVE_WINDOW, 0)?.len(),
+            })
+        })
+        .await
+    }
+
+    async fn devices(&self) -> Result<Vec<DeviceView>> {
+        let own = hex::encode(self.node.id().as_bytes());
+        let mut devices: Vec<DeviceView> = with_engine(&self.engine, |e| Ok(e.devices()))
+            .await?
+            .into_iter()
+            .map(|d| DeviceView {
+                this_device: d.node_id == own,
+                node_id: d.node_id,
+                name: d.name,
+            })
+            .collect();
+        devices.sort_by(|a, b| (!a.this_device, &a.name).cmp(&(!b.this_device, &b.name)));
+        Ok(devices)
+    }
+
+    /// A full item id, or the one feed item whose id ends with `reference`.
+    async fn resolve(&self, reference: &str) -> Result<String> {
+        let reference = reference.trim().to_ascii_lowercase();
+        if crate::doc::is_item_id(&reference) {
+            return Ok(reference);
+        }
+        let ids: Vec<String> = with_engine(&self.engine, |e| {
+            Ok(e.feed(now_ms(), None, RESOLVE_WINDOW, 0)?
+                .into_iter()
+                .map(|i| i.id)
+                .collect())
+        })
+        .await?;
+        resolve_reference(&reference, &ids)
+    }
+
+    async fn invite<P: Prompter>(&self, prompter: &mut P) -> Result<Response> {
+        let ticket = self.node.invite().await?;
+        let (session, mut asks) = self.approver.open();
+        let _guard = SessionGuard(&self.approver, session);
+        prompter.ticket(&ticket.encode()?).await?;
+        let wait = Duration::from_secs(TICKET_TTL_SECS);
+        let Ok(Some((prompt, answer))) = tokio::time::timeout(wait, asks.recv()).await else {
+            return Err(CoreError::Invalid(
+                "the invite expired before a device used it".into(),
+            ));
+        };
+        let approved = prompter.confirm(&prompt).await;
+        let _ = answer.send(approved);
+        if !approved {
+            return Err(CoreError::Invalid("pairing declined on this device".into()));
+        }
+        Ok(Response::Approved {
+            peer_id: prompt.peer_id,
+            peer_name: prompt.peer_name,
+        })
+    }
+
+    async fn join<P: Prompter>(&self, ticket: &str, prompter: &mut P) -> Result<Response> {
+        let ticket = PairingTicket::decode(ticket.trim())?;
+        let inviter_id = hex::encode(ticket.node_id);
+        let (tx, mut asks) = mpsc::channel::<Ask>(1);
+        let confirm = forwarding_confirm(tx);
+        let joining = self.node.join(&ticket, &confirm);
+        tokio::pin!(joining);
+        let result = loop {
+            tokio::select! {
+                result = &mut joining => break result,
+                Some((prompt, answer)) = asks.recv() => {
+                    let approved = prompter.confirm(&prompt).await;
+                    let _ = answer.send(approved);
+                }
+            }
+        };
+        result?;
+        self.changed.notify_one();
+        Ok(Response::Joined { inviter_id })
+    }
+}
+
+/// A lone http(s) URL becomes a link; anything else is text.
+fn new_item(text: &str) -> Result<NewItem> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Invalid("nothing to add".into()));
+    }
+    let lone_url = !trimmed.contains(char::is_whitespace)
+        && url::Url::parse(trimmed).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+    Ok(if lone_url {
+        NewItem::Link {
+            url: trimmed.to_owned(),
+            title: None,
+        }
+    } else {
+        NewItem::Text {
+            text: text.to_owned(),
+        }
+    })
+}
+
+/// The one id ending with `reference` (at least 4 characters, to keep references deliberate).
+fn resolve_reference(reference: &str, ids: &[String]) -> Result<String> {
+    if reference.len() < 4 {
+        return Err(CoreError::Invalid(
+            "item reference must be at least 4 characters".into(),
+        ));
+    }
+    let mut matches = ids.iter().filter(|id| id.ends_with(reference));
+    match (matches.next(), matches.next()) {
+        (Some(id), None) => Ok(id.clone()),
+        (None, _) => Err(CoreError::Invalid(format!("no item matches {reference}"))),
+        (Some(_), Some(_)) => Err(CoreError::Invalid(format!(
+            "{reference} matches several items; use more characters"
+        ))),
+    }
+}
+
+/// Creates the data directory (0700) and takes an exclusive lock on it, so two services never
+/// own one database (each keeps state in memory that a second writer would silently corrupt).
+#[cfg(unix)]
+fn lock_data_dir(dir: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+        .open(dir.join(format!("{DB_FILE}-lock")))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
+        |_| CoreError::Invalid("another scrip service is already using this data directory".into()),
+    )?;
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lone_urls_become_links_and_everything_else_text() -> Result<()> {
+        assert!(matches!(
+            new_item("  https://example.com/a?b=c \n")?,
+            NewItem::Link { url, .. } if url == "https://example.com/a?b=c"
+        ));
+        assert!(matches!(
+            new_item("see https://example.com")?,
+            NewItem::Text { .. }
+        ));
+        assert!(matches!(
+            new_item("ftp://example.com")?,
+            NewItem::Text { .. }
+        ));
+        assert!(matches!(
+            new_item("line one\nline two")?,
+            NewItem::Text { text } if text == "line one\nline two"
+        ));
+        assert!(new_item(" \n\t").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn references_resolve_by_unique_suffix() -> Result<()> {
+        let ids = vec![
+            "0190a1b2-0000-7000-8000-00000000aaaa".to_owned(),
+            "0190a1b2-0000-7000-8000-00000000baaa".to_owned(),
+        ];
+        assert_eq!(resolve_reference("baaa", &ids)?, ids[1]);
+        assert_eq!(resolve_reference("aaaa", &ids)?, ids[0]);
+        assert_eq!(resolve_reference("0aaaa", &ids)?, ids[0]);
+        assert!(resolve_reference("aaa", &ids).is_err(), "too short");
+        assert!(resolve_reference("ffff", &ids).is_err(), "no match");
+        let shared = vec![
+            "0190a1b2-0000-7000-8000-000011112222".to_owned(),
+            "0190a1b2-0000-7000-8000-000033332222".to_owned(),
+        ];
+        assert!(resolve_reference("2222", &shared).is_err(), "ambiguous");
+        assert_eq!(resolve_reference("12222", &shared)?, shared[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn requests_and_responses_round_trip_as_json() -> Result<()> {
+        let requests = [
+            Request::Status,
+            Request::Add {
+                text: "hi\n".into(),
+            },
+            Request::List {
+                limit: 5,
+                query: None,
+            },
+            Request::Pin {
+                id: "abcd".into(),
+                pinned: true,
+            },
+            Request::Join {
+                ticket: "scrip://pair/x".into(),
+            },
+        ];
+        for r in requests {
+            let json = serde_json::to_string(&r).map_err(|e| CoreError::Invalid(e.to_string()))?;
+            let back: Request =
+                serde_json::from_str(&json).map_err(|e| CoreError::Invalid(e.to_string()))?;
+            assert_eq!(back, r);
+        }
+        let json = r#"{"op":"list","limit":3}"#;
+        let parsed: Request =
+            serde_json::from_str(json).map_err(|e| CoreError::Invalid(e.to_string()))?;
+        assert_eq!(
+            parsed,
+            Request::List {
+                limit: 3,
+                query: None
+            }
+        );
+        assert!(serde_json::from_str::<Request>(r#"{"op":"drop_tables"}"#).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_data_directory_has_one_owner_at_a_time() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let first = lock_data_dir(dir.path())?;
+        assert!(lock_data_dir(dir.path()).is_err());
+        drop(first);
+        assert!(lock_data_dir(dir.path()).is_ok());
+        Ok(())
+    }
+}

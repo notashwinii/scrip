@@ -6,6 +6,7 @@ pub mod engine;
 pub mod error;
 pub mod model;
 pub mod net;
+pub mod service;
 pub mod url_clean;
 
 pub use engine::{Engine, now_ms, reset_data_dir};

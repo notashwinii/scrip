@@ -22,6 +22,7 @@ xtool/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+*.sqlite-lock
 
 # OS / Editor / Local Agent Config
 .DS_Store

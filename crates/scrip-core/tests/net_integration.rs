@@ -593,3 +593,33 @@ async fn reflected_sync_proof_is_refused_before_anything_is_read() -> Result<()>
     intruder.close().await;
     Ok(())
 }
+
+/// After pairing, members reach each other by node id alone, in both directions.
+#[tokio::test(flavor = "multi_thread")]
+async fn paired_devices_sync_by_node_id() -> Result<()> {
+    let laptop = peer("laptop").await?;
+    let phone = peer("phone").await?;
+    phone
+        .node
+        .join(&laptop.node.invite().await?, &approve_all())
+        .await?;
+    let from_phone = add(&phone, "dialled by id").await?;
+    let laptop_id = hex::encode(laptop.node.id().as_bytes());
+    let report = phone.node.sync_device(&laptop_id).await?;
+    assert!(report.state_matches);
+    assert_eq!(
+        text(&laptop, &from_phone.id).await?.as_deref(),
+        Some("dialled by id")
+    );
+
+    let from_laptop = add(&laptop, "and back").await?;
+    let results = laptop.node.sync_all().await?;
+    assert_eq!(results.len(), 1);
+    assert!(results.iter().all(|(_, r)| r.is_ok()));
+    assert_eq!(
+        text(&phone, &from_laptop.id).await?.as_deref(),
+        Some("and back")
+    );
+    assert!(phone.node.sync_device("not hex").await.is_err());
+    Ok(())
+}

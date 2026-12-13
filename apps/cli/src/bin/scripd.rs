@@ -1,3 +1,141 @@
-fn main() {
-    println!("scripd v{} starting", env!("CARGO_PKG_VERSION"));
+//! `scripd`: owns this device's Scrip data, keeps it in sync with the other devices of its
+//! mesh, and serves the `scrip` CLI over a private local socket.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use scrip_core::service::{Service, ServiceConfig, ipc};
+use scrip_core::{CoreError, Result};
+
+/// Run the Scrip background service for this device.
+#[derive(Parser, Debug)]
+#[command(name = "scripd", version)]
+struct Args {
+    /// Where this device's data lives [default: $XDG_DATA_HOME/scrip].
+    #[arg(long, env = "SCRIP_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    /// Socket the `scrip` CLI connects to [default: $XDG_RUNTIME_DIR/scrip.sock].
+    #[arg(long, env = "SCRIP_SOCKET")]
+    socket: Option<PathBuf>,
+    /// This device's name as other devices see it [default: the host name].
+    #[arg(long)]
+    name: Option<String>,
+    /// Local address to listen on for other devices.
+    #[arg(long, default_value = "0.0.0.0:0")]
+    bind: SocketAddr,
+    /// Seconds between background syncs with the other devices.
+    #[arg(long, default_value_t = 60)]
+    sync_interval: u64,
+    /// Direct connections only: no relays and no address lookup (local network and tests).
+    #[arg(long)]
+    offline: bool,
+}
+
+/// After a local change, wait this long for more changes before syncing.
+const DEBOUNCE: Duration = Duration::from_secs(1);
+
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("scripd=info,warn")),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    match run(Args::parse()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("scripd: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: Args) -> Result<()> {
+    let data_dir = args
+        .data_dir
+        .or_else(scrip_cli::default_data_dir)
+        .ok_or_else(|| CoreError::Invalid("no data directory; pass --data-dir".into()))?;
+    let socket = args
+        .socket
+        .or_else(scrip_cli::default_socket)
+        .ok_or_else(|| CoreError::Invalid("no socket path; pass --socket".into()))?;
+    let service = Arc::new(
+        Service::start(ServiceConfig {
+            data_dir: data_dir.clone(),
+            device_name: args.name.unwrap_or_else(scrip_cli::host_name),
+            offline: args.offline,
+            bind: args.bind,
+        })
+        .await?,
+    );
+    let listener = ipc::bind(&socket)?;
+    tracing::info!(
+        data_dir = %data_dir.display(),
+        socket = %socket.display(),
+        "scripd ready"
+    );
+
+    let server = tokio::spawn(ipc::serve(service.clone(), listener));
+    let syncer = tokio::spawn(sync_loop(
+        service.clone(),
+        Duration::from_secs(args.sync_interval.max(5)),
+    ));
+    shutdown_signal().await;
+    tracing::info!("shutting down");
+    server.abort();
+    syncer.abort();
+    let _ = std::fs::remove_file(&socket);
+    // Wait for in-flight requests to let go of the service, but not forever.
+    for _ in 0..50 {
+        if Arc::strong_count(&service) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if let Ok(service) = Arc::try_unwrap(service) {
+        service.shutdown().await?;
+    }
+    Ok(())
+}
+
+/// Syncs with every device on a timer, and soon after each local change.
+async fn sync_loop(service: Arc<Service>, interval: Duration) {
+    let changed = service.changed();
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(interval) => {}
+            () = changed.notified() => tokio::time::sleep(DEBOUNCE).await,
+        }
+        if !service.is_paired().await.unwrap_or(false) {
+            continue;
+        }
+        match service.sync_now().await {
+            Ok(results) => {
+                for outcome in &results {
+                    tracing::debug!("{}", scrip_cli::sync_line(outcome));
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "background sync failed"),
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

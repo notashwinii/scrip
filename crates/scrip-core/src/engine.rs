@@ -857,7 +857,7 @@ fn check_data_dir(dir: &Path) -> Result<()> {
 fn check_dir_entries(fd: &rustix::fd::OwnedFd, uid: u32, only_ours: bool) -> Result<()> {
     use rustix::fs::{AtFlags, FileType};
     let io = |e: rustix::io::Errno| CoreError::Io(e.into());
-    let ours: Vec<String> = ["", "-wal", "-shm", "-journal"]
+    let ours: Vec<String> = ["", "-wal", "-shm", "-journal", "-lock"]
         .iter()
         .map(|suffix| format!("{DB_FILE}{suffix}"))
         .collect();

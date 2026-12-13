@@ -45,6 +45,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
+use iroh::address_lookup::dns::DnsAddressLookup;
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh::address_lookup::pkarr::{PkarrPublisher, PkarrResolver};
 use iroh::endpoint::{Connection, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
@@ -64,6 +67,8 @@ pub const PAIR_TIMEOUT: Duration = Duration::from_secs(180);
 /// How long a person has to approve a pairing request.
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(150);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
+/// How long to try reaching a member before giving up on this round (it is probably offline).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Concurrent inbound connections served per ALPN.
 const MAX_INBOUND_SYNC: usize = 8;
 const MAX_INBOUND_PAIR: usize = 4;
@@ -179,6 +184,7 @@ pub struct MeshNode {
     engine: SharedEngine,
     invites: Invites,
     config: NetConfig,
+    known: MemoryLookup,
 }
 
 impl MeshNode {
@@ -187,12 +193,23 @@ impl MeshNode {
         let secret = zeroize::Zeroizing::new(with_engine(&engine, Engine::node_secret).await?);
         let mut builder =
             Endpoint::builder(presets::Minimal).secret_key(SecretKey::from_bytes(&secret));
+        // Addresses learned from invites, so members can be dialled by id alone.
+        let known = MemoryLookup::new();
         builder = if config.offline {
             builder
                 .relay_mode(RelayMode::Disabled)
                 .clear_address_lookup()
+                .address_lookup(known.clone())
         } else {
-            builder.relay_mode(RelayMode::Default)
+            // Online, a device also publishes its home relay and addresses under its id, signed
+            // with its key, and resolves other members' the same way (n0's DNS service), so
+            // members find each other after address changes and restarts.
+            builder
+                .relay_mode(RelayMode::Default)
+                .address_lookup(known.clone())
+                .address_lookup(PkarrPublisher::n0_dns())
+                .address_lookup(PkarrResolver::n0_dns())
+                .address_lookup(DnsAddressLookup::n0_dns())
         };
         // No UPnP/NAT-PMP/PCP: opening router ports (and leaking the mapped address into invites)
         // is not worth it when relays handle NAT traversal.
@@ -244,6 +261,7 @@ impl MeshNode {
             engine,
             invites,
             config,
+            known,
         })
     }
 
@@ -352,6 +370,7 @@ impl MeshNode {
         {
             addr = addr.with_relay_url(relay);
         }
+        self.known.add_endpoint_info(addr.clone());
         let mut attempt = 0;
         let (secret, inviter_name) = loop {
             attempt += 1;
@@ -428,12 +447,13 @@ impl MeshNode {
             return Err(CoreError::NotAMember(peer));
         }
         tokio::time::timeout(SYNC_TIMEOUT, async {
-            let conn = self
-                .router
-                .endpoint()
-                .connect(addr, SCRIP_SYNC_ALPN)
-                .await
-                .map_err(net)?;
+            let conn = tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                self.router.endpoint().connect(addr, SCRIP_SYNC_ALPN),
+            )
+            .await
+            .map_err(|_| CoreError::Net("peer unreachable".into()))?
+            .map_err(net)?;
             let (send, recv) = conn.open_bi().await.map_err(net)?;
             let ids = Pair {
                 initiator: *self.router.endpoint().id().as_bytes(),
@@ -446,6 +466,32 @@ impl MeshNode {
         })
         .await
         .map_err(|_| CoreError::Net("sync timed out".into()))?
+    }
+
+    /// Syncs with the member whose hex node id is `node_id`, dialling it by id: its addresses
+    /// come from the invite it was paired through, the connections it made, or (online) its
+    /// published address record.
+    pub async fn sync_device(&self, node_id: &str) -> Result<SyncReport> {
+        let mut bytes = [0u8; 32];
+        hex::decode_to_slice(node_id, &mut bytes)
+            .map_err(|_| CoreError::Invalid("node id must be 64 hex characters".into()))?;
+        let id = iroh::PublicKey::from_bytes(&bytes).map_err(net)?;
+        self.sync_with(EndpointAddr::new(id)).await
+    }
+
+    /// Syncs with every other member at once. Returns each member's node id with its outcome;
+    /// members that are offline simply fail until the next round.
+    pub async fn sync_all(&self) -> Result<Vec<(String, Result<SyncReport>)>> {
+        let own = hex::encode(self.id().as_bytes());
+        let peers: Vec<String> = with_engine(&self.engine, |e| Ok(e.devices()))
+            .await?
+            .into_iter()
+            .map(|d| d.node_id)
+            .filter(|id| *id != own)
+            .collect();
+        let runs = peers.iter().map(|id| self.sync_device(id));
+        let results = futures_util::future::join_all(runs).await;
+        Ok(peers.into_iter().zip(results).collect())
     }
 
     pub async fn shutdown(self) -> Result<()> {
