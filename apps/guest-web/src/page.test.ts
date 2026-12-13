@@ -5,9 +5,11 @@ import { CONTENT_SECURITY_POLICY } from "./csp.js";
 import { linkHost } from "./describe.js";
 import {
   describeRemaining,
+  fileBadgeLabel,
   formatCountdown,
   formatSize,
   oneLine,
+  progressRingState,
   shouldSubmitOnEnter,
 } from "./format.js";
 import { type KeyValue, RoomMemory, wipeExpired } from "./storage.js";
@@ -65,6 +67,32 @@ describe("countdown", () => {
     expect(shouldSubmitOnEnter({ ...base, ctrlKey: true }, true)).toBe(true);
     expect(shouldSubmitOnEnter({ ...base, metaKey: true }, true)).toBe(true);
     expect(shouldSubmitOnEnter({ ...base, key: "a" }, false)).toBe(false);
+  });
+});
+
+describe("fileBadgeLabel", () => {
+  it("formats uppercase extensions and falls back cleanly", () => {
+    expect(fileBadgeLabel("report.pdf")).toBe("PDF");
+    expect(fileBadgeLabel("photo.jpeg")).toBe("JPEG");
+    expect(fileBadgeLabel("archive.tar.gz")).toBe("GZ");
+    expect(fileBadgeLabel("Makefile")).toBe("FILE");
+    expect(fileBadgeLabel(".hidden")).toBe("FILE");
+    expect(fileBadgeLabel("file.abcdef")).toBe("ABCD");
+    expect(fileBadgeLabel("notes.txt!")).toBe("TXT");
+  });
+});
+
+describe("progressRingState", () => {
+  it("computes clamped percentages, SVG dashoffsets, and guards invalid inputs", () => {
+    expect(progressRingState(0, 100, 100)).toEqual({ pct: 0, dashoffset: "100.00" });
+    expect(progressRingState(50, 100, 100)).toEqual({ pct: 50, dashoffset: "50.00" });
+    expect(progressRingState(100, 100, 100)).toEqual({ pct: 100, dashoffset: "0.00" });
+    expect(progressRingState(-5, 100, 100)).toEqual({ pct: 0, dashoffset: "100.00" });
+    expect(progressRingState(150, 100, 100)).toEqual({ pct: 100, dashoffset: "0.00" });
+    expect(progressRingState(Number.NaN, 100, 100)).toBeNull();
+    expect(progressRingState(10, 0, 100)).toBeNull();
+    expect(progressRingState(10, -1, 100)).toBeNull();
+    expect(progressRingState(10, 100, Number.NaN)).toBeNull();
   });
 });
 

@@ -68,3 +68,40 @@ export function shouldSubmitOnEnter(event: EnterKeyEvent, coarse: boolean): bool
   }
   return (!coarse && !event.shiftKey) || event.ctrlKey || event.metaKey;
 }
+
+/** Short uppercase extension label for a file icon badge (`PDF`, `PNG`, else `FILE`). */
+export function fileBadgeLabel(name: string): string {
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0 || dot === name.length - 1) {
+    return "FILE";
+  }
+  const ext = name
+    .slice(dot + 1)
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .toUpperCase();
+  if (ext.length === 0 || ext.length > 4) {
+    return ext.length > 4 ? ext.slice(0, 4) : "FILE";
+  }
+  return ext;
+}
+
+/** Clamped 0..100 percentage and SVG stroke-dashoffset for the circular progress ring. */
+export function progressRingState(
+  done: number,
+  total: number,
+  circumference: number,
+): { readonly pct: number; readonly dashoffset: string } | null {
+  if (
+    !Number.isFinite(done) ||
+    !Number.isFinite(total) ||
+    !Number.isFinite(circumference) ||
+    total <= 0
+  ) {
+    return null;
+  }
+  const pct = Math.min(100, Math.max(0, Math.round((done / total) * 100)));
+  return {
+    pct,
+    dashoffset: (circumference * (1 - pct / 100)).toFixed(2),
+  };
+}

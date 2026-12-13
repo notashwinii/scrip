@@ -14,7 +14,14 @@ import { type GuestCard, MAX_CARD_FILE, MAX_CARD_TEXT, isValidMime, textCard } f
 import { CancelledError, type CryptoOps, inlineCrypto, workerCrypto } from "./crypto.js";
 import { describeCard, linkHost } from "./describe.js";
 import { byId, h } from "./dom.js";
-import { describeRemaining, formatCountdown, formatSize, shouldSubmitOnEnter } from "./format.js";
+import {
+  describeRemaining,
+  fileBadgeLabel,
+  formatCountdown,
+  formatSize,
+  progressRingState,
+  shouldSubmitOnEnter,
+} from "./format.js";
 import { LinkError, parseLink } from "./link.js";
 import { sanitizeFileName } from "./names.js";
 import { Room, type RoomItem } from "./room.js";
@@ -89,7 +96,7 @@ function start(): void {
   const list = byId<HTMLUListElement>("items");
   const empty = byId<HTMLParagraphElement>("empty");
   const uploads = byId<HTMLUListElement>("uploads");
-  const ringTpl = byId<HTMLTemplateElement>("upload-ring-tpl");
+  const ringTpl = document.getElementById("upload-ring-tpl");
   const timer = byId<HTMLSpanElement>("timer");
   const timerText = byId<HTMLSpanElement>("timer-text");
   const timers: ReturnType<typeof setInterval>[] = [];
@@ -176,27 +183,34 @@ function start(): void {
     });
   }
 
-  function footerRow(metaText: string, buttons: HTMLElement[]): HTMLDivElement {
+  function footerRow(item: RoomItem, when: string, buttons: HTMLElement[]): HTMLDivElement {
+    const meta = h("p", { className: "meta" });
+    if (item.mine) {
+      meta.append(h("span", { className: "you-badge", text: "You" }));
+      if (when !== "") meta.append(document.createTextNode(when));
+    } else {
+      meta.textContent = when === "" ? "Someone with the link" : `Someone with the link · ${when}`;
+    }
     return h("div", { className: "item-foot" }, [
-      h("p", { className: "meta", text: metaText }),
+      meta,
       buttons.length > 0 ? h("div", { className: "actions" }, buttons) : null,
     ]);
   }
 
   function itemNode(item: RoomItem): HTMLLIElement {
     const li = h("li", { className: `item${item.mine ? " mine" : ""}` });
-    const who = item.mine ? "You" : "Someone with the link";
     if (item.state === "ready" && item.card) {
       const view = describeCard(item.card);
       const when = new Date(item.card.createdMs).toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
       });
-      const metaText = `${who} · ${when}`;
       const body = item.card.body;
       if (body.kind === "text") {
+        const btn = copyButton(body.text, item.id, "text");
+        btn.classList.add("btn-pill");
         li.append(h("pre", { className: "text", text: body.text }));
-        li.append(footerRow(metaText, [copyButton(body.text, item.id, "text")]));
+        li.append(footerRow(item, when, [btn]));
       } else if (body.kind === "link") {
         const host = linkHost(body.url);
         if (host !== "" && host !== body.url) {
@@ -207,7 +221,7 @@ function start(): void {
         if (view.href) {
           buttons.unshift(
             h("a", {
-              className: "inline-action",
+              className: "inline-action btn-pill",
               text: "Open",
               attrs: {
                 href: view.href,
@@ -217,13 +231,22 @@ function start(): void {
               },
             }),
           );
+        } else {
+          buttons[0]?.classList.add("btn-pill");
         }
-        li.append(footerRow(metaText, buttons));
+        li.append(footerRow(item, when, buttons));
       } else if (body.kind === "file") {
         li.append(
           h("div", { className: "file-row" }, [
-            h("p", { className: "file-name", text: view.title }),
-            h("p", { className: "detail", text: view.detail }),
+            h("span", {
+              className: "file-badge",
+              text: fileBadgeLabel(view.title),
+              attrs: { "aria-hidden": "true" },
+            }),
+            h("div", { className: "file-meta" }, [
+              h("p", { className: "file-name", text: view.title }),
+              h("p", { className: "detail", text: view.detail }),
+            ]),
           ]),
         );
         const previewUrl = view.preview ? previews.get(item.id) : undefined;
@@ -243,7 +266,7 @@ function start(): void {
         const buttons: HTMLElement[] = [
           h("button", {
             text: "Download",
-            className: "inline-action",
+            className: "inline-action btn-pill",
             attrs: { type: "button", "data-focus": `dl-${item.id}` },
             onClick: () => download(body.bytes, view.fileName ?? "file"),
           }),
@@ -251,7 +274,7 @@ function start(): void {
         if (view.preview && !previewUrl) {
           buttons.push(previewAction(item, body.bytes, view.preview));
         }
-        li.append(footerRow(metaText, buttons));
+        li.append(footerRow(item, when, buttons));
       }
       return li;
     }
@@ -259,16 +282,19 @@ function start(): void {
     if (item.state === "large" || item.state === "waiting") {
       li.append(
         h("div", { className: "file-row" }, [
-          h("p", { className: "file-name", text: "Encrypted item" }),
-          h("p", { className: "detail", text: formatSize(item.size) }),
+          h("span", { className: "file-badge", text: "LOCK", attrs: { "aria-hidden": "true" } }),
+          h("div", { className: "file-meta" }, [
+            h("p", { className: "file-name", text: "Encrypted item" }),
+            h("p", { className: "detail", text: formatSize(item.size) }),
+          ]),
         ]),
       );
       if (item.error) li.append(h("p", { className: "error", text: item.error }));
       li.append(
-        footerRow(who, [
+        footerRow(item, "", [
           h("button", {
             text: "Load",
-            className: "inline-action",
+            className: "inline-action btn-pill",
             attrs: { type: "button", "data-focus": `load-${item.id}` },
             onClick: () => {
               room.load(item.id).catch((e: unknown) => say(errorText(e)));
@@ -279,8 +305,11 @@ function start(): void {
     } else if (item.state === "loading") {
       li.append(
         h("div", { className: "file-row" }, [
-          h("p", { className: "file-name", text: "Loading item…" }),
-          h("p", { className: "detail", text: formatSize(item.size) }),
+          h("span", { className: "file-badge", text: "LOAD", attrs: { "aria-hidden": "true" } }),
+          h("div", { className: "file-meta" }, [
+            h("p", { className: "file-name", text: "Loading item…" }),
+            h("p", { className: "detail", text: formatSize(item.size) }),
+          ]),
         ]),
       );
       // Updated in place by `onProgress`, without re-rendering the list.
@@ -289,10 +318,10 @@ function start(): void {
           attrs: { max: "100", value: "0", "data-item": item.id, "aria-label": "Loading" },
         }),
       );
-      li.append(footerRow(who, []));
+      li.append(footerRow(item, "", []));
     } else if (item.state === "refused") {
       li.append(h("p", { className: "error", text: "This item could not be opened." }));
-      li.append(footerRow(who, []));
+      li.append(footerRow(item, "", []));
     }
     return li;
   }
@@ -356,33 +385,45 @@ function start(): void {
   }
 
   const RING_CIRCUMFERENCE = 2 * Math.PI * 15;
+  const INITIAL_DASH_OFFSET = (RING_CIRCUMFERENCE * 0.72).toFixed(2);
 
   async function send(card: GuestCard, label: string): Promise<void> {
     const cancel = new AbortController();
-    const ringFragment = ringTpl.content.cloneNode(true) as DocumentFragment;
-    const ring = ringFragment.querySelector<SVGSVGElement>("svg");
-    const arc = ringFragment.querySelector<SVGCircleElement>(".ring-fill");
-    if (!ring || !arc) throw new Error("missing upload ring template");
-    ring.setAttribute("aria-label", `Sending ${label}`);
-
-    const stage = h("p", { className: "upload-stage", text: "Encrypting…" });
-    const sub = h("p", { className: "upload-sub", text: `${label} · Do not close this page` });
-    const meta = h("div", { className: "upload-meta" }, [stage, sub]);
-    const row = h("li", { className: "upload-card" }, [
-      ring,
-      meta,
-      h("button", {
-        text: "Cancel",
-        className: "inline-action",
-        attrs: { type: "button" },
-        onClick: () => cancel.abort(),
-      }),
-    ]);
-    uploads.append(row);
+    let row: HTMLLIElement | null = null;
     try {
+      let ring: SVGSVGElement | null = null;
+      let arc: SVGCircleElement | null = null;
+      if (ringTpl instanceof HTMLTemplateElement) {
+        const ringFragment = ringTpl.content.cloneNode(true) as DocumentFragment;
+        ring = ringFragment.querySelector<SVGSVGElement>("svg");
+        arc = ringFragment.querySelector<SVGCircleElement>(".ring-fill");
+        ring?.setAttribute("aria-label", `Sending ${label}`);
+      }
+
+      const stage = h("p", { className: "upload-stage", text: "Encrypting…" });
+      const sub = h("p", { className: "upload-sub", text: `${label} · Do not close this page` });
+      const meta = h("div", { className: "upload-meta" }, [stage, sub]);
+      const children: (HTMLElement | SVGElement)[] = [];
+      if (ring) children.push(ring);
+      children.push(
+        meta,
+        h("button", {
+          text: "Cancel",
+          className: "inline-action",
+          attrs: { type: "button", "aria-label": `Cancel sending ${label}` },
+          onClick: () => cancel.abort(),
+        }),
+      );
+      row = h("li", { className: "upload-card" }, []);
+      row.append(...children);
+      uploads.append(row);
+
       await room.send(card, {
         signal: cancel.signal,
         onStage: (s) => {
+          ring?.classList.add("indeterminate");
+          ring?.removeAttribute("aria-valuenow");
+          arc?.setAttribute("stroke-dashoffset", INITIAL_DASH_OFFSET);
           if (s === "proof-of-work") {
             stage.textContent = "Preparing room…";
             sub.textContent = `${label} · May take a moment on slower phones`;
@@ -392,24 +433,31 @@ function start(): void {
           }
         },
         onProgress: (done, total) => {
-          const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((done / total) * 100))) : 0;
-          ring.classList.remove("indeterminate");
-          ring.setAttribute("aria-valuenow", String(pct));
-          arc.setAttribute("stroke-dashoffset", (RING_CIRCUMFERENCE * (1 - pct / 100)).toFixed(2));
-          stage.textContent = `Sending… ${pct}%`;
+          const state = progressRingState(done, total, RING_CIRCUMFERENCE);
+          if (!state) return;
+          ring?.classList.remove("indeterminate");
+          ring?.setAttribute("aria-valuenow", String(state.pct));
+          arc?.setAttribute("stroke-dashoffset", state.dashoffset);
+          stage.textContent = `Sending… ${state.pct}%`;
         },
       });
       say(`Sent ${label}`, { transient: true });
     } catch (e) {
       if (!stopped) say(`Could not send ${label}: ${errorText(e)}`);
     } finally {
-      row.remove();
+      row?.remove();
       render();
     }
   }
 
   const textInput = byId<HTMLTextAreaElement>("text");
+  const sendBtn = byId<HTMLButtonElement>("send-btn");
   const sendForm = byId<HTMLFormElement>("send-form");
+  const syncSendButton = (): void => {
+    sendBtn.disabled = textInput.value.trim() === "";
+  };
+  syncSendButton();
+  textInput.addEventListener("input", syncSendButton);
   textInput.addEventListener("keydown", (event) => {
     const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
     if (shouldSubmitOnEnter(event, coarse)) {
@@ -437,6 +485,7 @@ function start(): void {
       return;
     }
     textInput.value = "";
+    syncSendButton();
     void send(card, card.body.kind === "link" ? "link" : "text");
   });
 
