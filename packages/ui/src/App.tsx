@@ -292,9 +292,9 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
         onPair={() => setDialog("pair")}
         onSettings={() => setDialog("settings")}
       />
-      <main className="mx-auto flex max-w-2xl flex-col gap-3 px-4 pt-3 pb-16">
+      <main className="mx-auto flex max-w-[640px] flex-col gap-3 px-4 pt-4 pb-16">
         {connection.state === "connecting" && (
-          <p className="py-16 text-center text-muted" aria-busy="true">
+          <p className="py-16 text-center text-[13px] text-muted" aria-busy="true">
             {api.embedded === true ? "Starting Scrip…" : "Connecting to scripd…"}
           </p>
         )}
@@ -327,10 +327,8 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
 
       {burning !== null && (
         <Dialog title="Burn this clip?" role="alertdialog" onClose={() => setBurning(null)}>
-          <p className="mb-1 font-medium break-words">{describe(burning)}</p>
-          <p className="mb-4 text-muted">
-            It is destroyed on every device and cannot be brought back.
-          </p>
+          <p className="mb-1 text-[14px] font-medium break-words text-ink">{describe(burning)}</p>
+          <p className="mb-4 text-[13px] text-muted">Removed from every device permanently.</p>
           <div className="flex gap-2">
             <button type="button" className="btn btn-danger" onClick={() => void burn(burning)}>
               Burn
@@ -382,9 +380,9 @@ function Unreachable({
 }: { readonly message: string; readonly embedded: boolean; readonly onRetry: () => void }) {
   if (embedded) {
     return (
-      <section role="alert" className="slip mt-6 p-5">
-        <h2 className="mb-1.5 text-[15px] font-semibold">Scrip couldn’t open your clips</h2>
-        <p className="mb-4 rounded-md bg-paper px-3 py-2 font-mono text-[12px] break-words">
+      <section role="alert" className="card mt-6 p-5">
+        <h2 className="mb-2 text-[15px] font-semibold text-ink">Scrip couldn’t open your clips</h2>
+        <p className="mb-4 rounded-lg bg-surface-subtle px-3 py-2 font-mono text-[12px] break-words text-ink">
           {message}
         </p>
         <button type="button" className="btn btn-primary" onClick={onRetry} data-autofocus>
@@ -394,18 +392,15 @@ function Unreachable({
     );
   }
   return (
-    <section role="alert" className="slip mt-6 p-5">
-      <h2 className="mb-1.5 text-[15px] font-semibold">Scrip can’t reach scripd</h2>
-      <p className="mb-3 text-muted">
-        scripd keeps this device’s clips and syncs them. The app starts it when it can; this time
-        that did not work.
-      </p>
-      <p className="mb-4 rounded-md bg-paper px-3 py-2 font-mono text-[12px] break-words">
+    <section role="alert" className="card mt-6 p-5">
+      <h2 className="mb-2 text-[15px] font-semibold text-ink">Scrip can’t reach scripd</h2>
+      <p className="mb-3 rounded-lg bg-surface-subtle px-3 py-2 font-mono text-[12px] break-words text-ink">
         {message}
       </p>
-      <p className="mb-4 text-[13px]">
-        Start it in a terminal with <code className="font-mono">scripd</code>, or once for good with{" "}
-        <code className="font-mono">systemctl --user enable --now scripd</code>, then try again.
+      <p className="mb-4 text-[13px] text-muted">
+        Start it with <code className="font-mono text-ink">scripd</code> or{" "}
+        <code className="font-mono text-ink">systemctl --user enable --now scripd</code>, then try
+        again.
       </p>
       <button type="button" className="btn btn-primary" onClick={onRetry} data-autofocus>
         Try again

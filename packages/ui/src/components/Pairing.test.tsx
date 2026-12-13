@@ -140,7 +140,7 @@ describe("PairingDialog", () => {
     await user.click(screen.getByRole("button", { name: "Codes match" }));
     expect(m.api.answerPairing).toHaveBeenCalledWith(expect.any(String), true);
     m.finish({ synced: false });
-    expect(await screen.findByText(/first sync is still finishing/)).toBeInTheDocument();
+    expect(await screen.findByText(/sync is finishing/i)).toBeInTheDocument();
     expect(props.onPaired).toHaveBeenCalled();
   });
 
@@ -202,7 +202,7 @@ describe("PairingDialog", () => {
   it("only offers to invite on a device that is already paired", () => {
     renderDialog(manualApi().api, true);
     expect(screen.queryByRole("button", { name: "Join with an invite" })).toBeNull();
-    expect(screen.getByText(/already in a mesh/)).toBeInTheDocument();
+    expect(screen.getByText(/already in a mesh/i)).toBeInTheDocument();
   });
 
   it("runs end to end against the mock", async () => {

@@ -33,9 +33,9 @@ export function QrCode({ text, label }: { readonly text: string; readonly label:
       aria-label={label}
       viewBox={`${-quiet} ${-quiet} ${box} ${box}`}
       shapeRendering="crispEdges"
-      className="h-auto w-full max-w-[240px] rounded-md bg-white"
+      className="h-auto w-full max-w-[220px] rounded-lg bg-white"
     >
-      <path d={qr.d} fill="#10141a" />
+      <path d={qr.d} fill="#141413" />
     </svg>
   );
 }

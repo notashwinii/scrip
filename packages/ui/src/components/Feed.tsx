@@ -27,33 +27,27 @@ export interface FeedProps extends ItemActions {
 export function Feed({ items, query, nowMs, error, busy, ...actions }: FeedProps) {
   if (items === null) {
     return error === null ? (
-      <p className="px-1 py-10 text-center text-muted" aria-busy="true">
-        Loading clips…
+      <p className="py-14 text-center text-[13px] text-muted" aria-busy="true">
+        Loading…
       </p>
     ) : (
-      <p role="alert" className="slip px-4 py-6 text-center text-burn">
+      <p role="alert" className="card px-4 py-5 text-center text-[13.5px] text-burn">
         The clips could not be loaded: {error}
       </p>
     );
   }
   if (items.length === 0) {
     return query.trim() === "" ? (
-      <div className="px-4 py-12 text-center">
-        <p className="font-medium">Nothing here yet</p>
-        <p className="mt-1 text-muted">
-          Paste a link or a note above, or run <code className="font-mono">scrip add</code> on any
-          of your devices.
-        </p>
-      </div>
+      <p className="py-16 text-center text-[13.5px] text-muted">No clips yet</p>
     ) : (
-      <p className="px-4 py-12 text-center text-muted">No clips match “{query.trim()}”.</p>
+      <p className="py-16 text-center text-[13.5px] text-muted">No clips match “{query.trim()}”</p>
     );
   }
   return (
     <>
       {error !== null && (
-        <p role="alert" className="mb-2 rounded-lg bg-burn-soft px-3 py-2 text-[13px] text-burn">
-          Showing the last clips loaded. Refreshing failed: {error}
+        <p role="alert" className="mb-1 rounded-lg bg-burn-soft px-3 py-2 text-[13px] text-burn">
+          Showing last loaded clips. Refresh failed: {error}
         </p>
       )}
       <ul aria-label="Clips" className="flex flex-col gap-2.5">
@@ -78,33 +72,34 @@ export interface ItemCardProps extends ItemActions {
 export function ItemCard({ item, nowMs, busy, ...actions }: ItemCardProps) {
   const label = describe(item);
   return (
-    <article aria-label={label} className="slip slip-enter overflow-hidden">
-      <header className="flex items-center gap-2 px-3.5 pt-2.5 text-[12px] text-muted">
-        <span className="kind-tag">{KIND_LABEL[item.kind]}</span>
-        <span aria-hidden="true">·</span>
-        <span className="min-w-0 truncate">
-          {item.author === "" ? "" : `${item.author} · `}
-          <time dateTime={isoTime(item.createdAtMs)}>{age(nowMs - item.createdAtMs)}</time>
-        </span>
-        <span className="ml-auto shrink-0">
-          {item.pinned ? (
-            <span className="rounded-full bg-pin-soft px-2 py-0.5 font-medium text-pin">
-              Pinned
-            </span>
-          ) : (
-            <span>{expiresIn(item.expiresAtMs, nowMs)}</span>
-          )}
-        </span>
-      </header>
-      <div className="px-3.5 pt-1.5 pb-3">
+    <article aria-label={label} className="card px-4 pt-3.5 pb-3">
+      <div className="min-w-0">
         <Body item={item} />
       </div>
-      <div className="slip-stub flex flex-wrap items-center gap-1 px-2.5 py-1.5">
-        <PrimaryActions item={item} actions={actions} />
-        <span className="ml-auto flex gap-1">
+
+      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[12px] text-muted">
+        <div className="flex min-w-0 items-center gap-1.5 truncate tabular-nums">
+          {item.pinned && (
+            <>
+              <span className="font-medium text-pin">Pinned</span>
+              <span aria-hidden="true">·</span>
+            </>
+          )}
+          {item.author !== "" && <span className="truncate">{item.author} ·</span>}
+          <time dateTime={isoTime(item.createdAtMs)}>{age(nowMs - item.createdAtMs)}</time>
+          {!item.pinned && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span>{expiresIn(item.expiresAtMs, nowMs)}</span>
+            </>
+          )}
+        </div>
+
+        <div className="card-actions flex shrink-0 flex-wrap items-center gap-0.5">
+          <PrimaryActions item={item} actions={actions} />
           <button
             type="button"
-            className="btn btn-quiet"
+            className="btn-action"
             disabled={busy}
             aria-pressed={item.pinned}
             onClick={() => actions.onPin(item, !item.pinned)}
@@ -113,13 +108,13 @@ export function ItemCard({ item, nowMs, busy, ...actions }: ItemCardProps) {
           </button>
           <button
             type="button"
-            className="btn btn-quiet hover:text-burn"
+            className="btn-action btn-action-danger"
             disabled={busy}
             onClick={() => actions.onBurn(item)}
           >
             Burn
           </button>
-        </span>
+        </div>
       </div>
     </article>
   );
@@ -143,8 +138,8 @@ export function describe(item: Item): string {
 function Body({ item }: { readonly item: Item }) {
   if (item.pending) {
     return (
-      <p className="text-muted italic">
-        Waiting for this clip to arrive from {item.author || "another device"}.
+      <p className="text-[13px] text-muted">
+        Waiting for clip from {item.author || "another device"}…
       </p>
     );
   }
@@ -152,20 +147,23 @@ function Body({ item }: { readonly item: Item }) {
     const { link } = item;
     return (
       <div className="min-w-0">
-        <p className="truncate font-semibold">{link.title ?? link.domain}</p>
-        <p className="mt-0.5 font-mono text-[12.5px] break-all text-accent">{link.url}</p>
+        <p className="truncate text-[14px] font-medium text-ink">{link.title ?? link.domain}</p>
+        <p className="mt-0.5 font-mono text-[12.5px] leading-[1.45] break-all text-link">
+          {link.url}
+        </p>
       </div>
     );
   }
   if (item.file !== undefined) {
     const { file } = item;
     return (
-      <div className="flex min-w-0 items-baseline gap-3">
-        <p className="min-w-0 flex-1 truncate font-semibold" title={file.name}>
+      <div className="flex min-w-0 items-baseline justify-between gap-3">
+        <p className="min-w-0 truncate text-[14px] font-medium text-ink" title={file.name}>
           {file.name}
         </p>
-        <p className="shrink-0 font-mono text-[12px] text-muted">
-          {formatSize(file.size)} · {file.downloaded ? "on this device" : "not downloaded yet"}
+        <p className="shrink-0 font-mono text-[12px] tabular-nums text-muted">
+          {formatSize(file.size)}
+          {file.downloaded ? "" : " · remote"}
         </p>
       </div>
     );
@@ -180,7 +178,7 @@ function TextBody({ text }: { readonly text: string }) {
   return (
     <div>
       <pre
-        className={`font-mono text-[12.5px] leading-[1.55] break-words whitespace-pre-wrap ${
+        className={`font-mono text-[13px] leading-[1.6] break-words whitespace-pre-wrap text-ink ${
           folded
             ? "max-h-[9.5rem] overflow-hidden [mask-image:linear-gradient(#000_70%,transparent)]"
             : ""
@@ -191,7 +189,7 @@ function TextBody({ text }: { readonly text: string }) {
       {long && (
         <button
           type="button"
-          className="mt-1 text-[12px] font-medium text-accent hover:underline"
+          className="mt-1.5 text-[12px] font-medium text-link hover:underline"
           aria-expanded={open}
           onClick={() => setOpen(!open)}
         >
@@ -204,18 +202,18 @@ function TextBody({ text }: { readonly text: string }) {
 
 function PrimaryActions({ item, actions }: { readonly item: Item; readonly actions: ItemActions }) {
   if (item.pending) {
-    return <span className="px-1.5 text-[12px] text-muted">Nothing to copy yet</span>;
+    return null;
   }
   if (item.link !== undefined) {
     const { link } = item;
     return (
       <>
-        <button type="button" className="btn" onClick={() => actions.onOpen(link.url)}>
+        <button type="button" className="btn-action" onClick={() => actions.onOpen(link.url)}>
           Open
         </button>
         <button
           type="button"
-          className="btn btn-quiet"
+          className="btn-action"
           onClick={() => actions.onCopy(link.url, "Link")}
         >
           Copy
@@ -223,7 +221,7 @@ function PrimaryActions({ item, actions }: { readonly item: Item; readonly actio
         {link.rawUrl !== link.url && (
           <button
             type="button"
-            className="btn btn-quiet"
+            className="btn-action"
             onClick={() => actions.onCopy(link.rawUrl, "Original link")}
           >
             Copy original
@@ -235,13 +233,17 @@ function PrimaryActions({ item, actions }: { readonly item: Item; readonly actio
   if (item.file !== undefined) {
     const { onSave } = actions;
     return onSave === undefined ? null : (
-      <button type="button" className="btn" onClick={() => onSave(item)}>
-        {item.file.downloaded ? "Save…" : "Download and save…"}
+      <button type="button" className="btn-action" onClick={() => onSave(item)}>
+        {item.file.downloaded ? "Save" : "Download"}
       </button>
     );
   }
   return (
-    <button type="button" className="btn" onClick={() => actions.onCopy(item.text ?? "", "Text")}>
+    <button
+      type="button"
+      className="btn-action"
+      onClick={() => actions.onCopy(item.text ?? "", "Text")}
+    >
       Copy
     </button>
   );

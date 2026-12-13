@@ -32,13 +32,12 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, State> {
     }
     const reload = this.props.onReload ?? (() => window.location.reload());
     return (
-      <main className="mx-auto max-w-2xl px-4 pt-10">
-        <section role="alert" className="slip p-5">
-          <h1 className="mb-1.5 text-[15px] font-semibold">This window ran into a problem</h1>
-          <p className="mb-3 text-muted">
-            Your clips are safe: scripd keeps them. Reloading the window usually fixes this.
-          </p>
-          <p className="mb-4 rounded-md bg-paper px-3 py-2 font-mono text-[12px] break-words">
+      <main className="mx-auto max-w-[640px] px-4 pt-10">
+        <section role="alert" className="card p-5">
+          <h1 className="mb-2 text-[15px] font-semibold text-ink">
+            This window ran into a problem
+          </h1>
+          <p className="mb-4 rounded-lg bg-surface-subtle px-3 py-2 font-mono text-[12px] break-words text-ink">
             {error.message || "Unknown error"}
           </p>
           <button type="button" className="btn btn-primary" onClick={reload}>

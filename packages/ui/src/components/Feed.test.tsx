@@ -44,7 +44,6 @@ describe("ItemCard", () => {
     render(<ItemCard item={link} nowMs={NOW} busy={false} {...a} />);
     const card = screen.getByRole("article", { name: "Link to example.com" });
     expect(within(card).getByText("https://example.com/post?id=4")).toBeInTheDocument();
-    expect(within(card).getByText("Link")).toBeInTheDocument();
     await user.click(within(card).getByRole("button", { name: "Open" }));
     expect(a.onOpen).toHaveBeenCalledWith("https://example.com/post?id=4");
     await user.click(within(card).getByRole("button", { name: "Copy" }));
@@ -100,8 +99,8 @@ describe("ItemCard", () => {
     });
     render(<ItemCard item={file} nowMs={NOW} busy={false} {...a} />);
     expect(screen.getByText("report.pdf")).toBeInTheDocument();
-    expect(screen.getByText("1.5 KiB · not downloaded yet")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Download and save…" }));
+    expect(screen.getByText("1.5 KiB · remote")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Download" }));
     expect(a.onSave).toHaveBeenCalledWith(file);
   });
 
@@ -120,7 +119,7 @@ describe("ItemCard", () => {
         {...actions()}
       />,
     );
-    expect(screen.getByText(/waiting for this clip to arrive from phone/i)).toBeInTheDocument();
+    expect(screen.getByText(/waiting for clip from phone/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Copy" })).toBeNull();
   });
 
@@ -203,16 +202,16 @@ describe("ItemCard", () => {
 describe("Feed", () => {
   const empty = { query: "", nowMs: NOW, error: null, busy: new Set<string>() };
 
-  it("shows loading, then an empty state that says how to add", () => {
+  it("shows loading, then an empty state", () => {
     const { rerender } = render(<Feed items={null} {...empty} {...actions()} />);
-    expect(screen.getByText("Loading clips…")).toBeInTheDocument();
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
     rerender(<Feed items={[]} {...empty} {...actions()} />);
-    expect(screen.getByText("Nothing here yet")).toBeInTheDocument();
+    expect(screen.getByText("No clips yet")).toBeInTheDocument();
   });
 
   it("says when a search matches nothing", () => {
     render(<Feed items={[]} {...empty} query=" wifi " {...actions()} />);
-    expect(screen.getByText("No clips match “wifi”.")).toBeInTheDocument();
+    expect(screen.getByText("No clips match “wifi”")).toBeInTheDocument();
   });
 
   it("reports a failed first load, and keeps old items on a failed refresh", () => {

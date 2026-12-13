@@ -28,7 +28,7 @@ export function Composer({ onAdd, onAddFiles }: ComposerProps) {
 
   return (
     <form
-      className="slip flex items-end gap-2 p-2"
+      className="card flex items-end gap-1.5 px-3 py-2 transition-[border-color,box-shadow] duration-150 focus-within:border-line-strong focus-within:shadow-[0_0_0_3px_var(--link-soft)]"
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
@@ -41,8 +41,8 @@ export function Composer({ onAdd, onAddFiles }: ComposerProps) {
         id={id}
         rows={1}
         value={text}
-        placeholder="Paste a link or type a note"
-        className="field max-h-40 min-h-9 flex-1 resize-none border-transparent py-1.5 [field-sizing:content] focus:border-accent"
+        placeholder="Add a clip or link…"
+        className="max-h-40 min-h-8 flex-1 resize-none border-0 bg-transparent py-1 text-[14px] leading-[1.45] text-ink placeholder:text-faint [field-sizing:content] focus:outline-none"
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
@@ -52,11 +52,29 @@ export function Composer({ onAdd, onAddFiles }: ComposerProps) {
         }}
       />
       {onAddFiles !== undefined && (
-        <button type="button" className="btn btn-quiet" onClick={onAddFiles}>
-          Add files…
+        <button
+          type="button"
+          className="btn btn-quiet btn-icon shrink-0"
+          onClick={onAddFiles}
+          aria-label="Add files"
+          title="Add files"
+        >
+          <svg aria-hidden="true" viewBox="0 0 16 16" className="size-4" fill="none">
+            <path
+              d="M11.75 7.25l-4.6 4.6a2.5 2.5 0 01-3.54-3.54l5.3-5.3a1.625 1.625 0 012.3 2.3l-5.3 5.3a.75.75 0 01-1.06-1.06l4.6-4.6"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
         </button>
       )}
-      <button type="submit" className="btn btn-primary" disabled={busy || text.trim() === ""}>
+      <button
+        type="submit"
+        className="btn btn-primary shrink-0 disabled:opacity-35"
+        disabled={busy || text.trim() === ""}
+      >
         Add
       </button>
     </form>
