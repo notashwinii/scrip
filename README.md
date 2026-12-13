@@ -13,7 +13,8 @@ their data in a local database.
 | Peer-to-peer sync engine | Usable |
 | Blind spool (`scrip-spool-server`) and offline delivery through it | Usable |
 | Desktop app (Linux) | Usable; needs `scripd` (starts it if it can) |
-| Android, iOS, browser guest | Not built yet |
+| Guest rooms (`scrip guest`) and the browser guest page (`apps/guest-web`) | Usable |
+| Android, iOS | Not built yet |
 | Files and images (`scrip drop`, `scrip grab`) | Usable (up to 1 GiB per file) |
 
 The CLI targets Linux. macOS should work but is not tested.
@@ -98,6 +99,8 @@ To add a third device, run `scrip invite` on any device that is already paired.
 | `scrip status` | Show this device's name, id, pairing state and spool. |
 | `scrip invite` | Invite another device, as described above. |
 | `scrip join INVITE` | Join another device's mesh. |
+| `scrip guest [-t TEXT]… [FILE]…` | Share with someone who has no Scrip: makes a [guest room](#share-with-someone-who-has-no-scrip-guest-rooms) and prints its link and QR code. |
+| `scrip guest list` / `pull [ROOM]` / `close ROOM` | Show your guest rooms, import what guests sent as clips, or delete a room. |
 
 `REF` is the 8-character reference that `scrip list` shows at the start of each line. Any unique
 ending of a clip's id of 4 characters or more works too.
@@ -138,6 +141,7 @@ come from other devices). `scrip list` always shows one cleaned-up line per clip
 | Background sync interval | `scripd --sync-interval SECS` | | `60`, minimum `5` (plus a sync shortly after every change) |
 | Network listen address | `scripd --bind` | | `0.0.0.0:0` (any free port) |
 | Local network only | `scripd --offline` | | off |
+| Guest page for guest room links | `scrip guest --web URL` | `SCRIP_GUEST_WEB` | `https://notashwinii.github.io/scrip/` |
 
 `--offline` turns off the public relays and address lookup. Devices then reach each other only
 by direct address, which works on one network but not across the internet. Offline devices also
@@ -177,6 +181,7 @@ gone by then. The spool keeps each drop for 48 hours and can never read it.
    | `SCRIP_SPOOL_TOTAL_MIB` / `SCRIP_SPOOL_TOTAL_ENTRIES` | `10240` / `200000` | Whole-spool limits |
    | `SCRIP_SPOOL_POW_BITS` | `20` | Proof of work for a mesh's first upload (rises as the spool fills) |
    | `SCRIP_SPOOL_UPLOAD_SLOTS` / `SCRIP_SPOOL_DOWNLOAD_SLOTS` | `32` / `256` | Concurrent transfers |
+   | `SCRIP_SPOOL_CORS_ORIGINS` | (empty: off) | Web page origins allowed to call the spool from a browser, comma-separated (`https://guest.example.com`), or `*`. Needed for [guest rooms](#share-with-someone-who-has-no-scrip-guest-rooms). |
 
 2. On any paired device, set the spool for the whole mesh:
 
@@ -262,6 +267,52 @@ load its window from the development server.
   and open <http://localhost:1420/>: a browser outside the app gets example data (`?empty`
   starts with none, `?down` shows the "can't reach scripd" screen).
 
+## Share with someone who has no Scrip (guest rooms)
+
+A guest room is a short-lived shared drop box on your spool that anyone can open in a web
+browser, with nothing to install. You put clips and files in; they read them, and can send text
+and files back.
+
+```sh
+scrip guest -t "the slides are attached" talk.pdf     # prints a QR code and a link
+scrip guest --ttl 24h                                 # an empty room for them to send to you
+scrip guest pull                                      # import what they sent into your clips
+scrip guest close 3f9a01c2                            # delete the room now
+```
+
+- The room lives 1 hour by default (`--ttl 30m`, up to `24h`). The spool deletes everything in it
+  when it expires, and your device forgets the room then too. `scrip guest close` deletes it at
+  once.
+- Each item holds up to 25 MiB. A lone `http(s)` URL given with `-t` is shared as a link.
+- The room uses the mesh's spool, or `--spool URL`. The spool must allow the guest page's origin
+  in `SCRIP_SPOOL_CORS_ORIGINS` (browsers refuse to talk to it otherwise).
+- The link opens the guest page at `--web URL`, else `$SCRIP_GUEST_WEB`, else
+  `https://notashwinii.github.io/scrip/`. The page is `apps/guest-web`: build it with
+  `pnpm --filter @scrip/guest-web build` and serve `apps/guest-web/dist` from any static host.
+  Send `Content-Security-Policy: frame-ancestors 'none'` and `Referrer-Policy: no-referrer`
+  headers from that host.
+- `scrip guest pull` adds what guests sent to your feed like any clip, credited to
+  `guest room <ref>`, so it reaches your other devices. Nothing a guest sends is ever opened
+  automatically. File names are cleaned, and file types come from the cleaned name, not from
+  the guest.
+
+How it stays private:
+
+- Each room has its own random key, unrelated to your mesh's secret, so a guest link never
+  exposes your own clips. Everything in the room is encrypted in your device or in the guest's
+  browser, and the spool stores only ciphertext.
+- The key is in the link after the `#`. Browsers never send that part to any server, so neither
+  the page's host nor the spool sees it in requests or logs. It stays in the address bar so a
+  reload works; "Forget this room on this device" (or expiry) removes it and the page's
+  memory of the room. The page keeps no content and no key in browser storage.
+- **Anyone who has the link can read everything in the room and add to it** until it expires.
+  It is a shared drop box, not a conversation with a verified person: share the link only with
+  the people meant to have it, and close the room when done.
+- Whoever serves the guest page could change it to steal room keys. Host it yourself if you do
+  not trust the default host.
+- The spool sees the room's mailbox id, sizes and times, and the IP addresses of whoever uses
+  it, like any other drop.
+
 ## Run scripd on login
 
 With systemd, save this as `~/.config/systemd/user/scripd.service`:
@@ -318,6 +369,12 @@ journalctl --user -u scripd -f    # follow its log
   one is signed with the sending device's own key. Devices apply only drops signed by listed
   devices, so someone who learned the mesh secret cannot get changes applied, though they can
   read and delete drops (see the limits there).
+- **Guest rooms.** A room key is 32 random bytes; the envelope key and the key that owns the
+  room's spool mailbox are derived from it with BLAKE3 under contexts of their own. Each item is
+  one spool envelope (XChaCha20-Poly1305) holding a small card (text, link, or file name, type
+  and bytes), uploaded with a signed lifetime equal to the room's remaining time. The browser
+  page implements the same format with audited JavaScript libraries (`@noble/*`), checked
+  against test vectors generated by the Rust code.
 - **Burn.** Burning a clip deletes its content on every device and keeps it from coming back.
   For a file, that includes its bytes (removed from disk within seconds). Encrypted copies on a
   spool expire within 48 hours.
@@ -338,6 +395,9 @@ journalctl --user -u scripd -f    # follow its log
   host name in the spool URL, and the device's clock must be within two minutes of the spool's.
 - **`spool: … mailbox full`** The mesh has 200 MiB or 1000 drops waiting. Devices retry after a
   pause; drops expire after 48 hours.
+- **The guest page says it cannot reach the spool** The spool's `SCRIP_SPOOL_CORS_ORIGINS`
+  must list the guest page's origin (scheme, host and port, no path), and the spool must be
+  `https` unless the guest is on the same machine.
 - **`another scrip service is already using this data directory`** A `scripd` is already
   running for this directory. Use that one, or point the new one at a different `--data-dir`.
 
@@ -346,6 +406,7 @@ journalctl --user -u scripd -f    # follow its log
 ```sh
 pnpm install
 pnpm hooks:install     # commit-message and pre-push hooks
+pnpm --filter @scrip/guest-web dev   # the guest page on http://localhost:5173
 ./scripts/check.sh     # format, lint, type-check, and all Rust and TypeScript tests
 ```
 
@@ -357,5 +418,5 @@ pnpm hooks:install     # commit-message and pre-push hooks
 | `apps/cli` | `scrip` and `scripd` |
 | `apps/app` | Desktop app: Vite + React window (`src`) and its Tauri shell (`src-tauri`) |
 | `packages/ui` | The app's interface as shared React components, written against a small `ScripApi` interface |
-| `apps/guest-web` | Browser guest (scaffold) |
+| `apps/guest-web` | Browser guest page for guest rooms (static Vite + TypeScript) |
 
