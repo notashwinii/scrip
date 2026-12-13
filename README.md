@@ -12,7 +12,8 @@ their data in a local database.
 | `scrip` CLI and `scripd` daemon (Linux) | Usable |
 | Peer-to-peer sync engine | Usable |
 | Blind spool (`scrip-spool-server`) and offline delivery through it | Usable |
-| Desktop app, Android, iOS, browser guest | Not built yet |
+| Desktop app (Linux) | Usable; needs `scripd` (starts it if it can) |
+| Android, iOS, browser guest | Not built yet |
 | Files and images (`scrip drop`, `scrip grab`) | Usable (up to 1 GiB per file) |
 
 The CLI targets Linux. macOS should work but is not tested.
@@ -212,6 +213,39 @@ Limits to keep in mind:
 - Delivery through the spool is best effort within those 48 hours. Withheld or deleted drops,
   and devices that stay offline longer, are caught up only when devices meet directly.
 
+## Desktop app (Linux)
+
+`apps/app` is a small window onto the same `scripd`: the feed, newest first with pinned clips
+on top, the shared scratchpad, search, adding text, links and files, saving files, pairing a
+new device (invite with QR code, or join with a pasted invite), and the spool setting. Like
+`scrip`, it never opens your data itself; `scripd` stays its only owner.
+
+Build it (needs `libwebkit2gtk-4.1`, `gtk3`, `libsoup3`, `librsvg` and, for the tray icon,
+`libayatana-appindicator`; on Arch: `pacman -S webkit2gtk-4.1 libayatana-appindicator`):
+
+```sh
+pnpm install
+pnpm --filter @scrip/app dev      # development window with live reload
+pnpm --filter @scrip/app bundle   # release build and .deb / AppImage in target/release/bundle
+```
+
+- **scripd.** On start the app connects to `$SCRIP_SOCKET`, else `$XDG_RUNTIME_DIR/scrip.sock`.
+  If nothing answers, it starts `scripd` (the one next to the app's executable, else the first
+  on `PATH`) in the background, and it keeps running after the window closes. If that is not
+  possible, the window says why and offers **Try again**. Running `scripd` as a user service
+  ([below](#run-scripd-on-login)) avoids the question altogether.
+- **Updates from other devices** appear within about two seconds: the window asks `scripd`
+  for changes every two seconds while it is visible, and not at all while hidden.
+- **The scratchpad** saves shortly after you stop typing. If another device changes it while
+  you have unsaved edits, your text stays and the window offers their version instead.
+- **Closing the window** hides it to the tray when a tray is available (click the tray icon to
+  bring it back, or use its menu to quit); without a tray, closing quits.
+- **Links** open in your browser only if they are `http` or `https`. **Save** asks where to put
+  the file and downloads it from another device first if it is not here yet.
+- To work on the interface without the app or `scripd`, run `pnpm --filter @scrip/app vite:dev`
+  and open <http://localhost:1420/>: a browser outside the app gets example data (`?empty`
+  starts with none, `?down` shows the "can't reach scripd" screen).
+
 ## Run scripd on login
 
 With systemd, save this as `~/.config/systemd/user/scripd.service`:
@@ -305,5 +339,7 @@ pnpm hooks:install     # commit-message and pre-push hooks
 | `crates/scrip-core` | Engine: storage, CRDT, mesh networking, the local service |
 | `crates/scrip-spool-server` | Blind spool: stores sealed envelopes for offline delivery (the client is in `scrip-core`) |
 | `apps/cli` | `scrip` and `scripd` |
-| `apps/app`, `apps/guest-web`, `packages/ui` | Desktop app, browser guest, shared UI (scaffolds) |
+| `apps/app` | Desktop app: Vite + React window (`src`) and its Tauri shell (`src-tauri`) |
+| `packages/ui` | The app's interface as shared React components, written against a small `ScripApi` interface |
+| `apps/guest-web` | Browser guest (scaffold) |
 
