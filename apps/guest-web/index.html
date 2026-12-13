@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Scrip guest room</title>
+  </head>
+  <body>
+    <main>
+      <header class="top">
+        <h1>Scrip guest room</h1>
+        <p class="countdown" id="countdown">
+          <span id="timer" class="timer" aria-hidden="true">--:--</span>
+          <span id="timer-text" class="visually-hidden"></span>
+        </p>
+      </header>
+
+      <div id="room" hidden>
+        <section id="send" class="panel" aria-labelledby="send-title">
+          <h2 id="send-title">Send</h2>
+          <form id="send-form">
+            <label for="text">Text or link</label>
+            <textarea id="text" rows="3" autocomplete="off" spellcheck="true"></textarea>
+            <div class="actions">
+              <button type="submit">Send text</button>
+              <label class="button secondary" for="files">Send files</label>
+              <input id="files" type="file" multiple class="visually-hidden" />
+            </div>
+          </form>
+          <p class="hint">
+            Drop files here, up to 25 MiB each. Everyone with this room's link can see what you
+            send and add to it.
+          </p>
+          <ul id="uploads" class="uploads" aria-label="Sending"></ul>
+        </section>
+
+        <section class="panel" aria-labelledby="items-title">
+          <h2 id="items-title">In this room</h2>
+          <p id="empty" class="hint">Nothing here yet. New items appear on their own.</p>
+          <ul id="items" class="items"></ul>
+        </section>
+
+        <footer class="foot">
+          <p class="hint">
+            End-to-end encrypted in this browser and kept by <span id="spool"></span> only until
+            the room expires. The key stays in this page's address after the #, which is never
+            sent to any server.
+          </p>
+          <button id="forget" type="button" class="secondary">Forget this room on this device</button>
+        </footer>
+      </div>
+
+      <section id="nolink" class="panel" hidden>
+        <h2>No room open</h2>
+        <p id="nolink-reason">
+          This page opens Scrip guest room links. Ask the person sharing with you for their link or
+          QR code.
+        </p>
+      </section>
+
+      <section id="expired" class="panel" hidden>
+        <h2>This room has expired</h2>
+        <p>Its items are gone, and this page forgot the room.</p>
+      </section>
+
+      <p id="status" class="status" role="status" aria-live="polite"></p>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

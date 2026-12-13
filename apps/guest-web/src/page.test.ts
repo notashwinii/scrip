@@ -1,0 +1,127 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { base64urlDecode, base64urlEncode, fromHex } from "./bytes.js";
+import { CONTENT_SECURITY_POLICY } from "./csp.js";
+import { describeRemaining, formatCountdown, formatSize, oneLine } from "./format.js";
+import { type KeyValue, RoomMemory, wipeExpired } from "./storage.js";
+
+describe("countdown", () => {
+  it("formats the time left", () => {
+    expect(formatCountdown(0)).toBe("expired");
+    expect(formatCountdown(-5)).toBe("expired");
+    expect(formatCountdown(Number.NaN)).toBe("expired");
+    expect(formatCountdown(9)).toBe("0:09");
+    expect(formatCountdown(59.9)).toBe("0:59");
+    expect(formatCountdown(3599)).toBe("59:59");
+    expect(formatCountdown(3600)).toBe("1:00:00");
+    expect(formatCountdown(86_400)).toBe("24:00:00");
+  });
+
+  it("describes it for screen readers", () => {
+    expect(describeRemaining(0)).toBe("This room has expired.");
+    expect(describeRemaining(30)).toBe("Less than a minute left.");
+    expect(describeRemaining(60)).toBe("1 minute left.");
+    expect(describeRemaining(3000)).toBe("50 minutes left.");
+    expect(describeRemaining(3600)).toBe("1 hour left.");
+    expect(describeRemaining(5460)).toBe("1 hour 31 minutes left.");
+  });
+
+  it("formats sizes and one-line labels", () => {
+    expect(formatSize(0)).toBe("0 B");
+    expect(formatSize(1536)).toBe("1.5 KiB");
+    expect(formatSize(25 * 1024 * 1024)).toBe("25.0 MiB");
+    expect(oneLine("a\n\tb", 10)).toBe("a b");
+    expect(oneLine("abcdef", 4)).toBe("abc…");
+  });
+});
+
+describe("bytes", () => {
+  it("round-trips base64url and refuses garbage", () => {
+    const bytes = Uint8Array.from({ length: 33 }, (_, i) => 255 - i);
+    expect(base64urlDecode(base64urlEncode(bytes))).toEqual(bytes);
+    expect(base64urlDecode("a+b")).toBeNull();
+    expect(base64urlDecode("a")).toBeNull();
+    expect(() => fromHex("abc")).toThrow();
+    expect(() => fromHex("zz")).toThrow();
+  });
+});
+
+class MapStore implements KeyValue {
+  readonly map = new Map<string, string>();
+  get length(): number {
+    return this.map.size;
+  }
+  key(i: number): string | null {
+    return [...this.map.keys()][i] ?? null;
+  }
+  getItem(k: string): string | null {
+    return this.map.get(k) ?? null;
+  }
+  setItem(k: string, v: string): void {
+    this.map.set(k, v);
+  }
+  removeItem(k: string): void {
+    this.map.delete(k);
+  }
+}
+
+describe("local memory", () => {
+  it("remembers only envelope ids, and wipes rooms once they expire", () => {
+    const store = new MapStore();
+    const id = "ab".repeat(32);
+    const room = new RoomMemory(store, "cd".repeat(32), 1000);
+    room.remember(id);
+    room.remember("not an id");
+    expect(room.mine()).toEqual(new Set([id]));
+    const saved = [...store.map.values()].join();
+    expect(saved).not.toMatch(/k=|key/i);
+    store.setItem("unrelated", "keep");
+    store.setItem("scrip-guest:garbage", "{not json");
+    expect(wipeExpired(store, 999)).toBe(1);
+    expect(room.mine().size).toBe(1);
+    expect(wipeExpired(store, 1000)).toBe(1);
+    expect(room.mine().size).toBe(0);
+    expect(store.getItem("unrelated")).toBe("keep");
+    expect(new RoomMemory(null, "x", 1).mine().size).toBe(0);
+  });
+});
+
+describe("page hardening", () => {
+  it("has a strict content security policy", () => {
+    const directives = new Map(
+      CONTENT_SECURITY_POLICY.split(";").map((d) => {
+        const [name, ...values] = d.trim().split(/\s+/);
+        return [name ?? "", values] as const;
+      }),
+    );
+    expect(directives.get("default-src")).toEqual(["'none'"]);
+    expect(directives.get("script-src")).toEqual(["'self'"]);
+    expect(directives.get("style-src")).toEqual(["'self'"]);
+    expect(directives.get("worker-src")).toEqual(["'self'"]);
+    expect(directives.get("base-uri")).toEqual(["'none'"]);
+    expect(CONTENT_SECURITY_POLICY).not.toMatch(/unsafe-|(^|\s)\*(\s|;|$)|data:/);
+    for (const source of directives.get("connect-src") ?? []) {
+      expect(
+        source === "https:" || /^http:\/\/(localhost|127\.0\.0\.1|\[::1\]):\*$/.test(source),
+      ).toBe(true);
+    }
+  });
+
+  it("never parses room content as HTML and makes no third-party requests", () => {
+    const dir = new URL(".", import.meta.url);
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith(".ts") || name.endsWith(".test.ts")) continue;
+      const source = readFileSync(new URL(name, dir), "utf8");
+      expect(source, name).not.toMatch(
+        /innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function/,
+      );
+      // No hard-coded remote origins: the only server the page talks to is the link's spool.
+      expect(source, name).not.toMatch(
+        /["'`]https?:\/\/(?!localhost|127\.0\.0\.1|\[::1\])[a-z0-9]/i,
+      );
+    }
+    const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+    expect(html).toContain('name="referrer" content="no-referrer"');
+    expect(html).not.toMatch(/<script(?![^>]*src="\/src\/main\.ts")/);
+  });
+});
