@@ -463,6 +463,8 @@ struct Opened {
     id: [u8; 32],
     expires_at: u64,
     created: u64,
+    /// Sending device (hex); re-checked against `devices` whenever the body is applied.
+    sender: String,
     body: SpoolBody,
     /// Rough memory held by `body`.
     weight: usize,
@@ -1025,7 +1027,8 @@ impl Spool {
             return Err(record(Outcome::Own).await);
         }
         let sender_hex = hex::encode(sender);
-        let member = with_engine(engine, move |e| Ok(e.is_device(&sender_hex)))
+        let check = sender_hex.clone();
+        let member = with_engine(engine, move |e| Ok(e.is_device(&check)))
             .await
             .map_err(|e| Outcome::Failed(e.to_string()))?;
         if !member {
@@ -1040,6 +1043,7 @@ impl Spool {
             id: entry.id,
             expires_at: entry.expires_at,
             created,
+            sender: sender_hex,
             body,
             weight,
         })
@@ -1092,7 +1096,13 @@ impl Spool {
             .collect();
         let mut named: Vec<String> = body.content.iter().map(|c| c.item_id.clone()).collect();
         named.extend(body.blobs.iter().map(|b| b.item_id.clone()));
+        let sender = opened.sender.clone();
         let applied = with_engine(engine, move |e| {
+            // Membership is checked again here, under the same lock as the apply: a pending
+            // body may wait across syncs that removed its sender from `devices`.
+            if !e.is_device(&sender) {
+                return Ok(None);
+            }
             let now_ms = now_ms();
             let clean = e.spool_outbox_clean(&target)?;
             let mut burns = e.apply_peer_burns(&burned, now_ms)?;
@@ -1120,11 +1130,12 @@ impl Spool {
                 // What came from the spool is there already: never echo it back.
                 e.spool_note_received(&target, clean, &burned, &content)?;
             }
-            Ok((changed, complete, content.len(), burns))
+            Ok(Some((changed, complete, content.len(), burns)))
         })
         .await;
         let (changed, complete, content, burns) = match applied {
-            Ok(parts) => parts,
+            Ok(Some(parts)) => parts,
+            Ok(None) => return Outcome::NotMember,
             // Malformed updates: refuse the envelope for good.
             Err(CoreError::Crdt(m) | CoreError::Invalid(m)) => {
                 let envelope = hex::encode(opened.id);

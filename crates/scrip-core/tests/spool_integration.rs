@@ -550,6 +550,55 @@ async fn content_arriving_before_its_metadata_is_not_lost() -> Result<()> {
     Ok(())
 }
 
+/// A pending envelope whose sender leaves `devices` while it waits is refused, not applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_envelope_is_refused_once_its_sender_leaves() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let url = spool_server(&root.path().join("spool")).await?;
+    let (a, b, _) = paired(root.path(), &url, None).await?;
+    let item = add(
+        &a,
+        NewItem::Text {
+            text: "from a device about to leave".into(),
+        },
+    )
+    .await?;
+    let keys = Spool::keys(&a.engine).await?;
+    let signer = device_key(&a).await?;
+    let spool = Spool::new(SpoolUrl::parse(&url)?)?;
+    let content_only = SpoolBody {
+        content: vec![content_wire(&a, &item.id).await?],
+        ..SpoolBody::default()
+    };
+    spool
+        .put_envelope(&keys, Bytes::from(envelope(&signer, &keys, &content_only)?))
+        .await?;
+    let first = spool.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!((first.applied, first.pending), (0, 1), "{first:?}");
+
+    // A leaves the mesh while its envelope waits; then its metadata arrives through some
+    // other path (here: applied directly), which would otherwise complete the waiting body.
+    let gone = a.node.id().to_string();
+    with_engine(&b.engine, move |e| e.poison_device_for_test(&gone)).await?;
+    let updates = with_engine(&a.engine, |e| e.updates_since(&[])).await?;
+    with_engine(&b.engine, move |e| e.apply_remote(&updates, now_ms())).await?;
+    let gone = a.node.id().to_string();
+    with_engine(&b.engine, move |e| e.poison_device_for_test(&gone)).await?;
+
+    let second = spool.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!(second.applied, 0, "{second:?}");
+    assert_eq!(second.not_member, 1, "{second:?}");
+    let id = item.id.clone();
+    let got = with_engine(&b.engine, move |e| e.item(&id)).await?;
+    assert!(
+        got.content.is_none(),
+        "content from an ex-member was applied"
+    );
+    stop(a).await?;
+    stop(b).await?;
+    Ok(())
+}
+
 /// File bytes that could not be stored (a full disk) are not consumed: the envelope is retried.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_blob_storage_failure_is_retried_on_a_later_drain() -> Result<()> {
