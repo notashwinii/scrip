@@ -1,11 +1,19 @@
 name: Android
 
-# Builds the Android app (debug APK, arm64) on main and on demand. Kept out of the main CI
-# workflow because a full Android build takes a long time; the Android lint step catches
-# desktop-only code leaking into the mobile build.
+# Builds the Android app (debug APK, arm64) on main, pull requests touching relevant code, and on
+# demand. Kept out of the main CI workflow because a full Android build takes a long time; the
+# Android lint step catches desktop-only code leaking into the mobile build.
 on:
   push:
     branches: [main]
+  pull_request:
+    paths:
+      - apps/app/src-tauri/**
+      - packages/ui/**
+      - crates/**
+      - .github/workflows/android.yml
+      - Cargo.toml
+      - Cargo.lock
   workflow_dispatch:
 
 permissions:
