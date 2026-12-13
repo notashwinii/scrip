@@ -1,7 +1,7 @@
 # Scrip
 
-Scrip moves clips, links and quick notes between your own devices. Copy something on your
-laptop, get it on your other machine. There is no account and no cloud: devices pair directly
+Scrip moves clips, links, quick notes and files between your own devices. Copy something on
+your laptop, get it on your other machine. There is no account and no cloud: devices pair directly
 with a one-time invite, sync end to end over an encrypted peer-to-peer connection, and keep
 their data in a local database.
 
@@ -13,7 +13,7 @@ their data in a local database.
 | Peer-to-peer sync engine | Usable |
 | Blind spool relay server (`scrip-spool-server`) | Runs; not yet used by the clients |
 | Desktop app, Android, iOS, browser guest | Not built yet |
-| Files and images | Not supported yet (text and links only) |
+| Files and images (`scrip drop`, `scrip grab`) | Usable (up to 1 GiB per file) |
 
 The CLI targets Linux. macOS should work but is not tested.
 
@@ -80,10 +80,12 @@ To add a third device, run `scrip invite` on any device that is already paired.
 
 | Command | What it does |
 | --- | --- |
-| `scrip add TEXT…` | Add a clip. With no text, reads piped standard input (`echo hi \| scrip add`). A lone `http(s)` URL is saved as a link. |
+| `scrip add TEXT…` | Add a clip. With no text, reads piped standard input (`echo hi \| scrip add`). A lone `http(s)` URL is saved as a link. Piped input that is binary or longer than 32 KiB is saved as a file. |
+| `scrip drop FILE…` | Add files (up to 1 GiB each). |
+| `scrip grab [REF]` | Save the newest file, or the file `REF`, into the current directory. `-o DIR` saves elsewhere; an existing file is never replaced unless you add `--force`. |
 | `scrip list` (`ls`) | Show recent clips, newest first. `-n 50` shows more, `-q word` searches. |
-| `scrip get REF` | Print one clip's content. |
-| `scrip paste` | Print the newest clip's content. |
+| `scrip get REF` | Print one clip's content. A file's bytes are printed only into a pipe or redirect. |
+| `scrip paste` | Print the newest text or link clip. |
 | `scrip burn REF` | Destroy a clip on every device. |
 | `scrip pin REF` / `scrip unpin REF` | Pinned clips never expire. Others expire after 7 days. |
 | `scrip pad` | Print the shared scratchpad. |
@@ -101,14 +103,22 @@ Add `--json` to any command for machine-readable output.
 
 ### Use it in pipes
 
-`scrip` reads and writes plain text, so it works with other tools:
+`scrip` reads and writes plain bytes, so it works with other tools:
 
 ```sh
 git diff | scrip add                 # send a diff to your other machine
 scrip paste | wl-copy                # newest clip onto the Wayland clipboard
 scrip paste | xclip -selection c     # ...or the X11 clipboard
 scrip get 7314b62e > notes.txt       # save a clip to a file
+wl-paste -t image/png | scrip add    # a screenshot: binary input becomes a file (clip.bin)
+scrip drop ~/scans/*.pdf             # several files at once
+scrip grab -o ~/Downloads            # the newest file, into ~/Downloads
+scrip get 9a0c41d2 | tar -x          # a file's bytes, straight into another program
 ```
+
+`scrip add` looks at piped input before storing it. Valid UTF-8 text of up to 32 KiB becomes a
+text clip; anything else becomes a file named `clip.bin` (or `clip.txt` for longer text). A file
+moves through the local socket as a stream, so large files are never loaded into memory whole.
 
 Piped input is stored exactly as given, and when the output is piped, `scrip get`,
 `scrip paste` and `scrip pad` write it back byte for byte. On a terminal, they add a missing final
@@ -174,7 +184,15 @@ journalctl --user -u scripd -f    # follow its log
   under its device id to iroh's public DNS address-lookup service. Devices that change networks
   or restart can then still find each other. The record is signed with the device's key and
   holds addresses only, never clip data.
+- **Files.** A file's bytes are stored by their BLAKE3 hash in a store inside the data
+  directory, and its name, size and hash travel like any other clip content. After a sync, a
+  device downloads missing files of up to 64 MiB in total by itself; it downloads larger files
+  when you `grab` or `get` them. Downloads are verified as they arrive, and only devices of your
+  mesh can download a file, and only while the file is still in the feed of the device serving
+  it. Names from other devices are cleaned before use, so a file is always saved inside the
+  directory you chose, under a plain name.
 - **Burn.** Burning a clip deletes its content on every device and keeps it from coming back.
+  For a file, that includes its bytes (removed from disk within seconds).
 - **Local data.** The data directory is private to your user (0700, database files 0600), and
   only one `scripd` may use it at a time. The `scrip` ↔ `scripd` socket is 0600 and accepts
   connections only from your own user.
