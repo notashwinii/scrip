@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-pad"
+description = "Enables the set_pad command without any pre-configured scope."
+commands.allow = ["set_pad"]
+
+[[permission]]
+identifier = "deny-set-pad"
+description = "Denies the set_pad command without any pre-configured scope."
+commands.deny = ["set_pad"]

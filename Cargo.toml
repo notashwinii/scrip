@@ -5,6 +5,7 @@ members = [
     "crates/scrip-core",
     "crates/scrip-spool-server",
     "apps/cli",
+    "apps/app/src-tauri",
 ]
 
 [workspace.package]

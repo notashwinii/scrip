@@ -1,0 +1,374 @@
+//! Everything the frontend can ask for, as plain async methods on [`Scrip`]. The Tauri command
+//! handlers in [`crate::desktop`] only unwrap their arguments and call these, so the same
+//! layer serves the desktop app, a future mobile build (with an in-process backend), and the
+//! tests (which drive it with no window at all).
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use scrip_core::service::{Request, Response};
+
+use crate::backend::Backend;
+use crate::error::{CommandError, CommandResult};
+use crate::pairing::{PairingSession, PairingSink};
+use crate::view::{
+    DeviceInfo, InviteResult, ItemView, JoinResult, PeerSync, SpoolView, StatusView, SyncView,
+};
+
+/// Feed entries shown when the frontend does not say how many.
+pub const DEFAULT_FEED_LIMIT: u32 = 200;
+/// Most feed entries one request returns.
+pub const MAX_FEED_LIMIT: u32 = 1000;
+
+pub struct Scrip {
+    backend: Backend,
+    /// The pairing in progress, if any (one at a time).
+    pairing: Mutex<Option<Arc<PairingSession>>>,
+}
+
+impl Scrip {
+    pub fn new(backend: Backend) -> Self {
+        Self {
+            backend,
+            pairing: Mutex::new(None),
+        }
+    }
+
+    /// Makes sure `scripd` answers (starting it if needed), then returns the status.
+    pub async fn connect(&self) -> CommandResult<StatusView> {
+        self.backend.connect().await?;
+        self.status().await
+    }
+
+    pub async fn status(&self) -> CommandResult<StatusView> {
+        match self.backend.call(Request::Status).await? {
+            Response::Status(s) => Ok(s.into()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub async fn devices(&self) -> CommandResult<Vec<DeviceInfo>> {
+        match self.backend.call(Request::Devices).await? {
+            Response::Devices { devices } => Ok(devices.into_iter().map(Into::into).collect()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// The feed, newest first (pinned order is the frontend's), optionally searched.
+    pub async fn feed(
+        &self,
+        query: Option<String>,
+        limit: Option<u32>,
+    ) -> CommandResult<Vec<ItemView>> {
+        match self.backend.call(list_request(query, limit)).await? {
+            Response::Items { items, not_here } => Ok(items
+                .iter()
+                .map(|item| ItemView::from_item(item, !not_here.contains(&item.id)))
+                .collect()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// One item by id (or unique suffix).
+    pub async fn item(&self, id: &str) -> CommandResult<ItemView> {
+        match self
+            .backend
+            .call(Request::Get { id: id.to_owned() })
+            .await?
+        {
+            Response::Item { item } => Ok(ItemView::from_item(&item, false)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Adds a clip: a lone http(s) URL becomes a link, anything else text.
+    pub async fn add_text(&self, text: String) -> CommandResult<ItemView> {
+        match self.backend.call(add_request(text)?).await? {
+            Response::Item { item } => Ok(ItemView::from_item(&item, true)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub async fn add_file(&self, path: &Path) -> CommandResult<ItemView> {
+        let item = self.backend.add_file(path).await?;
+        Ok(ItemView::from_item(&item, true))
+    }
+
+    pub async fn pin(&self, id: String, pinned: bool) -> CommandResult<()> {
+        self.done(Request::Pin { id, pinned }).await
+    }
+
+    pub async fn burn(&self, id: String) -> CommandResult<()> {
+        self.done(Request::Burn { id }).await
+    }
+
+    pub async fn pad(&self) -> CommandResult<String> {
+        match self.backend.call(Request::Pad).await? {
+            Response::Pad { text } => Ok(text),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    pub async fn set_pad(&self, text: String) -> CommandResult<()> {
+        self.done(Request::SetPad { text }).await
+    }
+
+    pub async fn sync(&self) -> CommandResult<SyncView> {
+        match self.backend.call(Request::Sync).await? {
+            Response::Synced { results, spool } => Ok(SyncView {
+                peers: results.into_iter().map(PeerSync::from).collect(),
+                spool: spool.map(SpoolView::from),
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Sets the mesh's spool URL for every device; `None` or blank turns it off.
+    pub async fn set_spool(&self, url: Option<String>) -> CommandResult<()> {
+        self.done(spool_request(url)).await
+    }
+
+    /// Saves file item `id` to `target`, downloading it from another device first if needed.
+    pub async fn save_file(&self, id: &str, target: &Path) -> CommandResult<PathBuf> {
+        let (_, path) = self.backend.save_file(id, target).await?;
+        Ok(path)
+    }
+
+    /// Invites another device: `sink` receives the invite, then the code to compare.
+    pub async fn invite(&self, sink: Arc<dyn PairingSink>) -> CommandResult<InviteResult> {
+        let session = self.begin_pairing(sink);
+        let result = self
+            .backend
+            .call_pairing(Request::Invite, session.clone())
+            .await;
+        self.end_pairing(&session);
+        match result? {
+            Response::Approved { peer_name, .. } => Ok(InviteResult { peer_name }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Joins the mesh behind `ticket`: `sink` receives the code to compare.
+    pub async fn join(
+        &self,
+        ticket: &str,
+        sink: Arc<dyn PairingSink>,
+    ) -> CommandResult<JoinResult> {
+        let request = join_request(ticket)?;
+        let session = self.begin_pairing(sink);
+        let result = self.backend.call_pairing(request, session.clone()).await;
+        self.end_pairing(&session);
+        match result? {
+            Response::Joined { synced, .. } => Ok(JoinResult { synced }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Answers the running pairing's question; `false` if nothing is waiting for an answer.
+    pub fn answer_pairing(&self, approve: bool) -> bool {
+        self.current_pairing()
+            .is_some_and(|session| session.answer(approve))
+    }
+
+    /// Abandons the running pairing, declining any open question.
+    pub fn cancel_pairing(&self) {
+        if let Some(session) = self.lock_pairing().take() {
+            session.cancel();
+        }
+    }
+
+    fn begin_pairing(&self, sink: Arc<dyn PairingSink>) -> Arc<PairingSession> {
+        let session = PairingSession::new(sink);
+        if let Some(older) = self.lock_pairing().replace(session.clone()) {
+            older.cancel();
+        }
+        session
+    }
+
+    fn end_pairing(&self, session: &Arc<PairingSession>) {
+        let mut current = self.lock_pairing();
+        if current.as_ref().is_some_and(|c| Arc::ptr_eq(c, session)) {
+            *current = None;
+        }
+    }
+
+    fn current_pairing(&self) -> Option<Arc<PairingSession>> {
+        self.lock_pairing().clone()
+    }
+
+    fn lock_pairing(&self) -> std::sync::MutexGuard<'_, Option<Arc<PairingSession>>> {
+        self.pairing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    async fn done(&self, request: Request) -> CommandResult<()> {
+        match self.backend.call(request).await? {
+            Response::Done => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+}
+
+fn unexpected(response: &Response) -> CommandError {
+    tracing::warn!(?response, "unexpected reply from scripd");
+    CommandError::failed("unexpected reply from scripd")
+}
+
+/// A feed request: a blank query searches nothing, and the limit is kept sensible.
+pub fn list_request(query: Option<String>, limit: Option<u32>) -> Request {
+    Request::List {
+        limit: limit.unwrap_or(DEFAULT_FEED_LIMIT).clamp(1, MAX_FEED_LIMIT),
+        query: query.map(|q| q.trim().to_owned()).filter(|q| !q.is_empty()),
+        kinds: None,
+    }
+}
+
+/// A new clip; blank text is refused before it reaches the daemon.
+pub fn add_request(text: String) -> CommandResult<Request> {
+    if text.trim().is_empty() {
+        return Err(CommandError::failed("nothing to add"));
+    }
+    Ok(Request::Add { text })
+}
+
+/// A spool setting: blank means off.
+pub fn spool_request(url: Option<String>) -> Request {
+    Request::SetSpool {
+        url: url.map(|u| u.trim().to_owned()).filter(|u| !u.is_empty()),
+    }
+}
+
+/// A link the person asked to open: only http(s), so a clip can never launch a local
+/// program or file through the system's URL handlers.
+pub fn web_link(url: &str) -> CommandResult<url::Url> {
+    let parsed = url::Url::parse(url.trim()).map_err(|_| CommandError::failed("not a web link"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CommandError::failed("only http and https links open"));
+    }
+    Ok(parsed)
+}
+
+/// A join; the invite is trimmed of the whitespace pasting tends to add.
+pub fn join_request(ticket: &str) -> CommandResult<Request> {
+    let ticket = ticket.trim();
+    if ticket.is_empty() {
+        return Err(CommandError::failed(
+            "paste the invite from the other device",
+        ));
+    }
+    Ok(Request::Join {
+        ticket: ticket.to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn feed_requests_trim_the_query_and_bound_the_limit() {
+        assert_eq!(
+            list_request(Some("  wifi ".into()), Some(5)),
+            Request::List {
+                limit: 5,
+                query: Some("wifi".into()),
+                kinds: None
+            }
+        );
+        assert_eq!(
+            list_request(Some("   ".into()), None),
+            Request::List {
+                limit: DEFAULT_FEED_LIMIT,
+                query: None,
+                kinds: None
+            }
+        );
+        assert!(matches!(
+            list_request(None, Some(0)),
+            Request::List { limit: 1, .. }
+        ));
+        assert!(matches!(
+            list_request(None, Some(u32::MAX)),
+            Request::List {
+                limit: MAX_FEED_LIMIT,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn blank_clips_and_invites_are_refused_locally() {
+        assert!(add_request(" \n\t".into()).is_err());
+        assert_eq!(
+            add_request(" keep my spacing ".into()).ok(),
+            Some(Request::Add {
+                text: " keep my spacing ".into()
+            })
+        );
+        assert!(join_request("  ").is_err());
+        assert_eq!(
+            join_request(" scrip://pair/abc\n").ok(),
+            Some(Request::Join {
+                ticket: "scrip://pair/abc".into()
+            })
+        );
+    }
+
+    #[test]
+    fn only_web_links_open() {
+        assert!(web_link("https://example.com/a?b=c").is_ok());
+        assert!(web_link(" http://example.com ").is_ok());
+        for bad in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ssh://host",
+            "/usr/bin/xterm",
+            "smb://share/x",
+            "",
+        ] {
+            assert!(web_link(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_blank_spool_url_turns_the_spool_off() {
+        assert_eq!(
+            spool_request(Some("  ".into())),
+            Request::SetSpool { url: None }
+        );
+        assert_eq!(spool_request(None), Request::SetSpool { url: None });
+        assert_eq!(
+            spool_request(Some(" https://spool.example ".into())),
+            Request::SetSpool {
+                url: Some("https://spool.example".into())
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_missing_daemon_is_reported_as_unreachable() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let scrip = Scrip::new(Backend::socket(
+            dir.path().join("scrip.sock"),
+            crate::daemon::Launcher::with_program(dir.path().join("no-scripd")),
+        ));
+        let err = scrip.status().await.err().ok_or("expected an error")?;
+        assert_eq!(err.kind, crate::error::ErrorKind::Unreachable);
+        let err = scrip.connect().await.err().ok_or("expected an error")?;
+        assert_eq!(err.kind, crate::error::ErrorKind::Unreachable);
+        Ok(())
+    }
+
+    #[test]
+    fn answering_without_a_pairing_does_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let scrip = Scrip::new(Backend::socket(
+            dir.path().join("scrip.sock"),
+            crate::daemon::Launcher::default(),
+        ));
+        assert!(!scrip.answer_pairing(true));
+        scrip.cancel_pairing();
+        Ok(())
+    }
+}

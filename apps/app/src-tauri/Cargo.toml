@@ -1,0 +1,38 @@
+[package]
+name = "scrip-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Scrip desktop app: a window onto this device's scripd"
+
+[lints]
+workspace = true
+
+[lib]
+name = "scrip_app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scrip-app"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.8", features = [] }
+
+[dependencies]
+scrip-cli = { path = "../../cli" }
+scrip-core = { path = "../../../crates/scrip-core" }
+serde.workspace = true
+tauri = { version = "2.13", features = ["tray-icon"] }
+tauri-plugin-clipboard-manager = "2.5"
+tauri-plugin-dialog = "2.9"
+open = "5.3"
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
