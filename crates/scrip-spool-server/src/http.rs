@@ -271,9 +271,14 @@ impl CorsOrigins {
                         b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
                     })
             });
-            if !valid || origin == "*" {
+            // Like every other URL gate: https, or plain http only for a loopback page.
+            let plain_http_ok = origin
+                .strip_prefix("http://")
+                .is_none_or(is_loopback_authority);
+            if !valid || !plain_http_ok || origin == "*" {
                 return Err(format!(
-                    "invalid CORS origin {raw:?}: expected http(s)://host[:port], no path"
+                    "invalid CORS origin {raw:?}: expected https://host[:port] (plain http only \
+                     for localhost), no path"
                 ));
             }
             if !origins.contains(&origin) {
@@ -317,6 +322,21 @@ impl CorsOrigins {
                 .max_age(CORS_MAX_AGE),
         )
     }
+}
+
+/// Whether `host[:port]` names this machine: `localhost`, `127.x.x.x` or `[::1]`.
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = if authority.starts_with('[') {
+        authority.split(']').next().map(|h| format!("{h}]"))
+    } else {
+        authority.split(':').next().map(str::to_owned)
+    };
+    host.is_some_and(|h| {
+        h == "localhost"
+            || h == "[::1]"
+            || h.parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
 }
 
 /// How long browsers may cache a preflight answer.
@@ -638,7 +658,18 @@ mod tests {
                 "http://localhost:5173".into()
             ]))
         );
+        for ok in [
+            "http://127.0.0.1:8080",
+            "http://[::1]:5173",
+            "http://localhost",
+        ] {
+            assert!(CorsOrigins::parse(ok).is_ok(), "{ok}");
+        }
         for bad in [
+            "http://guest.example.com",
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://10.0.0.1",
             "guest.example.com",
             "https://",
             "https://a/path",
