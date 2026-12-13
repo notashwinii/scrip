@@ -18,7 +18,7 @@ import { describeRemaining, formatCountdown, formatSize, shouldSubmitOnEnter } f
 import { LinkError, parseLink } from "./link.js";
 import { sanitizeFileName } from "./names.js";
 import { Room, type RoomItem } from "./room.js";
-import { SpoolError, type UploadStage, xhrPut } from "./spool.js";
+import { SpoolError, xhrPut } from "./spool.js";
 import { browserStorage, wipeExpired } from "./storage.js";
 
 const POLL_MS = 5000;
@@ -89,6 +89,7 @@ function start(): void {
   const list = byId<HTMLUListElement>("items");
   const empty = byId<HTMLParagraphElement>("empty");
   const uploads = byId<HTMLUListElement>("uploads");
+  const ringTpl = byId<HTMLTemplateElement>("upload-ring-tpl");
   const timer = byId<HTMLSpanElement>("timer");
   const timerText = byId<HTMLSpanElement>("timer-text");
   const timers: ReturnType<typeof setInterval>[] = [];
@@ -354,21 +355,22 @@ function start(): void {
     timer.classList.toggle("soon", left < 5 * 60);
   }
 
-  const STAGES: Record<UploadStage, string> = {
-    "proof-of-work": "Preparing room (may take a moment on slower phones)…",
-    uploading: "Sending…",
-  };
+  const RING_CIRCUMFERENCE = 2 * Math.PI * 15;
 
   async function send(card: GuestCard, label: string): Promise<void> {
     const cancel = new AbortController();
-    const stage = h("span", { className: "stage", text: "Encrypting…" });
-    const bar = h("progress", {
-      attrs: { max: "100", value: "0", "aria-label": `Sending ${label}` },
-    });
-    const row = h("li", {}, [
-      h("span", { text: label }),
-      stage,
-      bar,
+    const ringFragment = ringTpl.content.cloneNode(true) as DocumentFragment;
+    const ring = ringFragment.querySelector<SVGSVGElement>("svg");
+    const arc = ringFragment.querySelector<SVGCircleElement>(".ring-fill");
+    if (!ring || !arc) throw new Error("missing upload ring template");
+    ring.setAttribute("aria-label", `Sending ${label}`);
+
+    const stage = h("p", { className: "upload-stage", text: "Encrypting…" });
+    const sub = h("p", { className: "upload-sub", text: `${label} · Do not close this page` });
+    const meta = h("div", { className: "upload-meta" }, [stage, sub]);
+    const row = h("li", { className: "upload-card" }, [
+      ring,
+      meta,
       h("button", {
         text: "Cancel",
         className: "inline-action",
@@ -381,10 +383,20 @@ function start(): void {
       await room.send(card, {
         signal: cancel.signal,
         onStage: (s) => {
-          stage.textContent = STAGES[s];
+          if (s === "proof-of-work") {
+            stage.textContent = "Preparing room…";
+            sub.textContent = `${label} · May take a moment on slower phones`;
+          } else {
+            stage.textContent = "Sending…";
+            sub.textContent = `${label} · Do not close this page`;
+          }
         },
         onProgress: (done, total) => {
-          bar.value = total > 0 ? Math.round((done / total) * 100) : 0;
+          const pct = total > 0 ? Math.min(100, Math.max(0, Math.round((done / total) * 100))) : 0;
+          ring.classList.remove("indeterminate");
+          ring.setAttribute("aria-valuenow", String(pct));
+          arc.setAttribute("stroke-dashoffset", (RING_CIRCUMFERENCE * (1 - pct / 100)).toFixed(2));
+          stage.textContent = `Sending… ${pct}%`;
         },
       });
       say(`Sent ${label}`, { transient: true });

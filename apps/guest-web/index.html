@@ -34,7 +34,17 @@
             <div class="composer-bar">
               <input id="files" type="file" multiple class="visually-hidden" />
               <label class="action-btn secondary" for="files">Add files</label>
-              <button type="submit" class="primary">Send</button>
+              <button type="submit" class="send-btn" aria-label="Send" title="Send">
+                <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none">
+                  <path
+                    d="M8 12.25V3.75M4.5 7.25L8 3.75l3.5 3.5"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
             </div>
           </form>
           <ul id="uploads" class="uploads" aria-label="Sending"></ul>
@@ -74,6 +84,26 @@
 
       <p id="status" class="status" role="status" aria-live="polite"></p>
     </main>
+    <template id="upload-ring-tpl">
+      <svg
+        class="ring indeterminate"
+        viewBox="0 0 36 36"
+        role="progressbar"
+        aria-valuemin="0"
+        aria-valuemax="100"
+        aria-valuenow="0"
+      >
+        <circle cx="18" cy="18" r="15" class="ring-track"></circle>
+        <circle
+          cx="18"
+          cy="18"
+          r="15"
+          class="ring-fill"
+          stroke-dasharray="94.25"
+          stroke-dashoffset="67.86"
+        ></circle>
+      </svg>
+    </template>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

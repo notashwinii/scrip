@@ -1,23 +1,26 @@
 :root {
-  --canvas: #f7f7f5;
+  --canvas: #ffffff;
   --surface: #ffffff;
-  --surface-subtle: #f0f0ec;
-  --ink: #141413;
+  --surface-subtle: #f2f2f7;
+  --ink: #1d1d1f;
   --ink-inverted: #ffffff;
-  --muted: #6b6b66;
-  --faint: #73736d;
-  --line: rgba(20, 20, 19, 0.08);
-  --line-strong: rgba(20, 20, 19, 0.16);
-  --link: #2454c5;
-  --link-soft: rgba(36, 84, 197, 0.1);
-  --burn: #c23128;
-  --soon: #9a5b00;
-  --soon-soft: rgba(154, 91, 0, 0.12);
-  --shadow-card: 0 1px 2px rgba(20, 20, 19, 0.04);
+  --muted: #636366;
+  --faint: #6e6e73;
+  --line: rgba(60, 60, 67, 0.12);
+  --line-strong: rgba(60, 60, 67, 0.24);
+  --accent: #0071e3;
+  --accent-hover: #0062c4;
+  --link: #0066cc;
+  --link-soft: rgba(0, 113, 227, 0.14);
+  --burn: #d70015;
+  --soon: #b25000;
+  --soon-soft: rgba(255, 149, 0, 0.12);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-composer: 0 2px 10px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.04);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   color-scheme: light dark;
-  font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui,
-    sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui,
+    "Segoe UI", sans-serif;
   font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
@@ -26,21 +29,24 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --canvas: #0e0e0d;
-    --surface: #171716;
-    --surface-subtle: #21211f;
-    --ink: #efefec;
-    --ink-inverted: #121211;
-    --muted: #969690;
-    --faint: #82827c;
-    --line: rgba(255, 255, 255, 0.08);
-    --line-strong: rgba(255, 255, 255, 0.17);
-    --link: #7aa2ff;
-    --link-soft: rgba(122, 162, 255, 0.16);
-    --burn: #f27c72;
-    --soon: #e8b04b;
-    --soon-soft: rgba(232, 176, 75, 0.16);
-    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --canvas: #0b0b0d;
+    --surface: #1c1c1e;
+    --surface-subtle: #2c2c2e;
+    --ink: #f5f5f7;
+    --ink-inverted: #0b0b0d;
+    --muted: #98989d;
+    --faint: #8e8e93;
+    --line: rgba(255, 255, 255, 0.1);
+    --line-strong: rgba(255, 255, 255, 0.2);
+    --accent: #0071e3;
+    --accent-hover: #0a84ff;
+    --link: #4da3ff;
+    --link-soft: rgba(10, 132, 255, 0.2);
+    --burn: #ff6961;
+    --soon: #ffb340;
+    --soon-soft: rgba(255, 159, 10, 0.16);
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-composer: 0 4px 16px rgba(0, 0, 0, 0.45);
   }
 }
 
@@ -70,8 +76,8 @@ body {
   top: env(safe-area-inset-top, 0px);
   z-index: 20;
   border-bottom: 1px solid var(--line);
-  background: color-mix(in srgb, var(--canvas) 90%, transparent);
-  backdrop-filter: blur(10px);
+  background: color-mix(in srgb, var(--canvas) 85%, transparent);
+  backdrop-filter: saturate(150%) blur(20px);
 }
 
 .top-inner {
@@ -135,22 +141,23 @@ main {
 .card {
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 16px;
   box-shadow: var(--shadow-card);
 }
 
 .composer-card {
-  padding: 0.625rem 0.75rem;
+  padding: 0.625rem 0.875rem;
+  box-shadow: var(--shadow-composer);
   transition: border-color 150ms ease, box-shadow 150ms ease;
 }
 
 .composer-card:focus-within {
-  border-color: var(--link);
+  border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--link-soft);
 }
 
 .composer-card:has(textarea:focus-visible) {
-  outline: 2px solid var(--link);
+  outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
 
@@ -197,7 +204,7 @@ button,
   justify-content: center;
   min-height: 2rem;
   padding: 0 0.75rem;
-  border-radius: 8px;
+  border-radius: 10px;
   border: 1px solid var(--line);
   background: var(--surface);
   color: var(--ink);
@@ -217,9 +224,21 @@ button,
 }
 
 button.primary {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: var(--ink-inverted);
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+}
+
+button.send-btn {
+  width: 2rem;
+  height: 2rem;
+  min-width: 2rem;
+  min-height: 2rem;
+  padding: 0;
+  border-radius: 9999px;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
 }
 
 button.secondary,
@@ -264,8 +283,11 @@ button:disabled {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  button.primary:hover:not(:disabled) {
-    opacity: 0.88;
+  button.primary:hover:not(:disabled),
+  button.send-btn:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+    opacity: 1;
   }
 
   button.secondary:hover:not(:disabled),
@@ -284,12 +306,19 @@ button:disabled {
 @media (pointer: coarse) {
   button,
   .action-btn {
-    min-height: 2.5rem;
+    min-height: 2.75rem;
+  }
+
+  button.send-btn {
+    width: 2.75rem;
+    height: 2.75rem;
+    min-width: 2.75rem;
+    min-height: 2.75rem;
   }
 
   button.inline-action,
   a.inline-action {
-    min-height: 2.25rem;
+    min-height: 2.5rem;
     padding: 0 0.625rem;
   }
 }
@@ -315,12 +344,65 @@ button:disabled {
   gap: 0.5rem;
 }
 
-.uploads li {
+.upload-card {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
   align-items: center;
-  font-size: 12.5px;
+  gap: 0.75rem;
+  padding: 0.75rem 0.875rem;
+  border-radius: 12px;
+  background: var(--surface-subtle);
+}
+
+.ring {
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  transform: rotate(-90deg);
+}
+
+.ring-track {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-width: 3;
+}
+
+.ring-fill {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 3;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 180ms ease;
+}
+
+.ring.indeterminate {
+  animation: spin-ring 1s linear infinite;
+}
+
+@keyframes spin-ring {
+  from {
+    transform: rotate(-90deg);
+  }
+  to {
+    transform: rotate(270deg);
+  }
+}
+
+.upload-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.upload-stage {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.upload-sub {
+  margin: 0.125rem 0 0;
+  font-size: 12px;
   color: var(--muted);
   overflow-wrap: anywhere;
 }
@@ -341,12 +423,12 @@ progress::-webkit-progress-bar {
 }
 
 progress::-webkit-progress-value {
-  background: var(--ink);
+  background: var(--accent);
   border-radius: 999px;
 }
 
 progress::-moz-progress-bar {
-  background: var(--ink);
+  background: var(--accent);
   border-radius: 999px;
 }
 
@@ -371,13 +453,13 @@ progress::-moz-progress-bar {
 .item {
   background: var(--surface);
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: 16px;
   padding: 0.875rem 1rem 0.75rem;
   box-shadow: var(--shadow-card);
 }
 
 .item.mine {
-  background: color-mix(in srgb, var(--surface) 96%, var(--ink) 4%);
+  background: color-mix(in srgb, var(--surface) 96%, var(--accent) 4%);
 }
 
 .text {
@@ -440,7 +522,7 @@ progress::-moz-progress-bar {
   max-width: 100%;
   max-height: 16rem;
   margin-top: 0.625rem;
-  border-radius: 8px;
+  border-radius: 10px;
   border: 1px solid var(--line);
 }
 
@@ -535,11 +617,16 @@ progress::-moz-progress-bar {
 
 @media (prefers-reduced-motion: reduce) {
   .composer-card,
+  .ring-fill,
   button,
   .action-btn,
   button.inline-action,
   a.inline-action {
     transition: none;
+  }
+
+  .ring.indeterminate {
+    animation: none;
   }
 
   button:active:not(:disabled),
