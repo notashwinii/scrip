@@ -72,6 +72,17 @@ fn cipher(key: &EnvelopeKey) -> Result<XChaCha20Poly1305> {
 /// Encrypts `payload`, binding it to `mailbox` as associated data so an envelope cannot be
 /// replayed into a different mailbox.
 pub fn seal(key: &EnvelopeKey, mailbox: &MailboxId, payload: &[u8]) -> Result<Vec<u8>> {
+    seal_with_nonce(key, mailbox, payload, random_bytes()?)
+}
+
+/// [`seal`] with a caller-chosen nonce: only for known-answer tests (a nonce must never be
+/// reused under one key).
+pub(crate) fn seal_with_nonce(
+    key: &EnvelopeKey,
+    mailbox: &MailboxId,
+    payload: &[u8],
+    nonce_bytes: [u8; NONCE_LEN],
+) -> Result<Vec<u8>> {
     if payload.len() > MAX_ENVELOPE_PAYLOAD {
         return Err(ProtoError::TooLarge {
             len: payload.len(),
@@ -87,7 +98,6 @@ pub fn seal(key: &EnvelopeKey, mailbox: &MailboxId, payload: &[u8]) -> Result<Ve
     padded.extend_from_slice(payload);
     padded.resize(bucket_size(padded.len()), 0);
 
-    let nonce_bytes: [u8; NONCE_LEN] = random_bytes()?;
     let nonce = XNonce::from(nonce_bytes);
     let ciphertext = cipher(key)?
         .encrypt(

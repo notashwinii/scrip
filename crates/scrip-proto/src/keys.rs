@@ -1,5 +1,6 @@
-//! Key hierarchy: one random `MeshSecret` per personal mesh (or guest room) derives every
-//! other key through domain-separated BLAKE3 `derive_key`.
+//! Key hierarchy: one random `MeshSecret` per personal mesh derives every other key through
+//! domain-separated BLAKE3 `derive_key`. Guest rooms use their own secret type,
+//! [`crate::guest::GuestRoomKey`], with its own derive contexts.
 
 use ed25519_dalek::SigningKey;
 use subtle::ConstantTimeEq;
@@ -22,8 +23,9 @@ pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
 }
 
 /// Root secret shared by every device in a mesh. Never leaves a device except inside the
-/// encrypted pairing handshake (or a guest URL `#fragment`). Zeroized on drop; compared in
-/// constant time.
+/// encrypted pairing handshake (never in a guest link: guest rooms have their own
+/// [`crate::guest::GuestRoomKey`], which cannot be made from or turned into a `MeshSecret`).
+/// Zeroized on drop; compared in constant time.
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct MeshSecret([u8; 32]);
 
@@ -66,8 +68,8 @@ impl MeshSecret {
         blake3::derive_key(SYNC_AUTH_CONTEXT, &self.0)
     }
 
-    /// The mailbox derived directly from this secret (guest rooms and protocol tests). A
-    /// personal mesh's spool traffic uses [`MeshSecret::spool_keys`] instead.
+    /// The mailbox derived directly from this secret (protocol tests). A personal mesh's spool
+    /// traffic uses [`MeshSecret::spool_keys`] instead, and guest rooms their own key type.
     pub fn mailbox_id(&self) -> MailboxId {
         MailboxId::from_pubkey(&self.mailbox_signing_key().verifying_key().to_bytes())
     }
@@ -103,6 +105,24 @@ pub struct SpoolKeys {
     /// Proves ownership of [`SpoolKeys::mailbox_id`] to the spool (never a device identity).
     pub signing_key: SigningKey,
     pub mailbox_id: MailboxId,
+}
+
+/// What a spool client needs to act on one mailbox: the key that owns it and its id. Implemented
+/// by a personal mesh's [`SpoolKeys`] and a guest room's [`crate::guest::GuestRoomKeys`].
+pub trait MailboxCredentials {
+    /// Signs spool requests; its public key derives [`MailboxCredentials::mailbox_id`].
+    fn signing_key(&self) -> &SigningKey;
+    fn mailbox_id(&self) -> MailboxId;
+}
+
+impl MailboxCredentials for SpoolKeys {
+    fn signing_key(&self) -> &SigningKey {
+        &self.signing_key
+    }
+
+    fn mailbox_id(&self) -> MailboxId {
+        self.mailbox_id
+    }
 }
 
 impl std::fmt::Debug for SpoolKeys {

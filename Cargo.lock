@@ -5287,6 +5287,7 @@ dependencies = [
  "postcard",
  "proptest",
  "serde",
+ "serde_json",
  "subtle",
  "thiserror 2.0.21",
  "zeroize",
