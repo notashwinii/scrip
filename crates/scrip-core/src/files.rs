@@ -2,9 +2,11 @@
 //! file into a directory without ever overwriting or escaping it by accident.
 //!
 //! Names of file items come from other devices and are untrusted. Before one is used as a file
-//! name it goes through [`sanitize_file_name`]: path separators, control and bidi-override
-//! characters become `_`, and leading/trailing dots and spaces are trimmed, so a name can never
-//! be `..`, a hidden dot-file, or a path into another directory.
+//! name it goes through [`sanitize_file_name`] (shared with guest rooms, see
+//! [`scrip_proto::names`]): separators, controls and characters Windows refuses become `_`,
+//! invisible format characters are removed, leading/trailing dots and spaces are trimmed, and
+//! Windows device names get a `_` prefix, so a name can never be `..`, a hidden dot-file, a
+//! path into another directory, or a disguised extension.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -16,51 +18,8 @@ pub const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024;
 /// Bytes of file content fetched automatically after one sync. Larger files (or anything past
 /// this budget) are fetched on demand, when the file is read or saved.
 pub const AUTO_FETCH_BUDGET: u64 = 64 * 1024 * 1024;
-/// Longest file name produced by [`sanitize_file_name`] (well under common 255-byte limits,
-/// leaving room for the temporary-name prefix used while writing).
-pub const MAX_FILE_NAME: usize = 200;
-/// Name used when nothing usable is left of a file name.
-const FALLBACK_NAME: &str = "file";
-
-/// Whether `c` must not appear in a file name: separators, NUL and other controls, and
-/// bidirectional overrides that could disguise an extension (`gpj.exe`).
-fn is_unsafe_in_name(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '/' | '\\'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{061C}'
-        )
-}
-
-/// A name that is safe to create inside a directory: no separators or controls, no leading or
-/// trailing dots and spaces (so never `.`, `..` or a hidden file), at most [`MAX_FILE_NAME`]
-/// bytes, and never empty.
-pub fn sanitize_file_name(name: &str) -> String {
-    let replaced: String = name
-        .chars()
-        .map(|c| if is_unsafe_in_name(c) { '_' } else { c })
-        .collect();
-    let trimmed = replaced.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    let mut out = String::new();
-    for c in trimmed.chars() {
-        if out.len() + c.len_utf8() > MAX_FILE_NAME {
-            break;
-        }
-        out.push(c);
-    }
-    // Cutting may have exposed a trailing dot or space.
-    let out = out.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
-    if out.is_empty() {
-        FALLBACK_NAME.to_owned()
-    } else {
-        out.to_owned()
-    }
-}
+// One set of naming rules for mesh files and guest rooms (see `scrip_proto::names`).
+pub use scrip_proto::names::{MAX_FILE_NAME, sanitize_file_name};
 
 /// A MIME type guessed from the file name's extension, for common types only.
 pub fn guess_mime(name: &str) -> Option<&'static str> {
@@ -249,7 +208,9 @@ mod tests {
         assert_eq!(sanitize_file_name(" .bashrc "), "bashrc");
         assert_eq!(sanitize_file_name("a\\b"), "a_b");
         assert_eq!(sanitize_file_name("x\0y\n\u{1b}[2J"), "x_y__[2J");
-        assert_eq!(sanitize_file_name("gpj\u{202E}.exe"), "gpj_.exe");
+        assert_eq!(sanitize_file_name("gpj\u{202E}.exe"), "gpj.exe");
+        assert_eq!(sanitize_file_name("con.txt"), "_con.txt");
+        assert_eq!(sanitize_file_name("a:b"), "a_b");
         assert_eq!(sanitize_file_name("trailing. . "), "trailing");
         for hostile in ["/", "//", "./..", "\u{202E}", "...", "a/../../b"] {
             let safe = sanitize_file_name(hostile);

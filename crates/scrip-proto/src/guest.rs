@@ -350,46 +350,10 @@ pub fn is_valid_link(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// Whether `c` must not appear in a file name: separators, controls, and bidirectional
-/// overrides that could disguise an extension.
-fn is_unsafe_in_name(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '/' | '\\'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{061C}'
-        )
-}
-
-/// Longest name [`sanitize_card_name`] returns.
-pub const MAX_SANITIZED_NAME: usize = 200;
-
-/// A card's file name made safe to show and to save: separators, controls and bidi overrides
-/// become `_`, leading and trailing dots and whitespace go, at most [`MAX_SANITIZED_NAME`]
-/// bytes, and never empty (`file`). The guest page applies the same rules.
+/// A card's file name made safe to show and to save: [`crate::names::sanitize_file_name`], the
+/// same rules as mesh file names (guest-web applies them too).
 pub fn sanitize_card_name(name: &str) -> String {
-    let replaced: String = name
-        .chars()
-        .map(|c| if is_unsafe_in_name(c) { '_' } else { c })
-        .collect();
-    let trimmed = replaced.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    let mut out = String::new();
-    for c in trimmed.chars() {
-        if out.len() + c.len_utf8() > MAX_SANITIZED_NAME {
-            break;
-        }
-        out.push(c);
-    }
-    let out = out.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
-    if out.is_empty() {
-        "file".to_owned()
-    } else {
-        out.to_owned()
-    }
+    crate::names::sanitize_file_name(name)
 }
 
 impl GuestCard {
@@ -763,32 +727,10 @@ mod tests {
     }
 
     #[test]
-    fn names_are_sanitized() {
-        for [input, expected] in sanitize_cases() {
+    fn card_names_use_the_shared_rules() {
+        for [input, expected] in crate::names::sanitize_vectors() {
             assert_eq!(sanitize_card_name(&input), expected, "{input:?}");
         }
-    }
-
-    fn sanitize_cases() -> Vec<[String; 2]> {
-        let long = "é".repeat(150);
-        [
-            ("report.pdf", "report.pdf"),
-            ("../../etc/passwd", "_.._etc_passwd"),
-            ("..", "file"),
-            ("", "file"),
-            ("  .hidden  ", "hidden"),
-            ("a\\b/c", "a_b_c"),
-            ("evil\u{202E}fdp.exe", "evil_fdp.exe"),
-            ("tab\tnew\nline\u{7f}", "tab_new_line_"),
-            (
-                "<img src=x onerror=alert(1)>.png",
-                "<img src=x onerror=alert(1)>.png",
-            ),
-        ]
-        .into_iter()
-        .map(|(a, b)| [a.to_owned(), b.to_owned()])
-        .chain([[long.clone(), "é".repeat(100)]])
-        .collect()
     }
 
     #[test]
@@ -974,7 +916,7 @@ mod tests {
             "auth": { "audience": AUDIENCE, "mailbox_id": keys.mailbox_id.to_hex(), "requests": auth },
             "pow": pow_vectors,
             "buckets": buckets,
-            "sanitize": sanitize_cases(),
+            "sanitize": crate::names::sanitize_vectors(),
         }))
     }
 

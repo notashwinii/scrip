@@ -7,6 +7,7 @@ pub mod error;
 pub mod frames;
 pub mod guest;
 pub mod keys;
+pub mod names;
 pub mod pow;
 pub mod spool_auth;
 pub mod spool_payload;

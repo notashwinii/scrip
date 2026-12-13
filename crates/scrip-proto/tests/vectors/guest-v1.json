@@ -112,15 +112,42 @@
     ["report.pdf", "report.pdf"],
     ["../../etc/passwd", "_.._etc_passwd"],
     ["..", "file"],
+    [".", "file"],
     ["", "file"],
     ["  .hidden  ", "hidden"],
     ["a\\b/c", "a_b_c"],
-    ["evil‮fdp.exe", "evil_fdp.exe"],
-    ["tab\tnew\nline", "tab_new_line_"],
-    ["<img src=x onerror=alert(1)>.png", "<img src=x onerror=alert(1)>.png"],
+    ["x\u0000y\n\u001b[2J", "x_y__[2J__"],
+    ["C:\\Windows\\evil.dll", "C__Windows_evil.dll"],
+    ["a<b>c\"d|e?f*g:h", "a_b_c_d_e_f_g_h"],
+    ["gpj‮.exe", "gpj.exe"],
+    ["in​vis‍ible﻿⁠­.txt", "invisible.txt"],
+    ["⁦isolate⁩󠁁.png", "isolate.png"],
+    ["trailing. . ", "trailing"],
+    ["name.　", "name"],
+    [" lead.txt", "lead.txt"],
+    ["CON", "_CON"],
+    ["con.txt", "_con.txt"],
+    ["Nul.tar.gz", "_Nul.tar.gz"],
+    ["prn .log", "_prn .log"],
+    ["aux", "_aux"],
+    ["COM1", "_COM1"],
+    ["lpt9.doc", "_lpt9.doc"],
+    ["COM¹.txt", "_COM¹.txt"],
+    ["COM10.txt", "COM10.txt"],
+    ["CONSOLE.txt", "CONSOLE.txt"],
+    ["my con.txt", "my con.txt"],
+    ["<img src=x onerror=alert(1)>.png", "_img src=x onerror=alert(1)_.png"],
     [
       "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
       "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé"
+    ],
+    [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    [
+      "con.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "_con.xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
     ]
   ]
 }
