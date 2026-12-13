@@ -229,19 +229,35 @@ pnpm --filter @scrip/app dev      # development window with live reload
 pnpm --filter @scrip/app bundle   # release build and .deb / AppImage in target/release/bundle
 ```
 
+Build releases with `bundle`, which puts the built window inside the program. A plain
+`cargo build --release` of the app is refused, because without that step the program would
+load its window from the development server.
+
 - **scripd.** On start the app connects to `$SCRIP_SOCKET`, else `$XDG_RUNTIME_DIR/scrip.sock`.
   If nothing answers, it starts `scripd` (the one next to the app's executable, else the first
   on `PATH`) in the background, and it keeps running after the window closes. If that is not
   possible, the window says why and offers **Try again**. Running `scripd` as a user service
-  ([below](#run-scripd-on-login)) avoids the question altogether.
+  ([below](#run-scripd-on-login)) avoids the question altogether. Only absolute directories
+  on `PATH` are searched.
 - **Updates from other devices** appear within about two seconds: the window asks `scripd`
-  for changes every two seconds while it is visible, and not at all while hidden.
-- **The scratchpad** saves shortly after you stop typing. If another device changes it while
-  you have unsaved edits, your text stays and the window offers their version instead.
+  for changes every two seconds while it is visible (skipping a turn while the last request is
+  still running), and not at all while hidden. A `scripd` that does not answer within 15
+  seconds (3 minutes for **Sync**) counts as gone.
+- **The scratchpad** saves shortly after you stop typing, one save at a time. Each save names
+  the text it started from, and `scripd` refuses it if another device changed the scratchpad
+  in the meantime, so nobody's edit is silently undone. The window then keeps your text and
+  lets you choose: **Use their version** or **Keep mine**. Text you typed while `scripd` was
+  unreachable, or before the window reloaded, is kept and saved once it is back.
+  (`scrip pad TEXT` on the command line still replaces the scratchpad outright.)
+- **Pairing.** The six-digit code is confirmed in a system dialog, not in the window, and
+  changing the spool also asks in a system dialog first. An invite works only while its
+  dialog is open: closing the dialog or hiding the window withdraws it.
 - **Closing the window** hides it to the tray when a tray is available (click the tray icon to
   bring it back, or use its menu to quit); without a tray, closing quits.
 - **Links** open in your browser only if they are `http` or `https`. **Save** asks where to put
-  the file and downloads it from another device first if it is not here yet.
+  the file and downloads it from another device first if it is not here yet. File names from
+  other devices are shown and suggested already cleaned (no folders, control characters or
+  direction tricks), exactly as they will be saved.
 - To work on the interface without the app or `scripd`, run `pnpm --filter @scrip/app vite:dev`
   and open <http://localhost:1420/>: a browser outside the app gets example data (`?empty`
   starts with none, `?down` shows the "can't reach scripd" screen).
