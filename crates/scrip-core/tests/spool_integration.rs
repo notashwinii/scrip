@@ -836,3 +836,43 @@ fn a_full_refresh_too_large_is_not_recorded_as_done() -> Result<()> {
     assert!(out.refresh, "{out:?}");
     Ok(())
 }
+
+/// A spool that drops the first connection (as a closed keep-alive connection looks when it is
+/// reused) is retried once on a fresh connection; a second failure is an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_connection_is_retried_once() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn serve(listener: tokio::net::TcpListener, drop_first: usize) -> std::io::Result<()> {
+        let mut served = 0;
+        loop {
+            let (mut sock, _) = listener.accept().await?;
+            let mut buf = vec![0u8; 16 * 1024];
+            let _ = sock.read(&mut buf).await?;
+            served += 1;
+            if served <= drop_first {
+                drop(sock);
+                continue;
+            }
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n[]",
+            )
+            .await?;
+        }
+    }
+
+    let keys = scrip_proto::MeshSecret::from_bytes([5; 32]).spool_keys(0);
+    for (drops, ok) in [(1, true), (2, false)] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(serve(listener, drops));
+        let spool = Spool::new(SpoolUrl::parse(&url)?)?;
+        let listed = spool.http().list(&keys).await;
+        assert_eq!(listed.is_ok(), ok, "{drops} dropped: {listed:?}");
+        if let Err(e) = listed {
+            // The cause is part of the message, not just "error sending request".
+            assert!(e.to_string().contains(": "), "{e}");
+        }
+    }
+    Ok(())
+}

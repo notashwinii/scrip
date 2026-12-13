@@ -94,6 +94,25 @@ fn net<E: std::fmt::Display>(e: E) -> CoreError {
     CoreError::Spool(e.to_string())
 }
 
+/// Whether a failed send is worth one retry on a fresh connection: the connection failed
+/// before a response arrived, and not because the request timed out.
+fn is_transient(e: &reqwest::Error) -> bool {
+    !e.is_timeout() && (e.is_connect() || e.is_request())
+}
+
+/// A request error with its whole source chain (reqwest's own message hides the cause, e.g.
+/// "connection refused" or "connection reset").
+fn request_error(e: &reqwest::Error) -> CoreError {
+    let mut message = e.to_string();
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        message.push_str(": ");
+        message.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    CoreError::Spool(message)
+}
+
 /// A TLS configuration using `ring` (the workspace's pinned provider) and the platform's
 /// certificate verifier.
 fn tls_config() -> Result<rustls::ClientConfig> {
@@ -151,6 +170,26 @@ impl SpoolHttp {
         &self.url
     }
 
+    /// Sends the request `build` makes; on a connection-level failure before any response (for
+    /// example a pooled keep-alive connection the spool closed just as it was reused, which
+    /// happens after every refused upload, since the spool closes connections whose body it did
+    /// not read), builds it again and retries once, on a fresh connection. Timeouts are not
+    /// retried. Every spool request is safe to repeat: `LIST`/`GET` read, and `PUT` is
+    /// idempotent by content hash.
+    async fn send<F>(&self, build: F) -> Result<Response>
+    where
+        F: Fn() -> Result<RequestBuilder>,
+    {
+        match build()?.send().await {
+            Ok(resp) => Ok(resp),
+            Err(e) if is_transient(&e) => {
+                tracing::debug!(error = %request_error(&e), "retrying a spool request once");
+                build()?.send().await.map_err(|e| request_error(&e))
+            }
+            Err(e) => Err(request_error(&e)),
+        }
+    }
+
     fn signed(
         &self,
         req: RequestBuilder,
@@ -175,14 +214,17 @@ impl SpoolHttp {
     /// Lists the mailbox's live envelopes.
     pub async fn list(&self, keys: &SpoolKeys) -> Result<Vec<Listed>> {
         let url = self.url.mailbox(&keys.mailbox_id, None);
-        let req = self.signed(
-            self.client.get(url).timeout(SMALL_REQUEST_TIMEOUT),
-            keys,
-            SpoolMethod::List,
-            [0; 32],
-            now_secs(),
-        )?;
-        let resp = req.send().await.map_err(net)?;
+        let resp = self
+            .send(|| {
+                self.signed(
+                    self.client.get(&url).timeout(SMALL_REQUEST_TIMEOUT),
+                    keys,
+                    SpoolMethod::List,
+                    [0; 32],
+                    now_secs(),
+                )
+            })
+            .await?;
         if !resp.status().is_success() {
             return Err(refusal_error(resp).await);
         }
@@ -215,14 +257,17 @@ impl SpoolHttp {
         let url = self
             .url
             .mailbox(&keys.mailbox_id, Some(&hex::encode(listed.id)));
-        let req = self.signed(
-            self.client.get(url).timeout(transfer_timeout(listed.size)),
-            keys,
-            SpoolMethod::Get,
-            listed.id,
-            now_secs(),
-        )?;
-        let resp = req.send().await.map_err(net)?;
+        let resp = self
+            .send(|| {
+                self.signed(
+                    self.client.get(&url).timeout(transfer_timeout(listed.size)),
+                    keys,
+                    SpoolMethod::Get,
+                    listed.id,
+                    now_secs(),
+                )
+            })
+            .await?;
         match resp.status() {
             StatusCode::NOT_FOUND | StatusCode::GONE => return Ok(Fetched::Gone),
             s if !s.is_success() => {
@@ -257,22 +302,23 @@ impl SpoolHttp {
             return Err(CoreError::Spool("envelope is too large".into()));
         }
         let hash = *blake3::hash(&envelope).as_bytes();
-        let mut req = self
-            .client
-            .put(self.url.mailbox(&keys.mailbox_id, None))
-            .timeout(transfer_timeout(
-                u64::try_from(envelope.len()).unwrap_or(u64::MAX),
-            ))
-            .header(HEADER_BODY_HASH, hex::encode(hash))
-            .body(envelope);
-        if let Some(nonce) = pow_nonce {
-            req = req.header(HEADER_POW, nonce.to_string());
-        }
+        let url = self.url.mailbox(&keys.mailbox_id, None);
+        let timeout = transfer_timeout(u64::try_from(envelope.len()).unwrap_or(u64::MAX));
+        // A retry keeps `timestamp`: the proof-of-work nonce belongs to its epoch.
         let resp = self
-            .signed(req, keys, SpoolMethod::Put, hash, timestamp)?
-            .send()
-            .await
-            .map_err(net)?;
+            .send(|| {
+                let mut req = self
+                    .client
+                    .put(&url)
+                    .timeout(timeout)
+                    .header(HEADER_BODY_HASH, hex::encode(hash))
+                    .body(envelope.clone());
+                if let Some(nonce) = pow_nonce {
+                    req = req.header(HEADER_POW, nonce.to_string());
+                }
+                self.signed(req, keys, SpoolMethod::Put, hash, timestamp)
+            })
+            .await?;
         Ok(match resp.status() {
             StatusCode::CREATED => {
                 let body = read_capped(resp, MAX_SMALL_REPLY).await?;
