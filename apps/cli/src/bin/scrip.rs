@@ -156,6 +156,7 @@ fn run(cli: Cli) -> Result<()> {
         },
         Command::Pad { text } if text.is_empty() => Request::Pad,
         Command::Pad { text } => Request::SetPad {
+            base: None,
             text: if text.len() == 1 && text[0] == "-" {
                 read_stdin()?
             } else {

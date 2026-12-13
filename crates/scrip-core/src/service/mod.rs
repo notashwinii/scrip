@@ -67,8 +67,15 @@ pub enum Request {
     Pin { id: String, pinned: bool },
     /// The shared scratchpad.
     Pad,
-    /// Replaces the shared scratchpad.
-    SetPad { text: String },
+    /// Replaces the shared scratchpad. With `base` (the text the editor started from), it is
+    /// refused with [`crate::engine::PAD_CHANGED`] if the scratchpad no longer reads `base`, so
+    /// an edit merged from another device in the meantime is never silently undone. Without
+    /// it (the CLI), the text replaces whatever is there.
+    SetPad {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<String>,
+    },
     /// The devices in this mesh.
     Devices,
     /// Syncs with every other device now, and drains and pushes the mesh's spool.
@@ -447,8 +454,11 @@ impl Service {
                 let text = with_engine(&self.engine, |e| Ok(e.scratchpad())).await?;
                 Ok(Response::Pad { text })
             }
-            Request::SetPad { text } => {
-                with_engine(&self.engine, move |e| e.set_scratchpad(&text)).await?;
+            Request::SetPad { text, base } => {
+                with_engine(&self.engine, move |e| {
+                    e.set_scratchpad_from(base.as_deref(), &text)
+                })
+                .await?;
                 self.changed.notify_one();
                 Ok(Response::Done)
             }
@@ -945,6 +955,26 @@ mod tests {
             }
         );
         assert!(serde_json::from_str::<Request>(r#"{"op":"drop_tables"}"#).is_err());
+        // A scratchpad save with or without the text it started from; older clients send none.
+        let based = Request::SetPad {
+            text: "new".into(),
+            base: Some("old".into()),
+        };
+        let json = serde_json::to_string(&based).map_err(|e| CoreError::Invalid(e.to_string()))?;
+        assert_eq!(
+            serde_json::from_str::<Request>(&json)
+                .map_err(|e| CoreError::Invalid(e.to_string()))?,
+            based
+        );
+        let legacy: Request = serde_json::from_str(r#"{"op":"set_pad","text":"x"}"#)
+            .map_err(|e| CoreError::Invalid(e.to_string()))?;
+        assert_eq!(
+            legacy,
+            Request::SetPad {
+                text: "x".into(),
+                base: None
+            }
+        );
         Ok(())
     }
 

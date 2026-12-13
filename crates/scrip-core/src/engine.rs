@@ -29,6 +29,10 @@ use scrip_proto::MeshSecret;
 
 use crate::{CoreError, url_clean};
 
+/// Why a scratchpad save based on an older version was refused (see
+/// [`Engine::set_scratchpad_from`]); clients match on this text.
+pub const PAD_CHANGED: &str = "the scratchpad changed on another device";
+
 pub const DB_FILE: &str = "scrip.sqlite";
 /// Directory (inside the data directory) holding the file blob store.
 pub const BLOB_DIR: &str = "blobs";
@@ -409,6 +413,18 @@ impl Engine {
 
     /// Scratchpad edits only touch the snapshot; the feed view is left alone.
     pub fn set_scratchpad(&mut self, text: &str) -> Result<()> {
+        self.set_scratchpad_from(None, text)
+    }
+
+    /// Replaces the scratchpad with `text`, but only if it still reads `base` (when given):
+    /// an editor that started from `base` must not undo a change another device made since.
+    /// Fails with [`PAD_CHANGED`] in that case, changing nothing.
+    pub fn set_scratchpad_from(&mut self, base: Option<&str>, text: &str) -> Result<()> {
+        if let Some(base) = base
+            && self.doc.scratchpad() != base
+        {
+            return Err(CoreError::Invalid(PAD_CHANGED.into()));
+        }
         self.doc.set_scratchpad(text)?;
         self.persist(now_ms(), false, &Changes::default())
     }

@@ -758,3 +758,32 @@ fn reset_returns_a_device_to_a_fresh_unpaired_state() -> Result<()> {
     assert!(!e.is_paired());
     Ok(())
 }
+
+/// An editor that saves the whole scratchpad never undoes a change merged from another device
+/// after it last read the text: a save based on an older version is refused and changes nothing.
+#[test]
+fn a_scratchpad_save_from_a_stale_base_is_refused() -> Result<()> {
+    let laptop_dir = tempfile::tempdir()?;
+    let phone_dir = tempfile::tempdir()?;
+    let mut laptop = Engine::open(laptop_dir.path(), "laptop")?;
+    let mut phone = Engine::open(phone_dir.path(), "phone")?;
+    laptop.set_scratchpad("milk")?;
+    sync(&mut laptop, &mut phone, NOW)?;
+
+    // The laptop's editor read "milk"; meanwhile the phone's edit arrives.
+    let base = laptop.scratchpad();
+    phone.set_scratchpad("milk\neggs")?;
+    sync(&mut laptop, &mut phone, NOW + 1_000)?;
+    let refused = laptop.set_scratchpad_from(Some(&base), "oat milk");
+    assert!(
+        matches!(refused, Err(scrip_core::CoreError::Invalid(m)) if m == scrip_core::PAD_CHANGED)
+    );
+    assert_eq!(laptop.scratchpad(), "milk\neggs");
+
+    // Saving from the current text goes through, and so does a save with no base (the CLI).
+    laptop.set_scratchpad_from(Some("milk\neggs"), "oat milk\neggs")?;
+    assert_eq!(laptop.scratchpad(), "oat milk\neggs");
+    laptop.set_scratchpad_from(None, "replaced")?;
+    assert_eq!(laptop.scratchpad(), "replaced");
+    Ok(())
+}

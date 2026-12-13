@@ -110,7 +110,7 @@ impl Scrip {
     }
 
     pub async fn set_pad(&self, text: String) -> CommandResult<()> {
-        self.done(Request::SetPad { text }).await
+        self.done(Request::SetPad { text, base: None }).await
     }
 
     pub async fn sync(&self) -> CommandResult<SyncView> {
