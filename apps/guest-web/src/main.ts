@@ -3,9 +3,9 @@
  * the room's items with a live countdown, polls for new ones every few seconds while visible, and
  * sends text and files back, all sealed in the browser.
  *
- * The fragment stays in the address bar so a reload or a re-shared link keeps working. "Leave
- * this room" (and expiry) drops it from the current page, but the browser's history (and any
- * history sync) still holds the link until the person clears it; the page says so.
+ * The fragment stays in the address bar so a reload or a re-shared link keeps working. "Leave"
+ * (and expiry) drops it from the current page, but the browser's history (and any history sync)
+ * still holds the link until the person clears it.
  */
 
 import "./styles.css";
@@ -36,6 +36,14 @@ function errorText(e: unknown): string {
   return e instanceof Error ? e.message : "Something went wrong.";
 }
 
+function linkHost(raw: string): string {
+  try {
+    return new URL(raw).hostname.replace(/^www\./, "") || raw;
+  } catch {
+    return raw;
+  }
+}
+
 function makeCrypto(): CryptoOps {
   if (typeof Worker === "undefined") return inlineCrypto;
   return workerCrypto(
@@ -44,8 +52,21 @@ function makeCrypto(): CryptoOps {
 }
 
 const status = byId<HTMLParagraphElement>("status");
-function say(text: string): void {
+let statusTimer: ReturnType<typeof setTimeout> | null = null;
+function say(text: string, options?: { readonly transient?: boolean }): void {
+  if (statusTimer !== null) {
+    clearTimeout(statusTimer);
+    statusTimer = null;
+  }
   status.textContent = text;
+  if (text !== "" && options?.transient === true) {
+    statusTimer = setTimeout(() => {
+      statusTimer = null;
+      if (status.dataset.kind !== "net") {
+        status.textContent = "";
+      }
+    }, 3200);
+  }
 }
 
 type Panel = "room" | "nolink" | "expired" | "closed";
@@ -106,6 +127,8 @@ function start(): void {
     for (const t of timers.splice(0)) clearInterval(t);
     for (const url of previews.values()) URL.revokeObjectURL(url);
     previews.clear();
+    say("");
+    delete status.dataset.kind;
   }
 
   function leave(panel: Panel, reason?: string): void {
@@ -116,17 +139,14 @@ function start(): void {
     if (reason) byId("nolink-reason").textContent = reason;
   }
 
-  function actions(children: HTMLElement[]): HTMLDivElement {
-    return h("div", { className: "actions" }, children);
-  }
-
-  function copyButton(text: string, label: string, id: string): HTMLButtonElement {
+  function copyButton(text: string, id: string): HTMLButtonElement {
     return h("button", {
-      text: label,
-      attrs: { type: "button", "data-focus": `copy-${label}-${id}` },
+      text: "Copy",
+      className: "inline-action",
+      attrs: { type: "button", "data-focus": `copy-${id}` },
       onClick: () => {
         navigator.clipboard.writeText(text).then(
-          () => say("Copied."),
+          () => say("Copied", { transient: true }),
           () => say("Copying is not allowed here; select the text instead."),
         );
       },
@@ -145,25 +165,10 @@ function start(): void {
     setTimeout(() => URL.revokeObjectURL(url), 60_000);
   }
 
-  function previewNode(
-    item: RoomItem,
-    bytes: Uint8Array,
-    mime: string,
-    title: string,
-  ): HTMLElement {
-    const url = previews.get(item.id);
-    if (url) {
-      const img = h("img", {
-        className: "preview",
-        attrs: { src: url, alt: `Preview of ${title}` },
-      });
-      img.addEventListener("error", () => img.remove(), { once: true });
-      return img;
-    }
-    // Pictures are decoded only on request, so a hostile file cannot exhaust memory unasked.
+  function previewAction(item: RoomItem, bytes: Uint8Array, mime: string): HTMLElement {
     return h("button", {
-      text: "Show preview",
-      className: "secondary",
+      text: "Preview",
+      className: "inline-action",
       attrs: { type: "button", "data-focus": `preview-${item.id}` },
       onClick: () => {
         previews.set(item.id, URL.createObjectURL(new Blob([viewForBlob(bytes)], { type: mime })));
@@ -171,6 +176,13 @@ function start(): void {
         render();
       },
     });
+  }
+
+  function footerRow(metaText: string, buttons: HTMLElement[]): HTMLDivElement {
+    return h("div", { className: "item-foot" }, [
+      h("p", { className: "meta", text: metaText }),
+      buttons.length > 0 ? h("div", { className: "actions" }, buttons) : null,
+    ]);
   }
 
   function itemNode(item: RoomItem): HTMLLIElement {
@@ -182,23 +194,19 @@ function start(): void {
         hour: "2-digit",
         minute: "2-digit",
       });
-      li.append(
-        h("p", { className: "meta" }, [
-          h("span", { className: `badge ${view.kind.toLowerCase()}`, text: view.kind }),
-          h("span", { text: ` ${who} · ${when}` }),
-        ]),
-      );
+      const metaText = `${who} · ${when}`;
       const body = item.card.body;
       if (body.kind === "text") {
         li.append(h("pre", { className: "text", text: body.text }));
-        li.append(actions([copyButton(body.text, "Copy text", item.id)]));
+        li.append(footerRow(metaText, [copyButton(body.text, item.id)]));
       } else if (body.kind === "link") {
-        li.append(h("p", { className: "link", text: body.url }));
-        const buttons: HTMLElement[] = [copyButton(body.url, "Copy link", item.id)];
+        li.append(h("p", { className: "link-title", text: linkHost(body.url) }));
+        li.append(h("p", { className: "link-url", text: body.url }));
+        const buttons: HTMLElement[] = [copyButton(body.url, item.id)];
         if (view.href) {
           buttons.unshift(
             h("a", {
-              className: "button",
+              className: "inline-action",
               text: "Open",
               attrs: {
                 href: view.href,
@@ -209,30 +217,52 @@ function start(): void {
             }),
           );
         }
-        li.append(actions(buttons));
+        li.append(footerRow(metaText, buttons));
       } else if (body.kind === "file") {
-        li.append(h("p", { className: "file-name", text: view.title }));
-        li.append(h("p", { className: "detail", text: view.detail }));
+        li.append(
+          h("div", { className: "file-row" }, [
+            h("p", { className: "file-name", text: view.title }),
+            h("p", { className: "detail", text: view.detail }),
+          ]),
+        );
+        const previewUrl = view.preview ? previews.get(item.id) : undefined;
+        if (previewUrl) {
+          const img = h("img", {
+            className: "preview",
+            attrs: { src: previewUrl, alt: `Preview of ${view.title}` },
+          });
+          img.addEventListener("error", () => img.remove(), { once: true });
+          li.append(img);
+        }
         const buttons: HTMLElement[] = [
           h("button", {
             text: "Download",
+            className: "inline-action",
             attrs: { type: "button", "data-focus": `dl-${item.id}` },
             onClick: () => download(body.bytes, view.fileName ?? "file"),
           }),
         ];
-        if (view.preview) buttons.push(previewNode(item, body.bytes, view.preview, view.title));
-        li.append(actions(buttons));
+        if (view.preview && !previewUrl) {
+          buttons.push(previewAction(item, body.bytes, view.preview));
+        }
+        li.append(footerRow(metaText, buttons));
       }
       return li;
     }
-    li.append(h("p", { className: "meta" }, [h("span", { text: who })]));
+
     if (item.state === "large" || item.state === "waiting") {
-      li.append(h("p", { text: `Encrypted item, ${formatSize(item.size)}` }));
+      li.append(
+        h("div", { className: "file-row" }, [
+          h("p", { className: "file-name", text: "Encrypted item" }),
+          h("p", { className: "detail", text: formatSize(item.size) }),
+        ]),
+      );
       if (item.error) li.append(h("p", { className: "error", text: item.error }));
       li.append(
-        actions([
+        footerRow(who, [
           h("button", {
             text: "Load",
+            className: "inline-action",
             attrs: { type: "button", "data-focus": `load-${item.id}` },
             onClick: () => {
               room.load(item.id).catch((e: unknown) => say(errorText(e)));
@@ -241,15 +271,22 @@ function start(): void {
         ]),
       );
     } else if (item.state === "loading") {
-      li.append(h("p", { text: `Loading ${formatSize(item.size)}…` }));
+      li.append(
+        h("div", { className: "file-row" }, [
+          h("p", { className: "file-name", text: "Loading item…" }),
+          h("p", { className: "detail", text: formatSize(item.size) }),
+        ]),
+      );
       // Updated in place by `onProgress`, without re-rendering the list.
       li.append(
         h("progress", {
           attrs: { max: "100", value: "0", "data-item": item.id, "aria-label": "Loading" },
         }),
       );
+      li.append(footerRow(who, []));
     } else if (item.state === "refused") {
       li.append(h("p", { className: "error", text: "This item could not be opened." }));
+      li.append(footerRow(who, []));
     }
     return li;
   }
@@ -315,7 +352,7 @@ function start(): void {
   }
 
   const STAGES: Record<UploadStage, string> = {
-    "proof-of-work": "Preparing the room (a one-time check that can take a minute on slow phones)…",
+    "proof-of-work": "Preparing room…",
     uploading: "Sending…",
   };
 
@@ -331,7 +368,7 @@ function start(): void {
       bar,
       h("button", {
         text: "Cancel",
-        className: "secondary",
+        className: "inline-action",
         attrs: { type: "button" },
         onClick: () => cancel.abort(),
       }),
@@ -347,7 +384,7 @@ function start(): void {
           bar.value = total > 0 ? Math.round((done / total) * 100) : 0;
         },
       });
-      say(`Sent ${label}.`);
+      say(`Sent ${label}`, { transient: true });
     } catch (e) {
       if (!stopped) say(`Could not send ${label}: ${errorText(e)}`);
     } finally {
@@ -357,11 +394,17 @@ function start(): void {
   }
 
   const textInput = byId<HTMLTextAreaElement>("text");
-  byId<HTMLFormElement>("send-form").addEventListener("submit", (event) => {
+  const sendForm = byId<HTMLFormElement>("send-form");
+  textInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      sendForm.requestSubmit();
+    }
+  });
+  sendForm.addEventListener("submit", (event) => {
     event.preventDefault();
     const value = textInput.value;
     if (value.trim() === "") {
-      say("Type something to send first.");
       textInput.focus();
       return;
     }
@@ -386,7 +429,7 @@ function start(): void {
       if (stopped) return;
       const name = sanitizeFileName(file.name);
       if (file.size > MAX_CARD_FILE) {
-        say(`${name} is too large: one item holds ${CAP_TEXT} (${MAX_CARD_FILE} bytes).`);
+        say(`${name} is too large: max ${CAP_TEXT} (${MAX_CARD_FILE} bytes).`);
         continue;
       }
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -416,9 +459,7 @@ function start(): void {
   byId("leave").addEventListener("click", () => {
     leave(
       "nolink",
-      "You left the room on this page. Your browser's history may still hold its link (and with " +
-        "it the key): clear it to remove the room from this device. The room itself stays on " +
-        "the spool until it expires.",
+      "You left the room. Clear your browser history to remove the link from this device.",
     );
   });
 

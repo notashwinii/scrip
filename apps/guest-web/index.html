@@ -6,79 +6,68 @@
     <meta name="referrer" content="no-referrer" />
     <meta name="robots" content="noindex, nofollow" />
     <meta name="color-scheme" content="light dark" />
-    <title>Scrip guest room</title>
+    <title>Scrip</title>
   </head>
   <body>
-    <main>
-      <header class="top">
-        <h1>Scrip guest room</h1>
+    <header class="top">
+      <div class="top-inner">
+        <h1>Scrip <span class="sub">Guest room</span></h1>
         <p class="countdown" id="countdown">
           <span id="timer" class="timer" aria-hidden="true">--:--</span>
           <span id="timer-text" class="visually-hidden"></span>
         </p>
-      </header>
+      </div>
+    </header>
 
+    <main>
       <div id="room" hidden>
-        <section id="send" class="panel" aria-labelledby="send-title">
-          <h2 id="send-title">Send</h2>
+        <section id="send" class="card composer-card" aria-label="Send to room">
           <form id="send-form">
-            <label for="text">Text or link</label>
-            <textarea id="text" rows="3" autocomplete="off" spellcheck="true"></textarea>
-            <div class="actions">
-              <button type="submit">Send text</button>
-              <label class="button secondary" for="files">Send files</label>
+            <label for="text" class="visually-hidden">Text or link</label>
+            <textarea
+              id="text"
+              rows="2"
+              placeholder="Send text, a link, or drop files (max 25 MiB)…"
+              autocomplete="off"
+              spellcheck="true"
+            ></textarea>
+            <div class="composer-bar">
               <input id="files" type="file" multiple class="visually-hidden" />
+              <label class="action-btn secondary" for="files">Add files</label>
+              <button type="submit" class="primary">Send</button>
             </div>
           </form>
-          <p class="hint">
-            Drop files here, each just under 25 MiB at most. Everyone with this room's link can
-            see what you send, and can also add, remove or replace items.
-          </p>
           <ul id="uploads" class="uploads" aria-label="Sending"></ul>
         </section>
 
-        <section class="panel" aria-labelledby="items-title">
-          <h2 id="items-title">In this room</h2>
-          <p id="empty" class="hint">Nothing here yet. New items appear on their own.</p>
-          <p class="hint">
-            Items are not signed: "Someone with the link" can be the person who shared it with
-            you or anyone else they gave the link to.
-          </p>
+        <section class="feed-section" aria-label="Room items">
+          <p id="empty" class="empty">No items yet</p>
           <ul id="items" class="items"></ul>
         </section>
 
         <footer class="foot">
           <p class="hint">
-            End-to-end encrypted in this browser and kept by <span id="spool"></span> only until
-            the room expires. The key is in this page's address after the #, which is never sent
-            to any server, but your browser's history keeps the address: clear it when you are
-            done if others use this device.
+            End-to-end encrypted via <span id="spool"></span>. Anyone with this link can view,
+            add, or remove items; clear browser history if others use this device.
           </p>
-          <button id="leave" type="button" class="secondary">Leave this room on this page</button>
+          <button id="leave" type="button" class="action-btn secondary">Leave</button>
         </footer>
       </div>
 
-      <section id="nolink" class="panel" hidden>
+      <section id="nolink" class="card state-card" hidden>
         <h2>No room open</h2>
-        <p id="nolink-reason">
-          This page opens Scrip guest room links. Ask the person sharing with you for their link or
-          QR code.
-        </p>
+        <p id="nolink-reason">Open a Scrip guest link or scan its QR code.</p>
       </section>
 
-      <section id="closed" class="panel" hidden>
-        <h2>This room was closed</h2>
-        <p>
-          The person who shared it closed it, so nothing more can be sent here. Your browser's
-          history may still hold the link; clear it if others use this device.
-        </p>
+      <section id="closed" class="card state-card" hidden>
+        <h2>Room closed</h2>
+        <p>Nothing more can be sent here. Clear your browser history if others use this device.</p>
       </section>
 
-      <section id="expired" class="panel" hidden>
-        <h2>This room has expired</h2>
+      <section id="expired" class="card state-card" hidden>
+        <h2>Room expired</h2>
         <p>
-          Its items are gone, and this page forgot the room. Your browser's history may still
-          hold the link; clear it if others use this device.
+          All items were removed. Clear your browser history if others use this device.
         </p>
       </section>
 
