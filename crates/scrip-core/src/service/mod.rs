@@ -609,8 +609,11 @@ impl Service {
     /// [`Engine::collect_garbage`]) and drops the bytes of files no longer retained.
     pub async fn maintain(&self) -> Result<()> {
         with_engine(&self.engine, |e| e.collect_garbage(now_ms())).await?;
-        self.prune_guest_rooms().await?;
         self.node.reconcile_blobs().await?;
+        // Best effort: guest operations prune too, and a bad room list must not stop the rest.
+        if let Err(e) = self.prune_guest_rooms().await {
+            tracing::warn!(error = %e, "forgetting expired guest rooms failed");
+        }
         Ok(())
     }
 

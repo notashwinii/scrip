@@ -86,7 +86,10 @@ function start(): void {
   let lastRender = "";
   let refreshing = false;
   const timers: ReturnType<typeof setInterval>[] = [];
+  // Set once the room is forgotten or expired: nothing may touch it again.
+  let stopped = false;
   const stopTimers = () => {
+    stopped = true;
     for (const t of timers.splice(0)) clearInterval(t);
   };
 
@@ -232,7 +235,7 @@ function start(): void {
   }
 
   async function refresh(): Promise<void> {
-    if (refreshing || document.hidden) return;
+    if (stopped || refreshing || document.hidden) return;
     refreshing = true;
     try {
       await room.refresh();

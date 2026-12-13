@@ -805,6 +805,10 @@ mod tests {
                 GuestCard::text("héllo <b>wörld</b>\n", 1_800_000_000_001),
             ),
             (
+                "text_bom",
+                GuestCard::text("\u{FEFF}starts with a byte-order mark", 4),
+            ),
+            (
                 "link",
                 GuestCard {
                     created_ms: 1_800_000_000_002,

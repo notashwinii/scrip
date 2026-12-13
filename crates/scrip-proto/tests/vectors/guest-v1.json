@@ -57,6 +57,12 @@
       "text": "héllo <b>wörld</b>\n"
     },
     {
+      "created_ms": 4,
+      "encoded": "01010000000000000004000000efbbbf7374617274732077697468206120627974652d6f72646572206d61726b",
+      "name": "text_bom",
+      "text": "﻿starts with a byte-order mark"
+    },
+    {
       "created_ms": 1800000000002,
       "encoded": "0102000001a3185c500200000068747470733a2f2f6578616d706c652e636f6d2f613f623d632364",
       "link": "https://example.com/a?b=c#d",

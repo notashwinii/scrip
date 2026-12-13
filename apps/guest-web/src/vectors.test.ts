@@ -20,10 +20,8 @@ import { epochOf, leadingZeroBits, solvePow } from "./pow.js";
 const roomKey = fromHex(vectors.room_key);
 
 function vectorCard(v: (typeof vectors.cards)[number]): GuestCard {
-  if (v.name === "text" && "text" in v)
-    return { createdMs: v.created_ms, body: { kind: "text", text: String(v.text) } };
-  if (v.name === "link" && "link" in v)
-    return { createdMs: v.created_ms, body: { kind: "link", url: String(v.link) } };
+  if ("text" in v) return { createdMs: v.created_ms, body: { kind: "text", text: String(v.text) } };
+  if ("link" in v) return { createdMs: v.created_ms, body: { kind: "link", url: String(v.link) } };
   if ("file_name" in v && "mime" in v && "bytes" in v) {
     return {
       createdMs: v.created_ms,
@@ -35,7 +33,7 @@ function vectorCard(v: (typeof vectors.cards)[number]): GuestCard {
       },
     };
   }
-  throw new Error(`unknown card vector ${v.name}`);
+  throw new Error("unknown card vector");
 }
 
 describe("room keys", () => {

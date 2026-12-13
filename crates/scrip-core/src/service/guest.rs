@@ -108,7 +108,12 @@ impl Service {
         rooms.rooms.push(record.clone());
         self.save_rooms(&rooms).await?;
         for card in &cards {
-            let id = room.post(card).await?;
+            let reference = record.view()?.room;
+            let id = room.post(card).await.map_err(|e| {
+                CoreError::Invalid(format!(
+                    "{e} (room {reference} is open; `scrip guest close {reference}` removes it)"
+                ))
+            })?;
             record.own.push(hex::encode(id));
             self.update_room(&record).await?;
         }
@@ -215,9 +220,16 @@ impl Service {
             match entry {
                 RoomEntry::Card(card) => match self.import_card(card, &author).await {
                     Ok(item) => report.imported.push(item),
-                    Err(e) => {
+                    // The feed refused the content itself: it never will accept it.
+                    Err(e @ (CoreError::Invalid(_) | CoreError::InlineTooLarge { .. })) => {
                         tracing::debug!(error = %e, "a guest card could not be imported");
                         report.rejected += 1;
+                    }
+                    // A local failure (database, disk, file store): retried by the next pull.
+                    Err(e) => {
+                        tracing::warn!(error = %e, "importing a guest card failed");
+                        report.failed += 1;
+                        continue;
                     }
                 },
                 RoomEntry::Refused(why) => {
