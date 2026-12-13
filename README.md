@@ -184,8 +184,10 @@ gone by then. The spool keeps each drop for 48 hours and can never read it.
    scrip sync
    ```
 
-   The other devices learn the setting at their next sync. Only `https` URLs are accepted,
-   except for `localhost` and loopback addresses.
+   The other devices learn the setting at their next sync. Only `https` URLs are accepted. A
+   plain `http://localhost` (or loopback address) URL is used only by the device that set it,
+   or by devices running `scripd --offline`; other devices ignore it, so no device can aim the
+   others at services on their own machine.
 
 Each `scripd` then checks the spool when it starts, on every background sync, and on
 `scrip sync`. After a sync round that missed some device, it uploads what that device may lack:
@@ -196,10 +198,19 @@ uploaded.
 What the spool learns: your mesh's mailbox id (derived from the mesh secret, not reversible),
 when and from which IP address devices upload and download, and the padded size of each drop.
 Each drop is encrypted with a key derived from the mesh secret and signed by the device that
-made it; devices apply drops only from devices in the mesh. Drops are deleted only when they
-expire, so a clip burned within 48 hours of being dropped stays on the spool, encrypted, until
-then. A device that stays offline for more than 48 hours still needs to meet another device
-directly to catch up on what it missed.
+made it; devices apply drops only from devices listed in the mesh.
+
+Limits to keep in mind:
+
+- Anyone who holds the mesh secret (a stolen device, a leaked secret) can list, download and
+  decrypt every drop in the mailbox, delete drops, and fill the mailbox, until key rotation
+  lands. Signatures only stop such a holder from getting its own changes applied, if it is
+  not a listed device.
+- The spool's operator can delete or withhold drops (but not read them). Scrip itself never
+  deletes a drop: they expire after 48 hours, so a clip burned within 48 hours of being
+  dropped stays on the spool, encrypted, until then.
+- Delivery through the spool is best effort within those 48 hours. Withheld or deleted drops,
+  and devices that stay offline longer, are caught up only when devices meet directly.
 
 ## Run scripd on login
 
@@ -254,8 +265,9 @@ journalctl --user -u scripd -f    # follow its log
   chose, under a plain name.
 - **Spool.** See [Deliver to devices that are offline](#deliver-to-devices-that-are-offline-spool).
   Drops are sealed with XChaCha20-Poly1305 under a key derived from the mesh secret, and each
-  one is signed with the sending device's own key, so someone who learned the mesh secret but
-  is not a listed device cannot inject anything.
+  one is signed with the sending device's own key. Devices apply only drops signed by listed
+  devices, so someone who learned the mesh secret cannot get changes applied, though they can
+  read and delete drops (see the limits there).
 - **Burn.** Burning a clip deletes its content on every device and keeps it from coming back.
   For a file, that includes its bytes (removed from disk within seconds). Encrypted copies on a
   spool expire within 48 hours.

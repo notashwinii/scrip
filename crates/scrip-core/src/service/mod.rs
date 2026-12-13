@@ -157,9 +157,12 @@ pub struct SpoolOutcome {
     pub applied: usize,
     /// Envelopes refused (unreadable, badly signed, stale, or signed by a non-member).
     pub rejected: usize,
-    /// Envelopes still waiting for history this device lacks.
+    /// Envelopes still waiting for history or metadata this device lacks.
     #[serde(default)]
     pub pending: usize,
+    /// Envelopes that failed in this round (download or storage) and are retried later.
+    #[serde(default)]
+    pub failed: usize,
     /// When the round ended (ms since the epoch).
     pub at_ms: i64,
     /// Why the drain or push failed, if it did.
@@ -305,6 +308,8 @@ pub struct Service {
     spool: tokio::sync::Mutex<Option<Arc<Spool>>>,
     /// One spool round at a time.
     spool_round: tokio::sync::Mutex<()>,
+    /// Offline/test mode: a plain-http loopback spool URL from another device is honoured.
+    offline: bool,
     /// The last spool round's outcome.
     spool_last: Mutex<Option<SpoolOutcome>>,
     /// Held for the service's lifetime: one owner per data directory.
@@ -362,6 +367,7 @@ impl Service {
             changed: Arc::default(),
             spool: tokio::sync::Mutex::new(None),
             spool_round: tokio::sync::Mutex::new(()),
+            offline: config.offline,
             spool_last: Mutex::new(None),
             #[cfg(unix)]
             _lock: lock,
@@ -594,8 +600,10 @@ impl Service {
         match spool.drain(&self.engine, self.node.blobs()).await {
             Ok(r) => {
                 outcome.applied = r.applied;
+                // Only fresh refusals: cached non-member skips are not news.
                 outcome.rejected = r.rejected + r.not_member;
                 outcome.pending = r.pending;
+                outcome.failed = r.failed;
                 if r.applied > 0 {
                     self.changed.notify_one();
                 }
@@ -627,7 +635,8 @@ impl Service {
 
     /// The spool client for the mesh's current spool URL, if one is set.
     async fn spool_client(&self) -> Result<Option<Arc<Spool>>> {
-        let url = with_engine(&self.engine, |e| Ok(e.spool_url())).await?;
+        let offline = self.offline;
+        let url = with_engine(&self.engine, move |e| Ok(e.spool_url(offline))).await?;
         let mut current = self.spool.lock().await;
         let Some(url) = url else {
             *current = None;
@@ -650,6 +659,7 @@ impl Service {
     async fn status(&self) -> Result<Status> {
         let node_id = hex::encode(self.node.id().as_bytes());
         let id = node_id.clone();
+        let offline = self.offline;
         let spool_last = self
             .spool_last
             .lock()
@@ -668,7 +678,7 @@ impl Service {
                 paired: e.is_paired(),
                 devices: devices.len(),
                 items: e.feed(now_ms(), None, RESOLVE_WINDOW, 0)?.len(),
-                spool: e.spool_url().map(|u| u.as_str().to_owned()),
+                spool: e.spool_url(offline).map(|u| u.as_str().to_owned()),
                 spool_last,
             })
         })

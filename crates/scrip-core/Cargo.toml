@@ -35,6 +35,7 @@ axum.workspace = true
 ed25519-dalek.workspace = true
 proptest.workspace = true
 scrip-spool-server = { path = "../scrip-spool-server" }
+tower = { workspace = true, features = ["util"] }
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]

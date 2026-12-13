@@ -41,7 +41,7 @@ CREATE TABLE spool_seen (
 -- What this device has already uploaded to its current spool target.
 CREATE TABLE spool_sent (
     item_id TEXT NOT NULL,
-    what    TEXT NOT NULL CHECK (what IN ('burn', 'content', 'blob')),
+    what    TEXT NOT NULL CHECK (what IN ('burn', 'content', 'blob', 'item')),
     PRIMARY KEY (item_id, what)
 ) STRICT;
 ";

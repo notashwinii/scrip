@@ -11,6 +11,7 @@ use scrip_core::net::{MeshNode, NetConfig, SharedEngine, approve_all, with_engin
 use scrip_core::spool::{PutOutcome, Spool, SpoolUrl};
 use scrip_core::{CoreError, Engine, Item, ItemStatus, NewItem, Result, now_ms};
 use scrip_proto::envelope::seal;
+use scrip_proto::frames::ContentWire;
 use scrip_proto::spool_payload::{SpoolBody, sign_payload};
 use scrip_spool_server::http::UploadTracker;
 use scrip_spool_server::{AppState, Store, StoreLimits, router, system_clock};
@@ -24,30 +25,114 @@ fn err<E: std::fmt::Display>(e: E) -> CoreError {
     CoreError::Invalid(e.to_string())
 }
 
-/// Starts a spool on loopback; returns its URL. The store lives in `dir`.
-async fn spool_server(dir: &Path) -> Result<String> {
+fn spool_app(store: Arc<Store>) -> axum::Router {
+    router(AppState {
+        store,
+        pow_difficulty: POW_BITS,
+        clock: system_clock(),
+        audience: AUDIENCE.into(),
+        upload_slots: Arc::new(Semaphore::new(4)),
+        uploads_per_mailbox: UploadTracker::default(),
+        download_slots: Arc::new(Semaphore::new(8)),
+        downloads_per_mailbox: UploadTracker::default(),
+    })
+}
+
+async fn open_store(dir: &Path) -> Result<Arc<Store>> {
     let limits = StoreLimits {
         max_mailbox_bytes: 200 * 1024 * 1024,
         max_mailbox_entries: 1000,
         max_total_bytes: 1024 * 1024 * 1024,
         max_total_entries: 10_000,
     };
-    let clock = system_clock();
-    let store = Arc::new(Store::open(dir, limits, clock()).await.map_err(err)?);
-    let app = router(AppState {
-        store,
-        pow_difficulty: POW_BITS,
-        clock,
-        audience: AUDIENCE.into(),
-        upload_slots: Arc::new(Semaphore::new(4)),
-        uploads_per_mailbox: UploadTracker::default(),
-        download_slots: Arc::new(Semaphore::new(8)),
-        downloads_per_mailbox: UploadTracker::default(),
-    });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}", listener.local_addr()?);
-    tokio::spawn(async move { axum::serve(listener, app).await });
-    Ok(url)
+    Ok(Arc::new(
+        Store::open(dir, limits, system_clock()())
+            .await
+            .map_err(err)?,
+    ))
+}
+
+/// A spool on loopback whose storage can be swapped for an empty one (a spool that lost its
+/// data, so mailboxes need proof of work again).
+struct SpoolServer {
+    url: String,
+    app: Arc<Mutex<axum::Router>>,
+}
+
+impl SpoolServer {
+    async fn start(dir: &Path) -> Result<Self> {
+        let app = Arc::new(Mutex::new(spool_app(open_store(dir).await?)));
+        let current = app.clone();
+        let front = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let app = current.lock().map(|a| a.clone()).map_err(|_| ());
+            async move {
+                use axum::response::IntoResponse;
+                use tower::ServiceExt;
+                match app {
+                    Ok(app) => app
+                        .oneshot(req)
+                        .await
+                        .unwrap_or_else(|never| match never {}),
+                    Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(async move { axum::serve(listener, front).await });
+        Ok(Self { url, app })
+    }
+
+    /// Replaces the storage with a fresh, empty one in `dir`.
+    async fn reset(&self, dir: &Path) -> Result<()> {
+        let fresh = spool_app(open_store(dir).await?);
+        *self.app.lock().map_err(err)? = fresh;
+        Ok(())
+    }
+}
+
+/// Starts a spool on loopback; returns its URL. The store lives in `dir`.
+async fn spool_server(dir: &Path) -> Result<String> {
+    Ok(SpoolServer::start(dir).await?.url)
+}
+
+/// Seals `body` as signed by `signer` (any key: member or not) for the mesh's mailbox.
+fn envelope(
+    signer: &ed25519_dalek::SigningKey,
+    keys: &scrip_proto::SpoolKeys,
+    body: &SpoolBody,
+) -> Result<Vec<u8>> {
+    let created = u64::try_from(now_ms() / 1000).map_err(err)?;
+    let payload = sign_payload(
+        signer,
+        &keys.mailbox_id,
+        keys.epoch,
+        created,
+        &body.encode()?,
+    )?;
+    Ok(seal(&keys.envelope_key, &keys.mailbox_id, &payload)?)
+}
+
+/// The device's own signing key (its iroh identity).
+async fn device_key(p: &Peer) -> Result<ed25519_dalek::SigningKey> {
+    let secret = with_engine(&p.engine, |e| e.node_secret()).await?;
+    Ok(ed25519_dalek::SigningKey::from_bytes(&secret))
+}
+
+/// A content record of `id` on `p`, in wire form.
+async fn content_wire(p: &Peer, id: &str) -> Result<ContentWire> {
+    let id = id.to_owned();
+    let (item, rec) = with_engine(&p.engine, move |e| {
+        e.export_content(&[id], now_ms(), usize::MAX)
+    })
+    .await?
+    .pop()
+    .ok_or_else(|| CoreError::Invalid("no content".into()))?;
+    Ok(ContentWire {
+        item_id: item,
+        salt: rec.salt,
+        body: serde_json::to_string(&rec.content).map_err(err)?,
+    })
 }
 
 struct Peer {
@@ -89,7 +174,7 @@ async fn add(p: &Peer, new: NewItem) -> Result<Item> {
 }
 
 async fn spool_of(p: &Peer) -> Result<Spool> {
-    let url = with_engine(&p.engine, |e| Ok(e.spool_url()))
+    let url = with_engine(&p.engine, |e| Ok(e.spool_url(true)))
         .await?
         .ok_or_else(|| CoreError::Invalid("no spool URL".into()))?;
     Spool::new(url)
@@ -130,8 +215,8 @@ async fn paired(
         None => None,
     };
     b.node.join(&a.node.invite().await?, &approve_all()).await?;
-    let learned = with_engine(&b.engine, |e| Ok(e.spool_url())).await?;
-    let expected = with_engine(&a.engine, |e| Ok(e.spool_url())).await?;
+    let learned = with_engine(&b.engine, |e| Ok(e.spool_url(true))).await?;
+    let expected = with_engine(&a.engine, |e| Ok(e.spool_url(true))).await?;
     assert_eq!(learned, expected, "the spool URL is a mesh-wide setting");
     Ok((a, b, early))
 }
@@ -291,18 +376,10 @@ async fn envelopes_signed_by_non_members_are_refused() -> Result<()> {
         updates,
         ..SpoolBody::default()
     };
-    let created = u64::try_from(now_ms() / 1000).map_err(err)?;
-    let payload = sign_payload(
-        &intruder_key,
-        &keys.mailbox_id,
-        keys.epoch,
-        created,
-        &body.encode()?,
-    )?;
-    let sealed = seal(&keys.envelope_key, &keys.mailbox_id, &payload)?;
+    let sealed = envelope(&intruder_key, &keys, &body)?;
     let spool = Spool::new(SpoolUrl::parse(&url)?)?;
     assert!(matches!(
-        spool.http().put(&keys, Bytes::from(sealed)).await?,
+        spool.put_envelope(&keys, Bytes::from(sealed)).await?,
         PutOutcome::Stored { .. }
     ));
 
@@ -312,9 +389,13 @@ async fn envelopes_signed_by_non_members_are_refused() -> Result<()> {
     assert!(!drained.crdt_changed);
     let id = planted.id.clone();
     assert!(with_engine(&b.engine, move |e| e.item(&id)).await.is_err());
-    // It stays refused (and is not even downloaded again) while membership is unchanged.
+    // It stays refused (and is not even downloaded again) while membership is unchanged, and
+    // is reported as a cached skip, not as a fresh refusal.
     let again = spool.drain(&b.engine, b.node.blobs()).await?;
-    assert_eq!((again.fetched, again.not_member), (0, 1));
+    assert_eq!(
+        (again.fetched, again.not_member, again.not_member_cached),
+        (0, 0, 1)
+    );
 
     // A member's envelope in the same mailbox is applied as usual.
     let note = add(
@@ -354,7 +435,7 @@ async fn unreadable_envelopes_are_refused_once() -> Result<()> {
     // Sealed with the next epoch's key but posted to this epoch's mailbox.
     let wrong_epoch = seal(&next.envelope_key, &keys.mailbox_id, b"not for this epoch")?;
     let spool = Spool::new(SpoolUrl::parse(&url)?)?;
-    spool.http().put(&keys, Bytes::from(wrong_epoch)).await?;
+    spool.put_envelope(&keys, Bytes::from(wrong_epoch)).await?;
     let drained = spool.drain(&b.engine, b.node.blobs()).await?;
     assert_eq!((drained.rejected, drained.applied), (1, 0), "{drained:?}");
     assert_eq!(spool.drain(&b.engine, b.node.blobs()).await?.fetched, 0);
@@ -372,11 +453,11 @@ fn the_outbox_tracks_uploads_per_target() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (t1, t2) = ("https://one.example epoch=0", "https://two.example epoch=0");
     let mut e = Engine::open(dir.path(), "laptop")?;
-    assert!(e.spool_outbox(t1, now_ms(), true)?.is_empty());
+    assert!(e.spool_outbox(t1, now_ms(), true, usize::MAX)?.is_empty());
     let a = e.add(NewItem::Text { text: "a".into() }, now_ms())?;
     let b = e.add(NewItem::Text { text: "b".into() }, now_ms())?;
     e.burn(&b.id)?;
-    let out = e.spool_outbox(t1, now_ms(), true)?;
+    let out = e.spool_outbox(t1, now_ms(), true, usize::MAX)?;
     assert!(!out.updates.is_empty() && out.refresh);
     assert_eq!(out.burned, std::slice::from_ref(&b.id));
     assert_eq!(
@@ -397,10 +478,10 @@ fn the_outbox_tracks_uploads_per_target() -> Result<()> {
     drop(e);
 
     let mut e = Engine::open(dir.path(), "laptop")?;
-    assert!(e.spool_outbox(t1, now_ms(), true)?.is_empty());
+    assert!(e.spool_outbox(t1, now_ms(), true, usize::MAX)?.is_empty());
     // A new change is a delta (the full refresh was just done) with only the new item.
     let c = e.add(NewItem::Text { text: "c".into() }, now_ms())?;
-    let out = e.spool_outbox(t1, now_ms(), true)?;
+    let out = e.spool_outbox(t1, now_ms(), true, usize::MAX)?;
     assert!(!out.refresh && !out.updates.is_empty());
     assert_eq!(
         out.content.iter().map(|(id, _)| id).collect::<Vec<_>>(),
@@ -408,9 +489,344 @@ fn the_outbox_tracks_uploads_per_target() -> Result<()> {
     );
     assert!(out.burned.is_empty());
     // A different spool starts from scratch.
-    let fresh = e.spool_outbox(t2, now_ms(), true)?;
+    let fresh = e.spool_outbox(t2, now_ms(), true, usize::MAX)?;
     assert!(fresh.refresh);
     assert_eq!(fresh.burned, [b.id]);
     assert_eq!(fresh.content.len(), 2);
+    Ok(())
+}
+
+/// Content that arrives before its item's metadata (a reordering spool, or a pending delta) is
+/// kept and applied once the metadata arrives, never silently dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn content_arriving_before_its_metadata_is_not_lost() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let url = spool_server(&root.path().join("spool")).await?;
+    let (a, b, _) = paired(root.path(), &url, None).await?;
+    let item = add(
+        &a,
+        NewItem::Text {
+            text: "content first".into(),
+        },
+    )
+    .await?;
+    let keys = Spool::keys(&a.engine).await?;
+    let signer = device_key(&a).await?;
+    let spool = Spool::new(SpoolUrl::parse(&url)?)?;
+    let content_only = SpoolBody {
+        content: vec![content_wire(&a, &item.id).await?],
+        ..SpoolBody::default()
+    };
+    spool
+        .put_envelope(&keys, Bytes::from(envelope(&signer, &keys, &content_only)?))
+        .await?;
+    let first = spool.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!((first.applied, first.pending), (0, 1), "{first:?}");
+    assert_eq!(first.content_received, 0);
+    // Nothing new: the pending envelope is neither downloaded nor retried again.
+    let idle = spool.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!((idle.fetched, idle.pending), (0, 1), "{idle:?}");
+
+    // The metadata arrives: the waiting content applies with it.
+    let updates = with_engine(&a.engine, |e| e.updates_since(&[])).await?;
+    let metadata = SpoolBody {
+        updates,
+        ..SpoolBody::default()
+    };
+    spool
+        .put_envelope(&keys, Bytes::from(envelope(&signer, &keys, &metadata)?))
+        .await?;
+    let second = spool.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!((second.applied, second.pending), (2, 0), "{second:?}");
+    assert_eq!(second.content_received, 1);
+    let id = item.id.clone();
+    let got = with_engine(&b.engine, move |e| e.item(&id)).await?;
+    assert_eq!(
+        got.content.and_then(|c| c.inline_text).as_deref(),
+        Some("content first")
+    );
+    stop(a).await?;
+    stop(b).await?;
+    Ok(())
+}
+
+/// File bytes that could not be stored (a full disk) are not consumed: the envelope is retried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blob_storage_failure_is_retried_on_a_later_drain() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let url = spool_server(&root.path().join("spool")).await?;
+    let (a, b, _) = paired(root.path(), &url, None).await?;
+    let bytes = Bytes::from(vec![7u8; 64 * 1024]);
+    let file = a
+        .node
+        .add_file(
+            "notes.bin",
+            futures_util::stream::once(async move { Ok(bytes) }),
+        )
+        .await?;
+    let blob = file
+        .content
+        .and_then(|c| c.blob)
+        .ok_or_else(|| CoreError::Invalid("no blob".into()))?;
+    let spool = spool_of(&a).await?;
+    assert_eq!(spool.push(&a.engine, a.node.blobs()).await?.blobs, 1);
+
+    let reader = spool_of(&b).await?;
+    reader.fail_blob_storage_for_test(true);
+    let failed = reader.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!((failed.applied, failed.failed), (0, 1), "{failed:?}");
+    assert!(failed.more);
+    assert!(!b.node.blobs().has(&blob).await?);
+    // Backing off: not retried at once.
+    reader.fail_blob_storage_for_test(false);
+    let waiting = reader.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!((waiting.fetched, waiting.applied), (0, 0));
+    assert!(waiting.more);
+    reader.clear_failures_for_test();
+    let retried = reader.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!(
+        (retried.applied, retried.blobs_received),
+        (1, 1),
+        "{retried:?}"
+    );
+    assert_eq!(
+        b.node.blobs().read_to_vec(&blob).await?,
+        vec![7u8; 64 * 1024]
+    );
+    stop(a).await?;
+    stop(b).await?;
+    Ok(())
+}
+
+/// A spool that fails one entry (an error, a vanished entry, substituted bytes) does not stop
+/// the drain: the other envelopes still apply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bad_entry_does_not_block_later_envelopes() -> Result<()> {
+    use axum::extract::Path as UrlPath;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let root = tempfile::tempdir()?;
+    let url = spool_server(&root.path().join("spool")).await?;
+    let (a, b, _) = paired(root.path(), &url, None).await?;
+    let item = add(
+        &a,
+        NewItem::Text {
+            text: "after the bad ones".into(),
+        },
+    )
+    .await?;
+    let keys = Spool::keys(&a.engine).await?;
+    let updates = with_engine(&a.engine, |e| e.updates_since(&[])).await?;
+    let good = envelope(
+        &device_key(&a).await?,
+        &keys,
+        &SpoolBody {
+            updates,
+            content: vec![content_wire(&a, &item.id).await?],
+            ..SpoolBody::default()
+        },
+    )?;
+    let good_id = hex::encode(blake3::hash(&good).as_bytes());
+    let (broken, gone, swapped) = ("01".repeat(32), "02".repeat(32), "03".repeat(32));
+    let expires = now_ms() / 1000 + 3600;
+    let size = good.len();
+    // The bad entries are listed first (they expire earlier).
+    let listing = serde_json::json!([
+        {"id": broken, "size": size, "expires_at": expires - 3},
+        {"id": gone, "size": size, "expires_at": expires - 2},
+        {"id": swapped, "size": size, "expires_at": expires - 1},
+        {"id": good_id, "size": size, "expires_at": expires},
+    ]);
+    let served = Bytes::from(good);
+    let mock = axum::Router::new()
+        .route(
+            "/v1/mailbox/{mailbox}",
+            axum::routing::get(move || {
+                let listing = listing.clone();
+                async move { axum::Json(listing) }
+            }),
+        )
+        .route(
+            "/v1/mailbox/{mailbox}/{id}",
+            axum::routing::get(move |UrlPath((_, id)): UrlPath<(String, String)>| {
+                let served = served.clone();
+                async move {
+                    match id.as_str() {
+                        "0101010101010101010101010101010101010101010101010101010101010101" => {
+                            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                        }
+                        "0202020202020202020202020202020202020202020202020202020202020202" => {
+                            StatusCode::NOT_FOUND.into_response()
+                        }
+                        _ => served.into_response(),
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let mock_url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, mock).await });
+
+    let spool = Spool::new(SpoolUrl::parse(&mock_url)?)?;
+    let drained = spool.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!(drained.applied, 1, "{drained:?}");
+    assert_eq!(drained.failed, 2, "the error and the substituted bytes");
+    assert!(drained.more);
+    let id = item.id.clone();
+    assert!(
+        with_engine(&b.engine, move |e| e.item(&id))
+            .await?
+            .content
+            .is_some()
+    );
+    stop(a).await?;
+    stop(b).await?;
+    Ok(())
+}
+
+/// Envelopes stuck waiting (here: content for items nobody has) do not fill the drain's
+/// bounds: they are kept aside, and newer envelopes are still reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_envelopes_do_not_starve_newer_ones() -> Result<()> {
+    use scrip_core::spool::MAX_DRAIN_ENVELOPES;
+
+    let root = tempfile::tempdir()?;
+    let url = spool_server(&root.path().join("spool")).await?;
+    let (a, b, _) = paired(root.path(), &url, None).await?;
+    let keys = Spool::keys(&a.engine).await?;
+    let signer = device_key(&a).await?;
+    let spool = Spool::new(SpoolUrl::parse(&url)?)?;
+    let stuck = MAX_DRAIN_ENVELOPES + 6;
+    for _ in 0..stuck {
+        let body = SpoolBody {
+            content: vec![ContentWire {
+                item_id: uuid::Uuid::now_v7().to_string(),
+                salt: "ab".repeat(32),
+                body: "{}".into(),
+            }],
+            ..SpoolBody::default()
+        };
+        spool
+            .put_envelope(&keys, Bytes::from(envelope(&signer, &keys, &body)?))
+            .await?;
+    }
+    assert_eq!(spool.pow_solves(), 1, "proof of work is solved once");
+    // The real one is uploaded last, so it is the newest.
+    let item = add(
+        &a,
+        NewItem::Text {
+            text: "newest".into(),
+        },
+    )
+    .await?;
+    spool.push(&a.engine, a.node.blobs()).await?;
+
+    let reader = spool_of(&b).await?;
+    let first = reader.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!(first.fetched, MAX_DRAIN_ENVELOPES, "{first:?}");
+    assert!(first.more);
+    let second = reader.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!(
+        second.fetched,
+        stuck + 1 - MAX_DRAIN_ENVELOPES,
+        "{second:?}"
+    );
+    assert_eq!(second.applied, 1);
+    assert_eq!(second.pending, stuck);
+    let id = item.id.clone();
+    assert!(
+        with_engine(&b.engine, move |e| e.item(&id))
+            .await?
+            .content
+            .is_some()
+    );
+    stop(a).await?;
+    stop(b).await?;
+    Ok(())
+}
+
+/// A solved proof of work is cached for the mailbox and PoW epoch: a spool that lost its data
+/// asks again, and the cached nonce answers without another search.
+#[tokio::test(flavor = "multi_thread")]
+async fn proof_of_work_is_solved_once_and_reused() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let server = SpoolServer::start(&root.path().join("spool")).await?;
+    let (a, b, _) = paired(root.path(), &server.url, None).await?;
+    let spool = spool_of(&a).await?;
+    add(&a, NewItem::Text { text: "one".into() }).await?;
+    let first = spool.push(&a.engine, a.node.blobs()).await?;
+    assert_eq!((first.envelopes, first.pow_solves), (1, 1), "{first:?}");
+
+    server.reset(&root.path().join("spool-after-loss")).await?;
+    add(&a, NewItem::Text { text: "two".into() }).await?;
+    let second = spool.push(&a.engine, a.node.blobs()).await?;
+    assert_eq!((second.envelopes, second.pow_solves), (1, 0), "{second:?}");
+    assert_eq!(spool.pow_solves(), 1);
+    stop(a).await?;
+    stop(b).await?;
+    Ok(())
+}
+
+/// A plain-http loopback spool URL is honoured only by the device that set it (or in offline
+/// mode): through the CRDT, a member could otherwise aim every device at local services.
+#[test]
+fn loopback_http_spool_urls_from_other_devices_are_refused() -> Result<()> {
+    let mut a = Engine::in_memory("a")?;
+    let mut b = Engine::in_memory("b")?;
+    a.set_spool_url(Some("http://127.0.0.1:6379/prefix"))?;
+    b.apply_remote(&a.updates_since(&[])?, now_ms())?;
+    assert!(a.spool_url(false).is_some(), "set here");
+    assert_eq!(b.spool_url(false), None, "arrived through the CRDT");
+    assert!(b.spool_url(true).is_some(), "offline/test mode");
+    // An https URL from another device is fine.
+    a.set_spool_url(Some("https://spool.example"))?;
+    b.apply_remote(&a.updates_since(&b.version_vector())?, now_ms())?;
+    assert_eq!(
+        b.spool_url(false).map(|u| u.as_str().to_owned()).as_deref(),
+        Some("https://spool.example")
+    );
+    // Setting it locally makes it trusted here.
+    b.set_spool_url(Some("http://localhost:8787"))?;
+    assert!(b.spool_url(false).is_some());
+    Ok(())
+}
+
+/// A due full refresh that is too large falls back to changes only, is reported, and is not
+/// recorded as done: it is attempted again after the retry interval.
+#[test]
+fn a_full_refresh_too_large_is_not_recorded_as_done() -> Result<()> {
+    use scrip_core::engine::{SPOOL_FULL_REFRESH_SECS, Uploaded};
+
+    let target = "https://one.example epoch=0";
+    let hour = 3_600_000;
+    let t0 = now_ms();
+    let mut e = Engine::in_memory("laptop")?;
+    e.add(NewItem::Text { text: "a".into() }, t0)?;
+    e.set_spool_full_refresh_max_for_test(16);
+    let out = e.spool_outbox(target, t0, true, usize::MAX)?;
+    assert!(out.refresh_skipped && !out.refresh);
+    assert!(!out.updates.is_empty(), "changes still go");
+    e.spool_mark_uploaded(
+        target,
+        &Uploaded {
+            vv: Some(out.vv.clone()),
+            items: out.items.clone(),
+            refresh: out.refresh,
+            ..Uploaded::default()
+        },
+        t0 + 20 * hour,
+    )?;
+    e.set_spool_full_refresh_max_for_test(usize::MAX);
+    e.add(NewItem::Text { text: "b".into() }, t0)?;
+    // Attempts are rate-limited apart from successes...
+    let soon = e.spool_outbox(target, t0 + 20 * hour + 1000, true, usize::MAX)?;
+    assert!(!soon.refresh && !soon.refresh_skipped);
+    // ...and once the interval since the skipped attempt passes, the refresh happens (it would
+    // not, had the skip been recorded as a refresh at upload time).
+    let later = t0 + (SPOOL_FULL_REFRESH_SECS + 3600) * 1000;
+    assert!(later < t0 + 20 * hour + SPOOL_FULL_REFRESH_SECS * 1000);
+    let out = e.spool_outbox(target, later, true, usize::MAX)?;
+    assert!(out.refresh, "{out:?}");
     Ok(())
 }

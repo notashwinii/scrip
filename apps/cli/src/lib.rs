@@ -207,6 +207,9 @@ pub fn spool_line(outcome: &SpoolOutcome) -> String {
     if outcome.rejected > 0 {
         line.push_str(&format!(", refused {}", outcome.rejected));
     }
+    if outcome.failed > 0 {
+        line.push_str(&format!(", {} failed (retrying)", outcome.failed));
+    }
     if outcome.pending > 0 {
         line.push_str(&format!(
             ", {} waiting for earlier changes",
@@ -392,12 +395,15 @@ mod tests {
         assert_eq!(spool_line(&ok), "spool: sent 1, applied 2");
         let bad = SpoolOutcome {
             rejected: 1,
+            failed: 2,
             pending: 3,
             error: Some("push: mailbox full\u{1b}[2J".into()),
             ..ok
         };
         let line = spool_line(&bad);
-        assert!(line.starts_with("spool: sent 1, applied 2, refused 1, 3 waiting"));
+        assert!(
+            line.starts_with("spool: sent 1, applied 2, refused 1, 2 failed (retrying), 3 waiting")
+        );
         assert!(!line.contains('\u{1b}'));
     }
 }

@@ -39,10 +39,16 @@ const PAIRED_KEY: &str = "paired";
 const SPOOL_TARGET_KEY: &str = "spool_target";
 const SPOOL_VV_KEY: &str = "spool_vv";
 const SPOOL_FULL_AT_KEY: &str = "spool_full_at";
+/// When a full refresh was last attempted but skipped as too large.
+const SPOOL_FULL_TRY_KEY: &str = "spool_full_try";
+/// The spool URL this device set itself (trusted even when it is plain-http loopback).
+const SPOOL_LOCAL_URL_KEY: &str = "spool_url_local";
 /// Upload records kept in `spool_sent`.
 const SENT_BURN: &str = "burn";
 const SENT_CONTENT: &str = "content";
 const SENT_BLOB: &str = "blob";
+/// Items whose metadata an uploaded version covered.
+const SENT_ITEM: &str = "item";
 /// The mesh's current spool key epoch. Every member uses the same one; rotating it (with a new
 /// mesh secret, on revocation) is future work, so it is fixed for now.
 pub const SPOOL_EPOCH: u64 = 0;
@@ -82,15 +88,24 @@ pub struct Outbox {
     pub updates: Vec<u8>,
     /// The version `updates` brings a reader up to (recorded once uploaded).
     pub vv: Vec<u8>,
-    /// A full refresh was due: record its time once uploaded.
+    /// Every item id in the document at `vv` (recorded as covered once `updates` is uploaded).
+    pub items: Vec<String>,
+    /// Items whose metadata a reader already has from earlier uploads: their content can be
+    /// sent without this push's updates.
+    pub covered: HashSet<String>,
+    /// `updates` is a full refresh (record its time once uploaded).
     pub refresh: bool,
+    /// A full refresh was due but the state is larger than the limit; a delta is sent instead.
+    pub refresh_skipped: bool,
     /// Burned item ids not uploaded yet.
     pub burned: Vec<String>,
-    /// Content records not uploaded yet (visible items only), newest first.
+    /// Content records not uploaded yet (visible items only), newest first, up to the budget.
     pub content: Vec<(String, ContentRecord)>,
     /// Content records of small files (at most [`SPOOL_MAX_BLOB`]) whose bytes were not
-    /// uploaded yet, newest first.
+    /// uploaded yet, newest first, up to the budget.
     pub files: Vec<(String, ContentRecord)>,
+    /// More content was pending than the budget allowed.
+    pub truncated: bool,
 }
 
 impl Outbox {
@@ -108,7 +123,9 @@ impl Outbox {
 pub struct Uploaded {
     /// Set when the CRDT updates were delivered: the version they covered.
     pub vv: Option<Vec<u8>>,
-    /// The delivered updates were (or stood in for) a full refresh.
+    /// Items whose metadata those updates covered (recorded only with `vv`).
+    pub items: Vec<String>,
+    /// The delivered updates were a full refresh.
     pub refresh: bool,
     pub burned: Vec<String>,
     pub content: Vec<String>,
@@ -134,6 +151,8 @@ pub struct Engine {
     self_device: Option<(String, String)>,
     /// Told about every burn as it is recorded (local or from a peer).
     on_burn: Option<BurnHook>,
+    /// Largest full refresh uploaded to a spool ([`SPOOL_FULL_REFRESH_MAX`]; lowered in tests).
+    spool_full_max: usize,
 }
 
 /// Called with the item ids of burns as they are recorded, before anything else can observe
@@ -192,6 +211,7 @@ impl Engine {
             fetch_misses: HashMap::new(),
             self_device: None,
             on_burn: None,
+            spool_full_max: SPOOL_FULL_REFRESH_MAX,
         })
     }
 
@@ -666,18 +686,52 @@ impl Engine {
     // ---- Blind Spool -----------------------------------------------------------------
 
     /// The mesh's spool URL, if one is set and valid (a malformed value from a peer is ignored).
-    pub fn spool_url(&self) -> Option<crate::spool::SpoolUrl> {
-        self.doc
-            .spool_url()
-            .and_then(|u| crate::spool::SpoolUrl::parse(&u).ok())
+    ///
+    /// A plain-http loopback URL is honoured only if this device set it itself or
+    /// `allow_loopback_http` (offline/test mode): otherwise any member could make every other
+    /// device send requests to services on its own loopback interface.
+    pub fn spool_url(&self, allow_loopback_http: bool) -> Option<crate::spool::SpoolUrl> {
+        let raw = self.doc.spool_url()?;
+        let url = crate::spool::SpoolUrl::parse(&raw).ok()?;
+        if url.is_plain_http()
+            && !allow_loopback_http
+            && self
+                .db
+                .meta_get(SPOOL_LOCAL_URL_KEY)
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(url.as_str().as_bytes())
+        {
+            return None;
+        }
+        Some(url)
     }
 
-    /// Sets (validated) or clears the spool URL for the whole mesh.
+    /// Sets (validated) or clears the spool URL for the whole mesh, remembering that this
+    /// device chose it.
     pub fn set_spool_url(&mut self, url: Option<&str>) -> Result<()> {
         let parsed = url.map(crate::spool::SpoolUrl::parse).transpose()?;
         self.doc
             .set_spool_url(parsed.as_ref().map(crate::spool::SpoolUrl::as_str))?;
-        self.persist(now_ms(), false, &Changes::default())
+        let local = parsed
+            .as_ref()
+            .map_or_else(Vec::new, |u| u.as_str().as_bytes().to_vec());
+        let meta = [(SPOOL_LOCAL_URL_KEY, local.as_slice())];
+        self.persist(
+            now_ms(),
+            false,
+            &Changes {
+                meta: &meta,
+                ..Changes::default()
+            },
+        )
+    }
+
+    /// Lowers the full-refresh size limit. Test-only.
+    #[doc(hidden)]
+    pub fn set_spool_full_refresh_max_for_test(&mut self, max: usize) {
+        self.spool_full_max = max;
     }
 
     /// Switches the outbox to `target` (spool URL and key epoch), forgetting what was uploaded
@@ -687,47 +741,76 @@ impl Engine {
             self.db.spool_reset(
                 SPOOL_TARGET_KEY,
                 target.as_bytes(),
-                &[SPOOL_VV_KEY, SPOOL_FULL_AT_KEY],
+                &[SPOOL_VV_KEY, SPOOL_FULL_AT_KEY, SPOOL_FULL_TRY_KEY],
             )?;
         }
         Ok(())
     }
 
+    fn meta_secs(&self, key: &str) -> Result<Option<i64>> {
+        Ok(self
+            .db
+            .meta_get(key)?
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map(i64::from_be_bytes))
+    }
+
     /// Everything not yet uploaded to `target`: CRDT updates since the last uploaded version
-    /// (the whole state when a refresh is due and small enough), unsent burns, content records
-    /// of visible items, and small files' references.
+    /// (the whole state when a refresh is due and small enough), unsent burns, and content
+    /// records of visible items (newest first, stopping once `budget` bytes are collected).
     ///
     /// Without `allow_refresh` (a quick look at what is pending), updates are always a delta.
+    /// A due refresh that is too large is skipped, logged, and not tried again for
+    /// [`SPOOL_FULL_REFRESH_SECS`]; it never counts as done.
     pub fn spool_outbox(
         &mut self,
         target: &str,
         now_ms: i64,
         allow_refresh: bool,
+        budget: usize,
     ) -> Result<Outbox> {
         self.spool_target(target)?;
         let mut out = Outbox {
             vv: self.doc.version_vector(),
+            items: self.doc.raw_item_ids(),
             ..Outbox::default()
         };
         let sent_vv = self.db.meta_get(SPOOL_VV_KEY)?.unwrap_or_default();
         if self.doc.has_changes_since(&sent_vv) {
             let now_secs = now_ms / 1000;
-            let last_full = self
-                .db
-                .meta_get(SPOOL_FULL_AT_KEY)?
-                .and_then(|b| <[u8; 8]>::try_from(b).ok())
-                .map(i64::from_be_bytes);
-            out.refresh = allow_refresh
-                && last_full.is_none_or(|t| now_secs.saturating_sub(t) >= SPOOL_FULL_REFRESH_SECS);
-            let full = if out.refresh {
-                Some(self.doc.updates_since(&[])?).filter(|u| u.len() <= SPOOL_FULL_REFRESH_MAX)
+            let due = |last: Option<i64>| {
+                last.is_none_or(|t| now_secs.saturating_sub(t) >= SPOOL_FULL_REFRESH_SECS)
+            };
+            let try_full = allow_refresh
+                && due(self.meta_secs(SPOOL_FULL_AT_KEY)?)
+                && due(self.meta_secs(SPOOL_FULL_TRY_KEY)?);
+            let full = if try_full {
+                let full = self.doc.updates_since(&[])?;
+                if full.len() <= self.spool_full_max {
+                    Some(full)
+                } else {
+                    tracing::warn!(
+                        len = full.len(),
+                        max = self.spool_full_max,
+                        "spool full refresh skipped (too large); sending changes only"
+                    );
+                    out.refresh_skipped = true;
+                    self.db
+                        .meta_put(SPOOL_FULL_TRY_KEY, &now_secs.to_be_bytes())?;
+                    None
+                }
             } else {
                 None
             };
+            out.refresh = full.is_some();
             out.updates = match full {
                 Some(full) => full,
                 None => self.doc.updates_since(&sent_vv)?,
             };
+            out.covered = self.db.spool_sent(SENT_ITEM)?;
+        } else {
+            // Everything here was uploaded: readers have every item's metadata.
+            out.covered = out.items.iter().cloned().collect();
         }
         let sent_burns = self.db.spool_sent(SENT_BURN)?;
         out.burned = self
@@ -743,9 +826,11 @@ impl Engine {
             .content_ids()?
             .into_iter()
             .filter(|id| wanted.contains_key(id))
+            .filter(|id| !sent_content.contains(id) || !sent_blobs.contains(id))
             .collect();
         // UUIDv7 ids sort by creation time: newest first.
         held.sort_by(|a, b| b.cmp(a));
+        let mut used = 0usize;
         for id in held {
             let Some(meta) = wanted.get(&id) else {
                 continue;
@@ -756,16 +841,34 @@ impl Engine {
             if !rec.opens(&id, &meta.content_commit) {
                 continue;
             }
-            if rec
+            let small_file = rec
                 .content
                 .blob
                 .as_ref()
-                .is_some_and(|b| b.size <= SPOOL_MAX_BLOB)
-                && !sent_blobs.contains(&id)
-            {
+                .filter(|b| b.size <= SPOOL_MAX_BLOB)
+                .map(|b| b.size);
+            let wants_blob = small_file.is_some() && !sent_blobs.contains(&id);
+            let wants_content = !sent_content.contains(&id);
+            if !wants_blob && !wants_content {
+                continue;
+            }
+            let size = id.len()
+                + rec.salt.len()
+                + serde_json::to_vec(&rec.content).map_or(0, |b| b.len())
+                + if wants_blob {
+                    usize::try_from(small_file.unwrap_or(0)).unwrap_or(usize::MAX)
+                } else {
+                    0
+                };
+            if used.saturating_add(size) > budget {
+                out.truncated = true;
+                break;
+            }
+            used += size;
+            if wants_blob {
                 out.files.push((id.clone(), rec.clone()));
             }
-            if !sent_content.contains(&id) {
+            if wants_content {
                 out.content.push((id, rec));
             }
         }
@@ -782,6 +885,7 @@ impl Engine {
         let full_at = (now_ms / 1000).to_be_bytes();
         let mut meta: Vec<(&str, &[u8])> = Vec::new();
         if let Some(vv) = &up.vv {
+            sent.extend(up.items.iter().map(|id| (id.clone(), SENT_ITEM)));
             meta.push((SPOOL_VV_KEY, vv));
             if up.refresh {
                 meta.push((SPOOL_FULL_AT_KEY, &full_at));
@@ -814,6 +918,11 @@ impl Engine {
         let unchanged = clean.is_some_and(|ops| ops == self.doc.own_op_count());
         let up = Uploaded {
             vv: unchanged.then(|| self.doc.version_vector()),
+            items: if unchanged {
+                self.doc.raw_item_ids()
+            } else {
+                Vec::new()
+            },
             refresh: false,
             burned: burned
                 .iter()
@@ -825,6 +934,18 @@ impl Engine {
             envelope: None,
         };
         self.spool_mark_uploaded(target, &up, now_ms())
+    }
+
+    /// Of `ids`, those this device knows nothing about: not in the document, never burned or
+    /// purged. Content for them arrived before their metadata.
+    pub fn spool_unknown_items(&self, ids: &[String]) -> Vec<String> {
+        let known: HashSet<String> = self.doc.raw_item_ids().into_iter().collect();
+        ids.iter()
+            .filter(|id| {
+                !known.contains(*id) && !self.burned.contains(*id) && !self.purged.contains(*id)
+            })
+            .cloned()
+            .collect()
     }
 
     /// Envelopes processed (or uploaded) here whose replays are not yet stale.

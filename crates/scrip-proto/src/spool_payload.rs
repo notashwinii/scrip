@@ -154,6 +154,9 @@ pub struct BlobWire {
 pub struct SpoolBody {
     /// Loro updates (possibly empty).
     pub updates: Vec<u8>,
+    /// `updates` is the sender's whole state (a full refresh), applicable without any earlier
+    /// envelope; readers process these first.
+    pub full: bool,
     /// Item ids the sender has seen burned (by value, as in sync).
     #[serde(deserialize_with = "bounded_vec::deserialize::<_, String, MAX_BODY_RECORDS>")]
     pub burned: Vec<String>,
@@ -170,6 +173,7 @@ impl std::fmt::Debug for SpoolBody {
         // Never print user content.
         f.debug_struct("SpoolBody")
             .field("updates_len", &self.updates.len())
+            .field("full", &self.full)
             .field("burned", &self.burned.len())
             .field("content", &self.content.len())
             .field("blobs", &self.blobs.len())
@@ -284,6 +288,7 @@ mod tests {
     fn body_round_trips_bounded_and_never_prints_content() -> Result<()> {
         let body = SpoolBody {
             updates: vec![1, 2, 3],
+            full: true,
             burned: vec!["0190a1b2-0000-7000-8000-00000000aaaa".into()],
             content: vec![ContentWire {
                 item_id: "a".into(),

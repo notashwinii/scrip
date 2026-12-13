@@ -1,5 +1,6 @@
 //! The spool's HTTP API from the client side: signed `LIST`, `GET` and `PUT` with bounded
-//! timeouts and response sizes, first-contact proof of work, and typed refusals.
+//! timeouts and response sizes, and typed outcomes (proof of work is solved by the caller,
+//! which caches it).
 //!
 //! TLS uses rustls with the `ring` provider and the platform's certificate verifier; plain
 //! HTTP is only ever spoken to loopback hosts (see [`SpoolUrl`]). Redirects are not followed.
@@ -12,7 +13,6 @@ use bytes::Bytes;
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use scrip_proto::SpoolKeys;
 use scrip_proto::envelope::{is_well_formed_len, max_sealed_len};
-use scrip_proto::pow::{self, MAX_CLIENT_DIFFICULTY};
 use scrip_proto::spool_auth::{
     HEADER_BODY_HASH, HEADER_POW, HEADER_PUBKEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, RequestScope,
     SpoolMethod, sign_request,
@@ -67,15 +67,27 @@ pub enum Refusal {
 /// What a `PUT` achieved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PutOutcome {
-    /// Stored (or already stored) until `expires_at`. `pow` tells whether proof of work was
-    /// needed.
+    /// Stored (or already stored) until `expires_at`.
     Stored {
         expires_at: u64,
-        pow: bool,
     },
-    /// The envelope was deleted after an earlier upload: it was delivered.
+    /// `410`: the envelope was deleted after an earlier upload of the same bytes, so it was
+    /// delivered (counted apart from fresh uploads).
     AlreadyDelivered,
+    /// `428`: the mailbox is new to the spool and needs this many bits of proof of work.
+    PowRequired(u32),
     Refused(Refusal),
+}
+
+/// What fetching one listed envelope gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fetched {
+    /// The envelope, of exactly the listed size and hashing to its id.
+    Bytes(Vec<u8>),
+    /// `404`/`410`: gone since listing (expired or deleted). Nothing to do.
+    Gone,
+    /// This entry failed (refused, cut short, or not what was listed); others may still work.
+    Bad(String),
 }
 
 fn net<E: std::fmt::Display>(e: E) -> CoreError {
@@ -191,14 +203,15 @@ impl SpoolHttp {
     }
 
     /// Downloads one envelope, refusing anything but a well-formed envelope of the listed size
-    /// whose BLAKE3 hash is its id (so a spool cannot substitute bytes).
-    pub async fn get(&self, keys: &SpoolKeys, listed: &Listed) -> Result<Vec<u8>> {
-        let size = usize::try_from(listed.size).map_err(net)?;
-        if !is_well_formed_len(size) {
-            return Err(CoreError::Spool(
-                "listed envelope has an invalid size".into(),
-            ));
-        }
+    /// whose BLAKE3 hash is its id (so a spool cannot substitute bytes). Only a failure to reach
+    /// the spool at all is an error; a problem with this entry is [`Fetched::Bad`].
+    pub async fn get(&self, keys: &SpoolKeys, listed: &Listed) -> Result<Fetched> {
+        let Some(size) = usize::try_from(listed.size)
+            .ok()
+            .filter(|&s| is_well_formed_len(s))
+        else {
+            return Ok(Fetched::Bad("listed envelope has an invalid size".into()));
+        };
         let url = self
             .url
             .mailbox(&keys.mailbox_id, Some(&hex::encode(listed.id)));
@@ -210,80 +223,70 @@ impl SpoolHttp {
             now_secs(),
         )?;
         let resp = req.send().await.map_err(net)?;
-        if !resp.status().is_success() {
-            return Err(refusal_error(resp).await);
+        match resp.status() {
+            StatusCode::NOT_FOUND | StatusCode::GONE => return Ok(Fetched::Gone),
+            s if !s.is_success() => {
+                return Ok(Fetched::Bad(match refusal(resp).await {
+                    Refusal::Full(m) | Refusal::Busy(m) | Refusal::Rejected(m) => m,
+                }));
+            }
+            _ => {}
         }
-        let bytes = read_capped(resp, size).await?;
+        let bytes = match read_capped(resp, size).await {
+            Ok(bytes) => bytes,
+            Err(e) => return Ok(Fetched::Bad(e.to_string())),
+        };
         if bytes.len() != size || *blake3::hash(&bytes).as_bytes() != listed.id {
-            return Err(CoreError::Spool(
+            return Ok(Fetched::Bad(
                 "the spool returned different bytes than listed".into(),
             ));
         }
-        Ok(bytes)
+        Ok(Fetched::Bytes(bytes))
     }
 
-    /// Uploads a sealed envelope, solving first-contact proof of work (off the async runtime)
-    /// when the spool asks for it, up to [`MAX_CLIENT_DIFFICULTY`] bits.
-    pub async fn put(&self, keys: &SpoolKeys, envelope: Bytes) -> Result<PutOutcome> {
+    /// Uploads a sealed envelope signed at `timestamp`, with a proof-of-work nonce for that
+    /// timestamp's epoch if one is known. Only a failure to reach the spool is an error.
+    pub async fn put(
+        &self,
+        keys: &SpoolKeys,
+        envelope: Bytes,
+        timestamp: u64,
+        pow_nonce: Option<u64>,
+    ) -> Result<PutOutcome> {
         if envelope.len() > max_sealed_len() {
             return Err(CoreError::Spool("envelope is too large".into()));
         }
         let hash = *blake3::hash(&envelope).as_bytes();
-        let mut pow: Option<(u64, u64)> = None;
-        for _ in 0..2 {
-            let timestamp = pow.map_or_else(now_secs, |(ts, _)| ts);
-            let mut req = self
-                .client
-                .put(self.url.mailbox(&keys.mailbox_id, None))
-                .timeout(transfer_timeout(
-                    u64::try_from(envelope.len()).unwrap_or(u64::MAX),
-                ))
-                .header(HEADER_BODY_HASH, hex::encode(hash))
-                .body(envelope.clone());
-            if let Some((_, nonce)) = pow {
-                req = req.header(HEADER_POW, nonce.to_string());
-            }
-            let resp = self
-                .signed(req, keys, SpoolMethod::Put, hash, timestamp)?
-                .send()
-                .await
-                .map_err(net)?;
-            match resp.status() {
-                StatusCode::CREATED => {
-                    let body = read_capped(resp, MAX_SMALL_REPLY).await?;
-                    let stored: ListedWire = serde_json::from_slice(&body).map_err(net)?;
-                    return Ok(PutOutcome::Stored {
-                        expires_at: stored.expires_at,
-                        pow: pow.is_some(),
-                    });
-                }
-                StatusCode::GONE => return Ok(PutOutcome::AlreadyDelivered),
-                StatusCode::PRECONDITION_REQUIRED if pow.is_none() => {
-                    let wire = error_wire(resp).await;
-                    let bits = wire.pow_difficulty.unwrap_or(u32::MAX);
-                    if bits > MAX_CLIENT_DIFFICULTY {
-                        return Ok(PutOutcome::Refused(Refusal::Rejected(format!(
-                            "the spool demands {bits} bits of proof of work (at most \
-                             {MAX_CLIENT_DIFFICULTY} are solved)"
-                        ))));
-                    }
-                    // Solve for the timestamp the retry will be signed with.
-                    let timestamp = now_secs();
-                    let mailbox = keys.mailbox_id;
-                    let nonce = tokio::task::spawn_blocking(move || {
-                        pow::solve(&mailbox, pow::epoch_of(timestamp), bits)
-                    })
-                    .await
-                    .map_err(net)?
-                    .ok_or_else(|| CoreError::Spool("proof of work is unsolvable".into()))?;
-                    pow = Some((timestamp, nonce));
-                }
-                _ => return Ok(PutOutcome::Refused(refusal(resp).await)),
-            }
+        let mut req = self
+            .client
+            .put(self.url.mailbox(&keys.mailbox_id, None))
+            .timeout(transfer_timeout(
+                u64::try_from(envelope.len()).unwrap_or(u64::MAX),
+            ))
+            .header(HEADER_BODY_HASH, hex::encode(hash))
+            .body(envelope);
+        if let Some(nonce) = pow_nonce {
+            req = req.header(HEADER_POW, nonce.to_string());
         }
-        Ok(PutOutcome::Refused(Refusal::Rejected(
-            "the spool kept asking for proof of work".into(),
-        )))
+        let resp = self
+            .signed(req, keys, SpoolMethod::Put, hash, timestamp)?
+            .send()
+            .await
+            .map_err(net)?;
+        Ok(match resp.status() {
+            StatusCode::CREATED => {
+                let body = read_capped(resp, MAX_SMALL_REPLY).await?;
+                let stored: ListedWire = serde_json::from_slice(&body).map_err(net)?;
+                PutOutcome::Stored {
+                    expires_at: stored.expires_at,
+                }
+            }
+            StatusCode::GONE => PutOutcome::AlreadyDelivered,
+            StatusCode::PRECONDITION_REQUIRED => {
+                PutOutcome::PowRequired(error_wire(resp).await.pow_difficulty.unwrap_or(u32::MAX))
+            }
+            _ => PutOutcome::Refused(refusal(resp).await),
+        })
     }
 }
 
