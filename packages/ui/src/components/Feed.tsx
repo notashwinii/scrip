@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { Item } from "../api.js";
+import type { Item, ItemKind } from "../api.js";
 import { age, expiresIn, formatSize, isoTime } from "../format.js";
 
 export interface ItemActions {
@@ -24,7 +24,19 @@ export interface FeedProps extends ItemActions {
   readonly busy: ReadonlySet<string>;
 }
 
+type KindFilter = "all" | ItemKind;
+
+const FILTER_OPTIONS: readonly { readonly kind: KindFilter; readonly label: string }[] = [
+  { kind: "all", label: "All" },
+  { kind: "text", label: "Text" },
+  { kind: "link", label: "Links" },
+  { kind: "file", label: "Files" },
+];
+
 export function Feed({ items, query, nowMs, error, busy, ...actions }: FeedProps) {
+  const [filter, setFilter] = useState<KindFilter>("all");
+  const [pinsOpen, setPinsOpen] = useState(true);
+
   if (items === null) {
     return error === null ? (
       <p className="py-14 text-center text-[13px] text-muted" aria-busy="true">
@@ -43,19 +55,100 @@ export function Feed({ items, query, nowMs, error, busy, ...actions }: FeedProps
       <p className="py-16 text-center text-[13.5px] text-muted">No clips match “{query.trim()}”</p>
     );
   }
+
+  const searching = query.trim() !== "";
+  const presentKinds = new Set(items.map((item) => item.kind));
+  const showFilters = !searching && presentKinds.size > 1;
+  const activeFilter =
+    showFilters && (filter === "all" || presentKinds.has(filter)) ? filter : "all";
+  const visible =
+    activeFilter === "all" ? items : items.filter((item) => item.kind === activeFilter);
+  const pinnedItems = visible.filter((item) => item.pinned);
+  const recentItems = visible.filter((item) => !item.pinned);
+  const splitSections = pinnedItems.length > 0 && recentItems.length > 0;
+
   return (
     <>
       {error !== null && (
-        <p role="alert" className="mb-1 rounded-lg bg-burn-soft px-3 py-2 text-[13px] text-burn">
+        <p role="alert" className="mb-1 rounded-xl bg-burn-soft px-3.5 py-2 text-[13px] text-burn">
           Showing last loaded clips. Refresh failed: {error}
         </p>
       )}
+      {showFilters && (
+        <fieldset
+          aria-label="Filter clips by type"
+          className="m-0 inline-flex self-start rounded-xl border-0 bg-surface-subtle p-0.5 text-[12.5px] font-medium"
+        >
+          {FILTER_OPTIONS.filter((opt) => opt.kind === "all" || presentKinds.has(opt.kind)).map(
+            (opt) => {
+              const selected = activeFilter === opt.kind;
+              return (
+                <button
+                  key={opt.kind}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setFilter(opt.kind)}
+                  className={`rounded-[10px] px-3 py-1 transition-[background-color,color,box-shadow] duration-150 ${
+                    selected ? "bg-surface text-ink shadow-xs" : "text-muted hover:text-ink"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            },
+          )}
+        </fieldset>
+      )}
       <ul aria-label="Clips" className="flex flex-col gap-2.5">
-        {items.map((item) => (
-          <li key={item.id}>
-            <ItemCard item={item} nowMs={nowMs} busy={busy.has(item.id)} {...actions} />
-          </li>
-        ))}
+        {splitSections ? (
+          <>
+            <li className="flex items-center justify-between pt-0.5">
+              <button
+                type="button"
+                aria-expanded={pinsOpen}
+                onClick={() => setPinsOpen(!pinsOpen)}
+                className="flex items-center gap-1.5 rounded py-1 -my-1 text-[13px] font-semibold tracking-[-0.01em] text-ink transition-colors duration-150 hover:text-muted"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  className={`size-3.5 text-faint transition-transform duration-150 ease-[var(--ease-out)] motion-reduce:transition-none ${
+                    pinsOpen ? "rotate-90" : ""
+                  }`}
+                >
+                  <path
+                    d="M6 3.75L10.25 8 6 12.25"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+                <span>Pinned</span>
+                <span className="font-normal tabular-nums text-muted">{pinnedItems.length}</span>
+              </button>
+            </li>
+            {pinsOpen &&
+              pinnedItems.map((item) => (
+                <li key={item.id}>
+                  <ItemCard item={item} nowMs={nowMs} busy={busy.has(item.id)} {...actions} />
+                </li>
+              ))}
+            <li className="pt-2 text-[13px] font-semibold tracking-[-0.01em] text-ink">Recent</li>
+            {recentItems.map((item) => (
+              <li key={item.id}>
+                <ItemCard item={item} nowMs={nowMs} busy={busy.has(item.id)} {...actions} />
+              </li>
+            ))}
+          </>
+        ) : (
+          visible.map((item) => (
+            <li key={item.id}>
+              <ItemCard item={item} nowMs={nowMs} busy={busy.has(item.id)} {...actions} />
+            </li>
+          ))
+        )}
       </ul>
     </>
   );

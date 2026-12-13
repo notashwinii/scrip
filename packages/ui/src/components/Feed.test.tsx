@@ -247,6 +247,58 @@ describe("Feed", () => {
         .map((a) => a.getAttribute("aria-label")),
     ).toEqual(["Text: a note", "Link to x.example", "File f.txt"]);
   });
+
+  it("groups pinned items into a collapsible section and splits Recent below", async () => {
+    const user = userEvent.setup();
+    const items = [
+      item({ id: "1", kind: "text", text: "pinned note", pinned: true }),
+      item({ id: "2", kind: "text", text: "recent note", pinned: false }),
+    ];
+    render(<Feed items={items} {...empty} {...actions()} />);
+    expect(screen.getByText("Recent")).toBeInTheDocument();
+    const toggle = screen.getByRole("button", { name: /Pinned/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("pinned note")).toBeInTheDocument();
+    expect(screen.getByText("recent note")).toBeInTheDocument();
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("pinned note")).toBeNull();
+    expect(screen.getByText("recent note")).toBeInTheDocument();
+  });
+
+  it("filters clips by kind when multiple kinds are present", async () => {
+    const user = userEvent.setup();
+    const items = [
+      item({ id: "1", kind: "text", text: "a note" }),
+      item({
+        id: "2",
+        kind: "link",
+        link: { url: "https://x.example/", rawUrl: "https://x.example/", domain: "x.example" },
+      }),
+      item({ id: "3", kind: "file", file: { name: "f.txt", size: 10, downloaded: true } }),
+    ];
+    render(<Feed items={items} {...empty} {...actions()} />);
+    const group = screen.getByRole("group", { name: "Filter clips by type" });
+    await user.click(within(group).getByRole("button", { name: "Links" }));
+    expect(
+      within(screen.getByRole("list", { name: "Clips" }))
+        .getAllByRole("article")
+        .map((a) => a.getAttribute("aria-label")),
+    ).toEqual(["Link to x.example"]);
+
+    await user.click(within(group).getByRole("button", { name: "Files" }));
+    expect(
+      within(screen.getByRole("list", { name: "Clips" }))
+        .getAllByRole("article")
+        .map((a) => a.getAttribute("aria-label")),
+    ).toEqual(["File f.txt"]);
+
+    await user.click(within(group).getByRole("button", { name: "All" }));
+    expect(
+      within(screen.getByRole("list", { name: "Clips" })).getAllByRole("article"),
+    ).toHaveLength(3);
+  });
 });
 
 describe("QrCode", () => {

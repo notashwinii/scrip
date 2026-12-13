@@ -23,6 +23,15 @@ export interface PairingDialogProps {
   readonly onCopy: (text: string, what: string) => void;
 }
 
+const INVITE_TTL_MS = 10 * 60_000;
+
+function formatInviteCountdown(seconds: number): string {
+  const clamped = Math.max(0, seconds);
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
 /**
  * Adding a device. The inviting device shows an invite (text and QR); the joining device pastes
  * it. Both then show a six-digit code, and the person confirms on each that the codes match.
@@ -30,6 +39,9 @@ export interface PairingDialogProps {
 export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: PairingDialogProps) {
   const [step, setStep] = useState<Step>({ at: "choose" });
   const [ticketInput, setTicketInput] = useState("");
+  const [showCode, setShowCode] = useState(false);
+  const [expiresAtMs, setExpiresAtMs] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState(Date.now);
   /** The running pairing session, if any. */
   const session = useRef<string | null>(null);
   const live = useRef(true);
@@ -47,6 +59,20 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
     };
   }, [api]);
 
+  const showInviteCountdown =
+    step.at === "inviting" && step.ticket !== null && expiresAtMs !== null;
+  useEffect(() => {
+    if (!showInviteCountdown) {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (live.current) {
+        setNowMs(Date.now());
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [showInviteCountdown]);
+
   function show(next: Step) {
     if (live.current) {
       setStep(next);
@@ -60,6 +86,11 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
     const handlers = {
       onTicket: (ticket: string) => {
         if (session.current === id) {
+          if (live.current) {
+            const now = Date.now();
+            setNowMs(now);
+            setExpiresAtMs(now + INVITE_TTL_MS);
+          }
           show({ at: "inviting", ticket });
         }
       },
@@ -81,6 +112,8 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
   }
 
   async function invite() {
+    setShowCode(false);
+    setExpiresAtMs(null);
     show({ at: "inviting", ticket: null });
     const { id, handlers } = start("invite");
     try {
@@ -199,28 +232,47 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
               <div className="flex w-full">{cancelButton}</div>
             </>
           ) : (
-            <>
-              <div className="rounded-xl border border-line bg-white p-2.5">
-                <QrCode text={step.ticket} label="Invite as a QR code" />
-              </div>
-              <p className="w-full rounded-lg bg-surface-subtle px-3 py-2 font-mono text-[11.5px] break-all select-all text-ink">
-                {step.ticket}
-              </p>
-              <div className="flex w-full gap-2">
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  data-autofocus
-                  onClick={() => step.ticket !== null && onCopy(step.ticket, "Invite")}
-                >
-                  Copy invite
-                </button>
-                {cancelButton}
-              </div>
-              <p className="self-start text-[12px] text-muted" aria-live="polite">
-                Scan or paste on the other device · single use, 10 min
-              </p>
-            </>
+            (() => {
+              const remainingSecs =
+                expiresAtMs === null ? 600 : Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000));
+              const countdownTone =
+                remainingSecs === 0 ? "text-burn" : remainingSecs < 120 ? "text-pin" : "text-muted";
+              return (
+                <>
+                  <p className="w-full text-[13px] text-muted">
+                    Scan this QR code on your other device.
+                  </p>
+                  <div className="rounded-2xl border border-line bg-white p-4 shadow-xs">
+                    <QrCode text={step.ticket} label="Invite as a QR code" />
+                  </div>
+                  <p className={`text-[12px] tabular-nums ${countdownTone}`} aria-live="off">
+                    Expires in {formatInviteCountdown(remainingSecs)} · single use
+                  </p>
+                  <button
+                    type="button"
+                    className="btn btn-quiet text-[13px] text-link"
+                    aria-expanded={showCode}
+                    onClick={() => setShowCode(!showCode)}
+                  >
+                    {showCode ? "Hide invite code" : "View invite code"}
+                  </button>
+                  {showCode && (
+                    <p className="w-full rounded-xl bg-surface-subtle px-3 py-2 font-mono text-[11.5px] break-all select-all text-ink">
+                      {step.ticket}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-primary w-full"
+                    data-autofocus
+                    onClick={() => step.ticket !== null && onCopy(step.ticket, "Invite")}
+                  >
+                    Copy invite
+                  </button>
+                  <div className="flex w-full pt-0.5">{cancelButton}</div>
+                </>
+              );
+            })()
           )}
         </div>
       )}

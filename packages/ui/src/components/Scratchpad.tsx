@@ -353,7 +353,7 @@ export function Scratchpad({
           onBlur={() => void flush()}
           rows={4}
           spellCheck={false}
-          className="w-full min-h-[5.5rem] resize-y rounded-lg border border-transparent bg-surface-subtle/70 px-3 py-2 font-mono text-[13px] leading-[1.6] text-ink placeholder:text-faint transition-[background-color,border-color,box-shadow] duration-150 focus:border-link focus:bg-surface focus:shadow-[0_0_0_3px_var(--link-soft)] focus:outline-none"
+          className="w-full min-h-[5.5rem] resize-y rounded-xl border border-transparent bg-surface-subtle px-3 py-2 font-mono text-[13px] leading-[1.6] text-ink placeholder:text-faint transition-[background-color,border-color,box-shadow] duration-150 focus:border-accent focus:bg-surface focus:shadow-[0_0_0_3px_var(--link-soft)] focus:outline-none"
         />
       </div>
     </section>

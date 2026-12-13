@@ -2,32 +2,36 @@
 @source "./";
 
 /*
- * Scrip design tokens: quiet warm stone canvas, crisp elevated white surfaces,
- * restrained blue reserved strictly for links and focus rings, amber for pins,
- * and muted crimson exclusively for destructive burn actions.
+ * Scrip design tokens: pure white light canvas and adjusted-black dark canvas
+ * with Apple HIG elevated surfaces, system blue accents, and crisp contrast.
  */
 :root {
-  --canvas: #f7f7f5;
+  --canvas: #ffffff;
   --surface: #ffffff;
-  --surface-subtle: #f0f0ec;
-  --ink: #141413;
+  --surface-subtle: #f2f2f7;
+  --ink: #1d1d1f;
   --ink-inverted: #ffffff;
-  --muted: #6b6b66;
-  --faint: #73736d;
-  --line: rgba(20, 20, 19, 0.08);
-  --line-strong: rgba(20, 20, 19, 0.16);
-  --link: #2454c5;
-  --link-soft: rgba(36, 84, 197, 0.1);
-  --pin: #9a5b00;
-  --pin-soft: rgba(154, 91, 0, 0.1);
-  --burn: #c23128;
-  --burn-fill: #c23128;
-  --burn-soft: rgba(194, 49, 40, 0.09);
-  --ok: #1a7f4e;
-  --backdrop: rgba(20, 20, 19, 0.3);
-  --shadow-card: 0 1px 2px rgba(20, 20, 19, 0.04);
-  --shadow-dialog: 0 16px 40px -12px rgba(20, 20, 19, 0.18), 0 0 0 1px rgba(20, 20, 19, 0.06);
-  --shadow-toast: 0 8px 24px -6px rgba(20, 20, 19, 0.22);
+  --muted: #636366;
+  --faint: #6e6e73;
+  --line: rgba(60, 60, 67, 0.12);
+  --line-strong: rgba(60, 60, 67, 0.24);
+  --accent: #0071e3;
+  --accent-hover: #0062c4;
+  --link: #0066cc;
+  --link-soft: rgba(0, 113, 227, 0.14);
+  --pin: #b25000;
+  --pin-soft: rgba(255, 149, 0, 0.12);
+  --burn: #d70015;
+  --burn-fill: #d70015;
+  --burn-soft: rgba(255, 59, 48, 0.11);
+  --ok: #1b8a3c;
+  --toast-bg: #1d1d1f;
+  --toast-ink: #ffffff;
+  --backdrop: rgba(0, 0, 0, 0.32);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-composer: 0 2px 10px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-dialog: 0 20px 48px -12px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(60, 60, 67, 0.1);
+  --shadow-toast: 0 10px 28px -6px rgba(0, 0, 0, 0.22);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 
   /*
@@ -43,27 +47,32 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --canvas: #0e0e0d;
-    --surface: #171716;
-    --surface-subtle: #21211f;
-    --ink: #efefec;
-    --ink-inverted: #121211;
-    --muted: #969690;
-    --faint: #82827c;
-    --line: rgba(255, 255, 255, 0.08);
-    --line-strong: rgba(255, 255, 255, 0.17);
-    --link: #7aa2ff;
-    --link-soft: rgba(122, 162, 255, 0.16);
-    --pin: #e8b04b;
-    --pin-soft: rgba(232, 176, 75, 0.14);
-    --burn: #f27c72;
-    --burn-fill: #b8322a;
-    --burn-soft: rgba(242, 124, 114, 0.14);
-    --ok: #4cc98a;
-    --backdrop: rgba(0, 0, 0, 0.6);
-    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.28);
-    --shadow-dialog: 0 20px 50px -12px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.1);
-    --shadow-toast: 0 10px 28px -6px rgba(0, 0, 0, 0.55);
+    --canvas: #0b0b0d;
+    --surface: #1c1c1e;
+    --surface-subtle: #2c2c2e;
+    --ink: #f5f5f7;
+    --ink-inverted: #0b0b0d;
+    --muted: #98989d;
+    --faint: #8e8e93;
+    --line: rgba(255, 255, 255, 0.1);
+    --line-strong: rgba(255, 255, 255, 0.2);
+    --accent: #0071e3;
+    --accent-hover: #0a84ff;
+    --link: #4da3ff;
+    --link-soft: rgba(10, 132, 255, 0.2);
+    --pin: #ffb340;
+    --pin-soft: rgba(255, 159, 10, 0.16);
+    --burn: #ff6961;
+    --burn-fill: #c92a22;
+    --burn-soft: rgba(255, 69, 58, 0.16);
+    --ok: #32d74b;
+    --toast-bg: #2c2c2e;
+    --toast-ink: #f5f5f7;
+    --backdrop: rgba(0, 0, 0, 0.64);
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-composer: 0 4px 16px rgba(0, 0, 0, 0.45);
+    --shadow-dialog: 0 24px 56px -12px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.12);
+    --shadow-toast: 0 12px 32px -6px rgba(0, 0, 0, 0.62);
     color-scheme: dark;
   }
 }
@@ -78,6 +87,8 @@
   --color-faint: var(--faint);
   --color-line: var(--line);
   --color-line-strong: var(--line-strong);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
   --color-link: var(--link);
   --color-link-soft: var(--link-soft);
   --color-pin: var(--pin);
@@ -86,8 +97,10 @@
   --color-burn-fill: var(--burn-fill);
   --color-burn-soft: var(--burn-soft);
   --color-ok: var(--ok);
-  --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui,
-    sans-serif;
+  --color-toast-bg: var(--toast-bg);
+  --color-toast-ink: var(--toast-ink);
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui,
+    "Segoe UI", sans-serif;
   --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Iosevka", "Cascadia Code",
     "DejaVu Sans Mono", monospace;
 }
@@ -125,8 +138,15 @@
   .card {
     background: var(--surface);
     border: 1px solid var(--line);
-    border-radius: 12px;
+    border-radius: 16px;
     box-shadow: var(--shadow-card);
+  }
+
+  .composer-surface {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    box-shadow: var(--shadow-composer);
   }
 
   .btn {
@@ -136,7 +156,7 @@
     gap: 0.375rem;
     min-height: 2rem;
     padding: 0 0.75rem;
-    border-radius: 8px;
+    border-radius: 10px;
     border: 1px solid var(--line);
     background: var(--surface);
     color: var(--ink);
@@ -163,9 +183,9 @@
   }
 
   .btn-primary {
-    background: var(--ink);
-    border-color: var(--ink);
-    color: var(--ink-inverted);
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
   }
 
   .btn-quiet {
@@ -179,6 +199,19 @@
     width: 2rem;
     min-height: 2rem;
     padding: 0;
+    border-radius: 9999px;
+  }
+
+  .btn-send {
+    width: 2rem;
+    height: 2rem;
+    min-width: 2rem;
+    min-height: 2rem;
+    padding: 0;
+    border-radius: 9999px;
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
   }
 
   .btn-danger {
@@ -285,8 +318,14 @@
     }
 
     .btn-primary:hover:not(:disabled) {
-      border-color: var(--ink);
-      opacity: 0.88;
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
+      opacity: 1;
+    }
+
+    .btn-send:hover:not(:disabled) {
+      background: var(--accent-hover);
+      border-color: var(--accent-hover);
     }
 
     .btn-quiet:hover:not(:disabled) {
@@ -313,17 +352,19 @@
 
   @media (pointer: coarse) {
     .btn {
-      min-height: 2.5rem;
+      min-height: 2.75rem;
     }
 
-    .btn-icon {
-      min-width: 2.5rem;
-      width: 2.5rem;
-      min-height: 2.5rem;
+    .btn-icon,
+    .btn-send {
+      min-width: 2.75rem;
+      width: 2.75rem;
+      min-height: 2.75rem;
+      height: 2.75rem;
     }
 
     .btn-action {
-      min-height: 2.25rem;
+      min-height: 2.5rem;
       padding: 0 0.625rem;
     }
 
@@ -332,7 +373,7 @@
     }
 
     .field-search {
-      min-height: 2.5rem;
+      min-height: 2.75rem;
     }
   }
 

@@ -60,8 +60,16 @@ describe("PairingDialog", () => {
 
     const ticket = "scrip://pair/abc123";
     m.handlers().onTicket?.(ticket);
-    expect(await screen.findByText(ticket)).toBeInTheDocument();
-    expect(screen.getByRole("img", { name: "Invite as a QR code" })).toBeInTheDocument();
+    expect(await screen.findByRole("img", { name: "Invite as a QR code" })).toBeInTheDocument();
+    expect(screen.queryByText(ticket)).toBeNull();
+    const toggle = screen.getByRole("button", { name: "View invite code" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await user.click(toggle);
+    expect(screen.getByText(ticket)).toBeInTheDocument();
+    const hide = screen.getByRole("button", { name: "Hide invite code" });
+    expect(hide).toHaveAttribute("aria-expanded", "true");
+    await user.click(hide);
+    expect(screen.queryByText(ticket)).toBeNull();
     await user.click(screen.getByRole("button", { name: "Copy invite" }));
     expect(props.onCopy).toHaveBeenCalledWith(ticket, "Invite");
 
@@ -100,7 +108,7 @@ describe("PairingDialog", () => {
     const props = renderDialog(m.api);
     await user.click(screen.getByRole("button", { name: "Show an invite" }));
     m.handlers().onTicket?.("scrip://pair/x");
-    await screen.findByText("scrip://pair/x");
+    await screen.findByRole("img", { name: "Invite as a QR code" });
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     const session = vi.mocked(m.api.invite).mock.calls[0]?.[0];
     expect(m.api.cancelPairing).toHaveBeenCalledWith(session);

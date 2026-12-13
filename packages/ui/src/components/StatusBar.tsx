@@ -44,10 +44,10 @@ export function StatusBar({
   const dotColor = spoolError !== undefined ? "bg-pin" : "bg-ok";
 
   return (
-    <header className="sticky top-[var(--safe-top)] z-30 border-b border-line bg-canvas/90 backdrop-blur-md">
-      <div className="mx-auto flex max-w-[640px] items-center gap-2 px-4 py-2.5">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <h1 className="min-w-0 truncate text-[14px] font-semibold tracking-[-0.01em] text-ink">
+    <header className="sticky top-[var(--safe-top)] z-30 border-b border-line bg-canvas/85 backdrop-blur-xl backdrop-saturate-150">
+      <div className="mx-auto flex max-w-[640px] flex-wrap items-center gap-x-2 gap-y-2 px-4 py-2.5 sm:flex-nowrap">
+        <div className="order-1 flex min-w-0 flex-1 items-center gap-2">
+          <h1 className="min-w-0 truncate text-[15px] font-semibold tracking-[-0.02em] text-ink">
             {status?.deviceName || "Scrip"}
           </h1>
           {offline ? (
@@ -90,35 +90,35 @@ export function StatusBar({
           )}
         </div>
 
-        <div className="-mr-2 flex shrink-0 items-center gap-1">
-          <div className="relative w-24 sm:w-52">
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 16 16"
-              fill="none"
-              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint"
-            >
-              <circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.4" />
-              <path
-                d="M10.5 10.5L13.5 13.5"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinecap="round"
-              />
-            </svg>
-            <label htmlFor={searchId} className="sr-only">
-              Search clips
-            </label>
-            <input
-              id={searchId}
-              type="search"
-              className="field-search w-full rounded-lg border border-transparent bg-surface-subtle py-1.5 pr-2.5 pl-8 text-[13px] text-ink placeholder:text-faint transition-[background-color,border-color,box-shadow] duration-150 focus:border-link focus:bg-surface focus:shadow-[0_0_0_3px_var(--link-soft)] focus:outline-none"
-              placeholder="Search"
-              value={query}
-              onChange={(e) => onQuery(e.target.value)}
+        <div className="order-3 relative w-full sm:order-2 sm:w-52">
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 16 16"
+            fill="none"
+            className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-faint"
+          >
+            <circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.4" />
+            <path
+              d="M10.5 10.5L13.5 13.5"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
             />
-          </div>
+          </svg>
+          <label htmlFor={searchId} className="sr-only">
+            Search clips
+          </label>
+          <input
+            id={searchId}
+            type="search"
+            className="field-search w-full rounded-full border border-transparent bg-surface-subtle py-1.5 pr-3 pl-8 text-[13px] text-ink placeholder:text-faint transition-[background-color,border-color,box-shadow] duration-150 focus:border-accent focus:bg-surface focus:shadow-[0_0_0_3px_var(--link-soft)] focus:outline-none"
+            placeholder="Search"
+            value={query}
+            onChange={(e) => onQuery(e.target.value)}
+          />
+        </div>
 
+        <div className="order-2 -mr-2 flex shrink-0 items-center gap-1 sm:order-3">
           <button
             type="button"
             className="btn btn-quiet btn-icon shrink-0"

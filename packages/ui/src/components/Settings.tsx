@@ -66,7 +66,7 @@ export function SettingsDialog({ api, status, nowMs, onClose, onChanged }: Setti
           </p>
         )}
         {devices !== null && (
-          <ul className="divide-y divide-line rounded-lg border border-line px-3">
+          <ul className="divide-y divide-line rounded-xl border border-line bg-surface-subtle/50 px-3.5">
             {devices.map((d) => (
               <li key={d.nodeId} className="flex items-baseline gap-2 py-2 text-[13px]">
                 <span className="min-w-0 truncate text-ink">{d.name || "Unnamed device"}</span>
