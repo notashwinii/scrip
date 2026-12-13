@@ -19,6 +19,14 @@
   --burn: #b8352b;
   --burn-soft: #fbe5e2;
   --ok: #1d7f53;
+  /*
+   * Areas covered by system bars, notches and rounded corners when the window draws edge to
+   * edge (phones). Zero on the desktop, and on Android, whose shell already pads the page.
+   */
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
   color-scheme: light;
 }
 
@@ -69,6 +77,7 @@
 
   body {
     margin: 0;
+    padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
     background: var(--paper);
     color: var(--ink);
     font-family: var(--font-sans);
@@ -146,6 +155,19 @@
 
   .btn:hover {
     border-color: var(--muted);
+  }
+
+  /* Fingers need bigger targets than pointers. */
+  @media (pointer: coarse) {
+    .btn {
+      min-height: 2.5rem;
+    }
+  }
+
+  /* An overlay's padding, kept clear of system bars and notches. */
+  .safe-pad {
+    padding: calc(0.75rem + var(--safe-top)) calc(0.75rem + var(--safe-right))
+      calc(0.75rem + var(--safe-bottom)) calc(0.75rem + var(--safe-left));
   }
 
   .btn:active {

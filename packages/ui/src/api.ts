@@ -95,6 +95,11 @@ export interface PairingHandlers {
 }
 
 export interface ScripApi {
+  /**
+   * The service runs inside the app (Android) rather than as `scripd` beside it, so the window
+   * must not tell the person to start a daemon.
+   */
+  readonly embedded?: boolean;
   /** Makes sure the service answers (the desktop app may start `scripd`), then its status. */
   connect(): Promise<Status>;
   status(): Promise<Status>;

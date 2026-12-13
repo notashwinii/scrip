@@ -54,7 +54,7 @@ export function StatusBar({
   const pillClass =
     "inline-flex min-w-0 items-center gap-1.5 rounded-full border border-line bg-slip px-2.5 py-0.5 text-[12px] text-muted";
   return (
-    <header className="sticky top-0 z-30 border-b border-line bg-paper/92 backdrop-blur-md">
+    <header className="sticky top-[var(--safe-top)] z-30 border-b border-line bg-paper/92 backdrop-blur-md">
       <div className="mx-auto flex max-w-2xl flex-col gap-2 px-4 pt-3 pb-2.5">
         <div className="flex min-w-0 items-center gap-2.5">
           <h1 className="min-w-0 truncate font-mono text-[13px] font-semibold tracking-tight">

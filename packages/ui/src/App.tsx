@@ -295,11 +295,15 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
       <main className="mx-auto flex max-w-2xl flex-col gap-3 px-4 pt-3 pb-16">
         {connection.state === "connecting" && (
           <p className="py-16 text-center text-muted" aria-busy="true">
-            Connecting to scripd…
+            {api.embedded === true ? "Starting Scrip…" : "Connecting to scripd…"}
           </p>
         )}
         {connection.state === "down" && (
-          <Unreachable message={connection.message} onRetry={() => void connect()} />
+          <Unreachable
+            message={connection.message}
+            embedded={api.embedded === true}
+            onRetry={() => void connect()}
+          />
         )}
         {up && (
           <>
@@ -373,8 +377,22 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
 
 function Unreachable({
   message,
+  embedded,
   onRetry,
-}: { readonly message: string; readonly onRetry: () => void }) {
+}: { readonly message: string; readonly embedded: boolean; readonly onRetry: () => void }) {
+  if (embedded) {
+    return (
+      <section role="alert" className="slip mt-6 p-5">
+        <h2 className="mb-1.5 text-[15px] font-semibold">Scrip couldn’t open your clips</h2>
+        <p className="mb-4 rounded-md bg-paper px-3 py-2 font-mono text-[12px] break-words">
+          {message}
+        </p>
+        <button type="button" className="btn btn-primary" onClick={onRetry} data-autofocus>
+          Try again
+        </button>
+      </section>
+    );
+  }
   return (
     <section role="alert" className="slip mt-6 p-5">
       <h2 className="mb-1.5 text-[15px] font-semibold">Scrip can’t reach scripd</h2>
