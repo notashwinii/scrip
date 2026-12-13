@@ -712,7 +712,13 @@ async fn pending_envelopes_do_not_starve_newer_ones() -> Result<()> {
             .await?;
     }
     assert_eq!(spool.pow_solves(), 1, "proof of work is solved once");
-    // The real one is uploaded last, so it is the newest.
+    // The real one must be strictly the newest. The spool lists expiry in whole seconds, from
+    // the signed upload time, and the drain breaks ties by id (a hash), so an upload in the
+    // same second as the last stuck one could be ordered among them. Start the next second.
+    let last = u64::try_from(now_ms() / 1000).map_err(err)?;
+    while u64::try_from(now_ms() / 1000).map_err(err)? <= last {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let item = add(
         &a,
         NewItem::Text {

@@ -831,7 +831,8 @@ impl Spool {
                 state.forget_pending(&k);
             }
         }
-        // Oldest first: expiry is upload time plus a fixed lifetime.
+        // Oldest first: expiry is upload time plus a fixed lifetime, in whole seconds; uploads
+        // within one second tie and are ordered by id, which is arbitrary but stable.
         listed.sort_by_key(|l| (l.expires_at, l.id));
         let mut budget = MAX_DRAIN_BYTES;
         let mut opened: Vec<Opened> = Vec::new();
