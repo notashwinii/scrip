@@ -25,7 +25,7 @@ ed25519-dalek = { version = "3.0", features = ["rand_core"] }
 getrandom = "0.4"
 hex = "0.4"
 iroh = "1.7"
-iroh-blobs = "0.105"
+iroh-blobs = { version = "0.105", default-features = false, features = ["fs-store"] }
 loro = "1.20"
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
 proptest = { version = "1.12", default-features = false, features = ["std"] }

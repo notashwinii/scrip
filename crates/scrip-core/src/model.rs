@@ -267,6 +267,12 @@ pub fn validate_content(kind: ItemKind, c: &ItemContent) -> Result<(), String> {
     if c.blob.as_ref().is_some_and(|b| !is_blake3_hex(&b.hash)) {
         return Err("malformed blob hash".into());
     }
+    if c.blob
+        .as_ref()
+        .is_some_and(|b| b.size > crate::files::MAX_FILE_SIZE)
+    {
+        return Err("file exceeds the size limit".into());
+    }
     let ok = match kind {
         ItemKind::Text => {
             c.inline_text.is_some()
@@ -473,6 +479,14 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_content(ItemKind::File, &file(&"ab".repeat(32))).is_ok());
+        let huge = ItemContent {
+            blob: Some(BlobRef {
+                hash: "ab".repeat(32),
+                size: crate::files::MAX_FILE_SIZE + 1,
+            }),
+            ..Default::default()
+        };
+        assert!(validate_content(ItemKind::File, &huge).is_err());
         assert!(validate_content(ItemKind::File, &file("../../etc")).is_err());
     }
 }

@@ -17,7 +17,7 @@ use crate::db::{Db, SaveSet};
 use crate::doc::{Device, ScripDoc, is_item_id};
 use crate::error::Result;
 use crate::model::{
-    ContentRecord, DEFAULT_TTL_MS, Item, ItemContent, ItemKind, ItemMeta, ItemStatus,
+    BlobRef, ContentRecord, DEFAULT_TTL_MS, Item, ItemContent, ItemKind, ItemMeta, ItemStatus,
     MAX_CLOCK_SKEW_MS, NewItem, validate_content,
 };
 use scrip_proto::MeshSecret;
@@ -25,6 +25,8 @@ use scrip_proto::MeshSecret;
 use crate::{CoreError, url_clean};
 
 pub const DB_FILE: &str = "scrip.sqlite";
+/// Directory (inside the data directory) holding the file blob store.
+pub const BLOB_DIR: &str = "blobs";
 const NODE_SECRET_KEY: &str = "node_secret";
 const MESH_SECRET_KEY: &str = "mesh_secret";
 const PAIRED_KEY: &str = "paired";
@@ -701,6 +703,47 @@ impl Engine {
         Ok(ids)
     }
 
+    // ---- file blobs ------------------------------------------------------------------
+
+    /// Blob references of file items whose content this device retains (the same window
+    /// [`Engine::export_content`] serves: active, never purged, pinned or within expiry plus
+    /// [`GC_GRACE_MS`]), keyed by item id. These are exactly the blobs to keep and to serve;
+    /// everything else in the blob store is deleted.
+    pub fn retained_blobs(&self, now_ms: i64) -> Result<HashMap<String, BlobRef>> {
+        self.file_blobs(&self.live_items(now_ms, GC_GRACE_MS)?)
+    }
+
+    /// File items visible now whose content (and so blob reference) this device has: the blobs
+    /// it should hold. Newest first.
+    pub fn wanted_blobs(&self, now_ms: i64) -> Result<Vec<(String, BlobRef)>> {
+        let mut wanted: Vec<(String, BlobRef)> = self
+            .file_blobs(&self.live_items(now_ms, 0)?)?
+            .into_iter()
+            .collect();
+        // UUIDv7 ids sort by creation time.
+        wanted.sort_by(|a, b| b.0.cmp(&a.0));
+        Ok(wanted)
+    }
+
+    fn file_blobs(&self, items: &HashMap<String, ItemMeta>) -> Result<HashMap<String, BlobRef>> {
+        let mut out = HashMap::new();
+        for (id, meta) in items {
+            if meta.kind != ItemKind::File {
+                continue;
+            }
+            let Some(rec) = self.db.content(id)? else {
+                continue;
+            };
+            if !rec.opens(id, &meta.content_commit) {
+                continue;
+            }
+            if let Some(blob) = rec.content.blob {
+                out.insert(id.clone(), blob);
+            }
+        }
+        Ok(out)
+    }
+
     /// Destroys content that is no longer retained (unpinned and expired past the grace period,
     /// or belonging to items that left the document) and records it as purged so it is never
     /// fetched again; prunes `seen` to live items. Returns the number of records destroyed.
@@ -777,10 +820,14 @@ fn build_content(new: NewItem) -> Result<(ItemKind, ItemContent)> {
     })
 }
 
-/// Erases this device's Scrip data in `data_dir` (database, mesh secret, node identity, items),
-/// returning it to a fresh, unpaired state. The engine for that directory must be closed.
-/// Deleted content is not recoverable.
+/// Erases this device's Scrip data in `data_dir` (database, mesh secret, node identity, items,
+/// stored files), returning it to a fresh, unpaired state. The engine for that directory must
+/// be closed. Deleted content is not recoverable.
 pub fn reset_data_dir(data_dir: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(data_dir.join(BLOB_DIR)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
     for suffix in ["", "-wal", "-shm"] {
         let mut name = data_dir.join(DB_FILE).into_os_string();
         name.push(suffix);
@@ -866,6 +913,15 @@ fn check_dir_entries(fd: &rustix::fd::OwnedFd, uid: u32, only_ours: bool) -> Res
         let entry = entry.map_err(io)?;
         let name = entry.file_name();
         if name == c"." || name == c".." {
+            continue;
+        }
+        if name.to_str().is_ok_and(|n| n == BLOB_DIR) {
+            let stat = rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io)?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory || stat.st_uid != uid {
+                return Err(CoreError::Invalid(
+                    "the blob store path is not a directory of this user".into(),
+                ));
+            }
             continue;
         }
         let is_ours = name.to_str().is_ok_and(|n| ours.iter().any(|o| o == n));

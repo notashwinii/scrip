@@ -34,7 +34,11 @@
 //!
 //! `*` marks chunked frames (`more: true` until the last). Sizes are bounded by
 //! [`scrip_proto::frames`] limits and the whole exchange by [`SYNC_TIMEOUT`].
+//!
+//! File bytes travel separately, over `iroh_blobs::ALPN`, after a sync; see [`blobs`] for how
+//! that protocol is restricted to members and to files this device retains.
 
+pub mod blobs;
 mod wire;
 
 use std::future::Future;
@@ -56,9 +60,12 @@ use scrip_proto::keys::{SyncRole, random_bytes, sync_proof, verify_sync_proof};
 use scrip_proto::ticket::{PairingTicket, pairing_code};
 use scrip_proto::{MeshSecret, SCRIP_PAIR_ALPN, SCRIP_SYNC_ALPN};
 
+use crate::blobs::BlobStore;
 use crate::doc::clamp_device_name;
 use crate::engine::{Engine, now_ms};
 use crate::error::{CoreError, Result};
+use crate::files::{AUTO_FETCH_BUDGET, MAX_FILE_SIZE};
+use crate::model::Item;
 use wire::{FrameReader, FrameWriter, content_from_wire, content_to_wire};
 
 pub const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
@@ -172,6 +179,8 @@ pub struct SyncReport {
     pub content_sent: usize,
     /// Burns learned by value that the CRDT had not delivered.
     pub burns_received: usize,
+    /// File blobs downloaded after the exchange (initiator only).
+    pub blobs_received: usize,
     /// Whether both sides ended with an identical document state.
     pub state_matches: bool,
 }
@@ -182,13 +191,20 @@ type Invites = Arc<Mutex<Vec<PairingTicket>>>;
 pub struct MeshNode {
     router: Router,
     engine: SharedEngine,
+    blobs: BlobStore,
     invites: Invites,
     config: NetConfig,
     known: MemoryLookup,
 }
 
 impl MeshNode {
-    pub async fn spawn(engine: SharedEngine, mut config: NetConfig) -> Result<Self> {
+    /// Starts the node: binds the endpoint and serves pairing, sync and (gated) file blobs from
+    /// `blobs`.
+    pub async fn spawn(
+        engine: SharedEngine,
+        blobs: BlobStore,
+        mut config: NetConfig,
+    ) -> Result<Self> {
         config.device_name = clamp_device_name(&config.device_name);
         let secret = zeroize::Zeroizing::new(with_engine(&engine, Engine::node_secret).await?);
         let mut builder =
@@ -230,7 +246,7 @@ impl MeshNode {
         })
         .await?;
 
-        let router = Router::builder(endpoint)
+        let router = Router::builder(endpoint.clone())
             .accept(
                 SCRIP_SYNC_ALPN,
                 SyncHandler {
@@ -238,7 +254,14 @@ impl MeshNode {
                     node_id: *endpoint_id.as_bytes(),
                     in_flight: Arc::default(),
                     slots: Arc::new(Semaphore::new(MAX_INBOUND_SYNC)),
+                    endpoint,
+                    blobs: blobs.clone(),
+                    fetches: Arc::new(Semaphore::new(1)),
                 },
+            )
+            .accept(
+                iroh_blobs::ALPN,
+                blobs::BlobGate::new(engine.clone(), &blobs),
             )
             .accept(
                 SCRIP_PAIR_ALPN,
@@ -259,6 +282,7 @@ impl MeshNode {
         Ok(Self {
             router,
             engine,
+            blobs,
             invites,
             config,
             known,
@@ -434,8 +458,99 @@ impl MeshNode {
         }
     }
 
-    /// Runs one full sync with a mesh member.
+    /// Runs one full sync with a mesh member, then applies burned files to the blob store and
+    /// downloads missing file blobs from it (up to [`AUTO_FETCH_BUDGET`]; a failed download
+    /// does not fail the sync, it is retried next time or on demand).
     pub async fn sync_with(&self, addr: EndpointAddr) -> Result<SyncReport> {
+        let mut report = self.exchange(addr.clone()).await?;
+        if let Err(e) = blobs::reconcile(&self.engine, &self.blobs).await {
+            tracing::warn!(error = %e, "updating the file store failed");
+        }
+        let endpoint = self.router.endpoint();
+        match blobs::fetch_missing(
+            endpoint,
+            &self.engine,
+            &self.blobs,
+            addr,
+            AUTO_FETCH_BUDGET,
+            None,
+        )
+        .await
+        {
+            Ok(n) => report.blobs_received = n,
+            Err(e) => tracing::debug!(error = %e, "fetching files after sync failed"),
+        }
+        Ok(report)
+    }
+
+    /// This node's blob store.
+    pub fn blobs(&self) -> &BlobStore {
+        &self.blobs
+    }
+
+    /// Adds a file item from `data`, named `name` (sanitized; never treated as a path).
+    pub async fn add_file<S>(&self, name: &str, data: S) -> Result<Item>
+    where
+        S: futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
+    {
+        blobs::add_file(&self.engine, &self.blobs, name, data).await
+    }
+
+    /// Makes stored file bytes match the items this device retains: bytes of burned or expired
+    /// items are dropped (and deleted from disk within [`crate::blobs::BLOB_GC_INTERVAL`]).
+    pub async fn reconcile_blobs(&self) -> Result<usize> {
+        blobs::reconcile(&self.engine, &self.blobs).await
+    }
+
+    /// Makes sure the bytes of file item `item_id` are here, downloading them (up to
+    /// [`MAX_FILE_SIZE`]) from the first reachable member that serves them.
+    pub async fn fetch_file(&self, item_id: &str) -> Result<()> {
+        let own = hex::encode(self.id().as_bytes());
+        let id = item_id.to_owned();
+        let (blob, peers) = with_engine(&self.engine, move |e| {
+            let blob = e
+                .wanted_blobs(now_ms())?
+                .into_iter()
+                .find(|(i, _)| *i == id)
+                .map(|(_, b)| b);
+            let peers: Vec<String> = e.devices().into_iter().map(|d| d.node_id).collect();
+            Ok((blob, peers))
+        })
+        .await?;
+        let blob = blob.ok_or_else(|| {
+            CoreError::Invalid("this file's details have not arrived yet; run `scrip sync`".into())
+        })?;
+        if self.blobs.has(&blob).await? {
+            return Ok(());
+        }
+        let mut last = None;
+        for peer in peers.into_iter().filter(|p| *p != own) {
+            let Ok(addr) = endpoint_addr(&peer) else {
+                continue;
+            };
+            let fetched = blobs::fetch_missing(
+                self.router.endpoint(),
+                &self.engine,
+                &self.blobs,
+                addr,
+                MAX_FILE_SIZE,
+                Some(item_id),
+            )
+            .await;
+            match fetched {
+                Ok(_) if self.blobs.has(&blob).await? => return Ok(()),
+                Ok(_) => {}
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(CoreError::Net(match last {
+            Some(e) => format!("no device could send this file ({e})"),
+            None => "no other device could send this file".into(),
+        }))
+    }
+
+    /// Runs the sync exchange itself (no file transfer).
+    async fn exchange(&self, addr: EndpointAddr) -> Result<SyncReport> {
         let peer = hex::encode(addr.id.as_bytes());
         let peer_id = *addr.id.as_bytes();
         let member = with_engine(&self.engine, {
@@ -479,11 +594,7 @@ impl MeshNode {
     /// come from the invite it was paired through, the connections it made, or (online) its
     /// published address record.
     pub async fn sync_device(&self, node_id: &str) -> Result<SyncReport> {
-        let mut bytes = [0u8; 32];
-        hex::decode_to_slice(node_id, &mut bytes)
-            .map_err(|_| CoreError::Invalid("node id must be 64 hex characters".into()))?;
-        let id = iroh::PublicKey::from_bytes(&bytes).map_err(net)?;
-        self.sync_with(EndpointAddr::new(id)).await
+        self.sync_with(endpoint_addr(node_id)?).await
     }
 
     /// Syncs with every other member at once. Returns each member's node id with its outcome;
@@ -502,8 +613,19 @@ impl MeshNode {
     }
 
     pub async fn shutdown(self) -> Result<()> {
-        self.router.shutdown().await.map_err(net)
+        self.router.shutdown().await.map_err(net)?;
+        self.blobs.shutdown().await
     }
+}
+
+/// A dialable address for the member whose hex node id is `node_id` (addresses come from
+/// address lookup).
+fn endpoint_addr(node_id: &str) -> Result<EndpointAddr> {
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(node_id, &mut bytes)
+        .map_err(|_| CoreError::Invalid("node id must be 64 hex characters".into()))?;
+    let id = iroh::PublicKey::from_bytes(&bytes).map_err(net)?;
+    Ok(EndpointAddr::new(id))
 }
 
 /// The endpoint ids of a sync's two sides, which every membership proof is bound to.
@@ -762,6 +884,39 @@ struct SyncHandler {
     /// Remotes with an inbound sync in progress (one at a time per remote).
     in_flight: Arc<Mutex<std::collections::HashSet<EndpointId>>>,
     slots: Arc<Semaphore>,
+    /// For dialling the peer back to fetch file blobs after its sync.
+    endpoint: Endpoint,
+    blobs: BlobStore,
+    /// One background fetch at a time; others are skipped (the next sync catches up).
+    fetches: Arc<Semaphore>,
+}
+
+impl SyncHandler {
+    /// After an inbound sync: applies burned files to the blob store, then (in the background)
+    /// downloads missing file blobs from the peer that just synced.
+    async fn after_sync(&self, peer: EndpointId) {
+        if let Err(e) = blobs::reconcile(&self.engine, &self.blobs).await {
+            tracing::warn!(error = %e, "updating the file store failed");
+        }
+        let Ok(permit) = self.fetches.clone().try_acquire_owned() else {
+            return;
+        };
+        let (endpoint, engine, store) = (
+            self.endpoint.clone(),
+            self.engine.clone(),
+            self.blobs.clone(),
+        );
+        tokio::spawn(async move {
+            let _permit = permit;
+            let addr = EndpointAddr::new(peer);
+            if let Err(e) =
+                blobs::fetch_missing(&endpoint, &engine, &store, addr, AUTO_FETCH_BUDGET, None)
+                    .await
+            {
+                tracing::debug!(error = %e, "fetching files after an inbound sync failed");
+            }
+        });
+    }
 }
 
 impl ProtocolHandler for SyncHandler {
@@ -811,6 +966,7 @@ impl ProtocolHandler for SyncHandler {
             Ok(_) => {
                 // Let the peer read our last frame, but never wait on it forever.
                 let _ = tokio::time::timeout(CLOSE_GRACE, connection.closed()).await;
+                self.after_sync(connection.remote_id()).await;
                 Ok(())
             }
             Err(e) => {

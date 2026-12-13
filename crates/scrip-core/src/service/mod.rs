@@ -4,6 +4,12 @@
 //! owns the one [`Service`] for a data directory and serves it to the `scrip` CLI over a local
 //! Unix socket ([`ipc`]), so a single process ever touches the database.
 //!
+//! File items carry their bytes as a stream, not inside a [`Request`]: in process, call
+//! [`Service::add_file`], [`Service::open_file`] or [`Service::save_file`]; over the socket,
+//! [`Request::AddFile`] and [`Request::ReadFile`] are followed (or answered) by the raw bytes
+//! (see [`ipc`]). Neither side ever hands the daemon a path to open or write, so the daemon
+//! never touches the person's files directly.
+//!
 //! Pairing needs a person: [`Prompter`] carries the invite text out to them and asks them to
 //! confirm the six-digit code. An inviting device approves joiners only while an
 //! [`Request::Invite`] is running, so a leaked invite is useless once nobody is waiting on it.
@@ -20,9 +26,15 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::engine::{DB_FILE, Engine, now_ms};
+use bytes::Bytes;
+use futures_util::Stream;
+use iroh_blobs::api::blobs::BlobReader;
+
+use crate::blobs::BlobStore;
+use crate::engine::{BLOB_DIR, DB_FILE, Engine, now_ms};
 use crate::error::{CoreError, Result};
-use crate::model::{Item, NewItem};
+use crate::files::OutputFile;
+use crate::model::{BlobRef, Item, ItemKind, NewItem};
 use crate::net::{Confirm, MeshNode, NetConfig, PairingPrompt, SharedEngine, with_engine};
 use scrip_proto::ticket::{PairingTicket, TICKET_TTL_SECS};
 
@@ -61,6 +73,13 @@ pub enum Request {
     Invite,
     /// Joins the mesh behind an invite (after the person confirms the code).
     Join { ticket: String },
+    /// Adds a file item named `name` (sanitized, never a path). Over the socket the file's
+    /// bytes follow the request line; in process use [`Service::add_file`].
+    AddFile { name: String },
+    /// A file item's bytes, by full id or unique suffix, fetched from another device first if
+    /// they are not here. Over the socket the bytes precede the reply; in process use
+    /// [`Service::open_file`].
+    ReadFile { id: String },
 }
 
 /// What a [`Request`] returns.
@@ -261,6 +280,7 @@ impl Service {
         let engine = tokio::task::spawn_blocking(move || Engine::open(&dir, name))
             .await
             .map_err(|e| CoreError::Invalid(e.to_string()))??;
+        let blobs = BlobStore::open(&config.data_dir.join(BLOB_DIR)).await?;
         let engine: SharedEngine = Arc::new(Mutex::new(engine));
         let approver = Arc::new(Approver::default());
         let approve_joiner: Confirm = {
@@ -277,6 +297,7 @@ impl Service {
         };
         let node = MeshNode::spawn(
             engine.clone(),
+            blobs,
             NetConfig {
                 device_name: config.device_name,
                 offline: config.offline,
@@ -285,6 +306,8 @@ impl Service {
             },
         )
         .await?;
+        // Catch up on anything a crash left between deleting content and dropping its bytes.
+        node.reconcile_blobs().await?;
         Ok(Self {
             engine,
             node,
@@ -334,6 +357,10 @@ impl Service {
             Request::Burn { id } => {
                 let id = self.resolve(&id).await?;
                 with_engine(&self.engine, move |e| e.burn(&id)).await?;
+                // The item is burned either way; a failure here is retried by `maintain`.
+                if let Err(e) = self.node.reconcile_blobs().await {
+                    tracing::warn!(error = %e, "dropping a burned file's bytes failed");
+                }
                 self.changed.notify_one();
                 Ok(Response::Done)
             }
@@ -360,7 +387,82 @@ impl Service {
             }),
             Request::Invite => self.invite(prompter).await,
             Request::Join { ticket } => self.join(&ticket, prompter).await,
+            Request::AddFile { .. } | Request::ReadFile { .. } => Err(CoreError::Invalid(
+                "file requests carry their bytes as a stream; use add_file or open_file".into(),
+            )),
         }
+    }
+
+    /// Adds a file item named `name` (sanitized; its MIME type is guessed from the extension)
+    /// with the bytes `data` yields, streamed into the blob store (at most
+    /// [`crate::files::MAX_FILE_SIZE`]). An error from `data` aborts the import.
+    pub async fn add_file<S>(&self, name: &str, data: S) -> Result<Item>
+    where
+        S: Stream<Item = std::io::Result<Bytes>> + Send + 'static,
+    {
+        let item = self.node.add_file(name, data).await?;
+        self.changed.notify_one();
+        Ok(item)
+    }
+
+    /// A file item (by full id or unique suffix) and a reader for its bytes, downloading them
+    /// from another device first if they are not here yet.
+    pub async fn open_file(&self, reference: &str) -> Result<(Item, BlobRef, BlobReader)> {
+        let id = self.resolve(reference).await?;
+        let item = with_engine(&self.engine, {
+            let id = id.clone();
+            move |e| e.item(&id)
+        })
+        .await?;
+        if item.kind != ItemKind::File {
+            return Err(CoreError::Invalid(format!(
+                "this is a {} item, not a file",
+                item.kind.as_str()
+            )));
+        }
+        let blob = item
+            .content
+            .as_ref()
+            .and_then(|c| c.blob.clone())
+            .ok_or_else(|| {
+                CoreError::Invalid(
+                    "this file's details have not arrived yet; run `scrip sync`".into(),
+                )
+            })?;
+        if !self.node.blobs().has(&blob).await? {
+            self.node.fetch_file(&id).await?;
+        }
+        let reader = self.node.blobs().reader(&blob).await?;
+        Ok((item, blob, reader))
+    }
+
+    /// Saves a file item into `dir` under its (sanitized) name; an existing file is replaced
+    /// only with `overwrite`. Returns the path written.
+    pub async fn save_file(&self, reference: &str, dir: &Path, overwrite: bool) -> Result<PathBuf> {
+        let (item, blob, mut reader) = self.open_file(reference).await?;
+        let name = item
+            .content
+            .and_then(|c| c.title)
+            .unwrap_or_else(|| "file".into());
+        let mut output = OutputFile::create(dir, &name)?;
+        let mut out = tokio::fs::File::from_std(output.file()?.try_clone()?);
+        let copied = tokio::io::copy(&mut reader, &mut out).await?;
+        if copied != blob.size {
+            return Err(CoreError::Blob("the stored file is incomplete".into()));
+        }
+        tokio::io::AsyncWriteExt::flush(&mut out).await?;
+        drop(out);
+        tokio::task::spawn_blocking(move || output.commit(overwrite))
+            .await
+            .map_err(|e| CoreError::Invalid(e.to_string()))?
+    }
+
+    /// Periodic housekeeping: destroys content past its retention (see
+    /// [`Engine::collect_garbage`]) and drops the bytes of files no longer retained.
+    pub async fn maintain(&self) -> Result<()> {
+        with_engine(&self.engine, |e| e.collect_garbage(now_ms())).await?;
+        self.node.reconcile_blobs().await?;
+        Ok(())
     }
 
     /// Syncs with every other device; each outcome says whether that device was reached.
@@ -383,7 +485,7 @@ impl Service {
                         node_id,
                         name,
                         error: None,
-                        received: r.content_received + r.burns_received,
+                        received: r.content_received + r.burns_received + r.blobs_received,
                         sent: r.content_sent,
                     },
                     Err(e) => SyncOutcome {
@@ -655,6 +757,10 @@ mod tests {
             Request::Join {
                 ticket: "scrip://pair/x".into(),
             },
+            Request::AddFile {
+                name: "photo.jpg".into(),
+            },
+            Request::ReadFile { id: "abcd".into() },
         ];
         for r in requests {
             let json = serde_json::to_string(&r).map_err(|e| CoreError::Invalid(e.to_string()))?;

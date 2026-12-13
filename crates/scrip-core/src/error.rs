@@ -20,6 +20,8 @@ pub enum CoreError {
     Proto(#[from] scrip_proto::ProtoError),
     #[error("network error: {0}")]
     Net(String),
+    #[error("blob store error: {0}")]
+    Blob(String),
     #[error("peer {0} is not a member of this mesh")]
     NotAMember(String),
 }

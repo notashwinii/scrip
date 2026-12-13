@@ -2,25 +2,37 @@
 //!
 //! ```text
 //! client → server  Request                       (one line)
+//! client → server  Body                          (AddFile only)
 //! server → client  Ticket | Prompt …             (pairing only; each Prompt is answered)
 //! client → server  Answer                        (one line per Prompt)
+//! server → client  File, then exactly `size` raw bytes   (ReadFile only)
 //! server → client  Reply                         (one line, then the server closes)
 //! ```
+//!
+//! A `Body` is a sequence of frames, each a big-endian `u32` length then that many bytes (at
+//! most [`MAX_BODY_FRAME`]), ended by a zero-length frame. The terminator makes truncation
+//! detectable: a client that dies mid-file leaves no item behind. Files therefore stream through
+//! the socket in both directions and are never held in memory whole, and the daemon never opens
+//! or writes a path chosen by the client.
 //!
 //! The socket file is 0600 and every connection's peer credentials must name this user, so
 //! only the person who started the daemon can drive it. Lines are capped at [`MAX_LINE`].
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
+use tokio::io::{
+    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader,
+};
 use tokio::net::{UnixListener, UnixStream};
 
 use super::{Prompter, Request, Response, Service};
 use crate::error::{CoreError, Result};
+use crate::model::Item;
 use crate::net::{APPROVAL_TIMEOUT, PairingPrompt};
 
 /// Longest line the server accepts: the largest request (a full scratchpad) even when JSON
@@ -33,6 +45,12 @@ const MAX_CLIENTS: usize = 64;
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Longest reply line the client accepts (a feed page holds many clips, JSON-escaped).
 pub const MAX_REPLY: usize = 256 * 1024 * 1024;
+/// Largest frame of a request body.
+pub const MAX_BODY_FRAME: usize = 1024 * 1024;
+/// Bytes the client puts in each body frame.
+const BODY_CHUNK: usize = 256 * 1024;
+/// A client streaming a body may pause this long between frames.
+const BODY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Messages from the server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +64,8 @@ pub enum ServerMessage {
         peer_name: String,
         code: String,
     },
+    /// A file's bytes follow this line: exactly `size` of them.
+    File { item: Box<Item>, size: u64 },
     /// The request's outcome; the last message.
     Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,6 +176,8 @@ async fn handle_connection(service: &Service, stream: UnixStream) -> Result<()> 
         return Ok(());
     };
     let outcome = match serde_json::from_str::<Request>(&line) {
+        Ok(Request::AddFile { name }) => receive_file(service, &name, &mut reader).await,
+        Ok(Request::ReadFile { id }) => send_file_bytes(service, &id, &mut write).await?,
         Ok(request) => {
             let mut prompter = SocketPrompter {
                 reader: &mut reader,
@@ -178,6 +200,92 @@ async fn handle_connection(service: &Service, stream: UnixStream) -> Result<()> 
     write.write_all(&encode_line(&reply)?).await?;
     write.shutdown().await?;
     Ok(())
+}
+
+/// Streams a request body into a new file item.
+async fn receive_file<R: AsyncRead + Unpin>(
+    service: &Service,
+    name: &str,
+    reader: &mut R,
+) -> Result<Response> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
+    let body = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|chunk| (chunk, rx))
+    });
+    let (_, added) = tokio::join!(pump_body(reader, tx), service.add_file(name, body));
+    Ok(Response::Item { item: added? })
+}
+
+/// Forwards body frames into `tx` until the terminator, an error (forwarded, ending the import),
+/// or the receiver going away.
+async fn pump_body<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    tx: tokio::sync::mpsc::Sender<std::io::Result<Bytes>>,
+) {
+    loop {
+        let chunk = match tokio::time::timeout(BODY_IDLE_TIMEOUT, read_frame(reader)).await {
+            Ok(Ok(None)) => return,
+            Ok(Ok(Some(bytes))) => Ok(bytes),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the client stopped sending the file",
+            )),
+        };
+        let failed = chunk.is_err();
+        if tx.send(chunk).await.is_err() || failed {
+            return;
+        }
+    }
+}
+
+/// One body frame; `None` for the terminator.
+async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> std::io::Result<Option<Bytes>> {
+    let mut len = [0u8; 4];
+    reader.read_exact(&mut len).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            std::io::Error::new(e.kind(), "the file ended early")
+        } else {
+            e
+        }
+    })?;
+    let len = usize::try_from(u32::from_be_bytes(len)).unwrap_or(usize::MAX);
+    if len == 0 {
+        return Ok(None);
+    }
+    if len > MAX_BODY_FRAME {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "body frame too large",
+        ));
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf).await?;
+    Ok(Some(Bytes::from(buf)))
+}
+
+/// Sends a file's bytes ahead of the reply. The outer error means the connection is unusable
+/// (it is then dropped, and the client sees a short file); the inner one is the request's
+/// outcome.
+async fn send_file_bytes(
+    service: &Service,
+    id: &str,
+    write: &mut tokio::net::unix::OwnedWriteHalf,
+) -> Result<Result<Response>> {
+    let (item, blob, reader) = match service.open_file(id).await {
+        Ok(opened) => opened,
+        Err(e) => return Ok(Err(e)),
+    };
+    let header = ServerMessage::File {
+        item: Box::new(item.clone()),
+        size: blob.size,
+    };
+    write.write_all(&encode_line(&header)?).await?;
+    let sent = tokio::io::copy(&mut reader.take(blob.size), write).await?;
+    if sent != blob.size {
+        return Err(CoreError::Blob("the stored file is incomplete".into()));
+    }
+    Ok(Ok(Response::Item { item }))
 }
 
 struct SocketPrompter<'a, R> {
@@ -246,8 +354,24 @@ pub trait ClientPrompts {
     fn confirm(&mut self, peer_id: &str, peer_name: &str, code: &str) -> bool;
 }
 
-/// Sends one request over a blocking connection and returns its response.
-pub fn call(socket: &Path, request: &Request, prompts: &mut dyn ClientPrompts) -> Result<Response> {
+/// Where the client writes a file's bytes as they arrive.
+pub trait FileSink {
+    /// Called once the daemon has the file ready: `size` bytes of `item` follow.
+    fn begin(&mut self, item: &Item, size: u64) -> Result<&mut dyn Write>;
+}
+
+/// Prompts for requests that never pair: show nothing, approve nothing.
+struct NoClientPrompts;
+
+impl ClientPrompts for NoClientPrompts {
+    fn ticket(&mut self, _ticket: &str) {}
+
+    fn confirm(&mut self, _peer_id: &str, _peer_name: &str, _code: &str) -> bool {
+        false
+    }
+}
+
+fn connect(socket: &Path) -> Result<std::os::unix::net::UnixStream> {
     let stream = std::os::unix::net::UnixStream::connect(socket).map_err(|e| {
         CoreError::Invalid(format!(
             "cannot reach scripd at {} ({e}); is it running?",
@@ -255,13 +379,82 @@ pub fn call(socket: &Path, request: &Request, prompts: &mut dyn ClientPrompts) -
         ))
     })?;
     check_server_owner(&stream)?;
+    Ok(stream)
+}
+
+/// Sends one request over a blocking connection and returns its response.
+pub fn call(socket: &Path, request: &Request, prompts: &mut dyn ClientPrompts) -> Result<Response> {
+    let stream = connect(socket)?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
     writer.write_all(&encode_line(request)?)?;
+    read_replies(&mut reader, &mut writer, prompts, None)
+}
+
+/// Adds a file item named `name` whose bytes are read from `source` and streamed to the daemon.
+pub fn send_file(socket: &Path, name: &str, source: &mut dyn Read) -> Result<Response> {
+    let stream = connect(socket)?;
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+    let request = Request::AddFile {
+        name: name.to_owned(),
+    };
+    writer.write_all(&encode_line(&request)?)?;
+    let sent = write_body(&mut writer, source);
+    // The daemon may have refused early (e.g. a file over the limit): its reply says why.
+    let reply = read_replies(&mut reader, &mut writer, &mut NoClientPrompts, None);
+    match (sent, reply) {
+        (_, Err(CoreError::Invalid(msg))) if msg != "scripd closed the connection" => {
+            Err(CoreError::Invalid(msg))
+        }
+        (Err(e), _) => Err(e),
+        (Ok(()), reply) => reply,
+    }
+}
+
+/// Writes `source` as body frames, then the terminator.
+fn write_body(writer: &mut impl Write, source: &mut dyn Read) -> Result<()> {
+    let mut buf = vec![0u8; BODY_CHUNK];
+    loop {
+        let n = match source.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let len = u32::try_from(n).map_err(|_| CoreError::Invalid("chunk too large".into()))?;
+        writer.write_all(&len.to_be_bytes())?;
+        writer.write_all(&buf[..n])?;
+    }
+    writer.write_all(&0u32.to_be_bytes())?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Reads a file item's bytes into the writer `sink` provides (the daemon fetches them from
+/// another device first if needed). Fails if fewer bytes arrive than announced.
+pub fn read_file(socket: &Path, id: &str, sink: &mut dyn FileSink) -> Result<Item> {
+    let stream = connect(socket)?;
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+    let request = Request::ReadFile { id: id.to_owned() };
+    writer.write_all(&encode_line(&request)?)?;
+    match read_replies(&mut reader, &mut writer, &mut NoClientPrompts, Some(sink))? {
+        Response::Item { item } => Ok(item),
+        _ => Err(CoreError::Invalid("unexpected reply from scripd".into())),
+    }
+}
+
+fn read_replies(
+    reader: &mut BufReader<std::os::unix::net::UnixStream>,
+    writer: &mut std::os::unix::net::UnixStream,
+    prompts: &mut dyn ClientPrompts,
+    mut sink: Option<&mut dyn FileSink>,
+) -> Result<Response> {
     loop {
         let mut line = String::new();
         let limit = u64::try_from(MAX_REPLY + 1).unwrap_or(u64::MAX);
-        let n = std::io::Read::take(&mut reader, limit).read_line(&mut line)?;
+        let n = std::io::Read::take(&mut *reader, limit).read_line(&mut line)?;
         if n == 0 {
             return Err(CoreError::Invalid("scripd closed the connection".into()));
         }
@@ -277,6 +470,19 @@ pub fn call(socket: &Path, request: &Request, prompts: &mut dyn ClientPrompts) -
             } => {
                 let approve = prompts.confirm(&peer_id, &peer_name, &code);
                 writer.write_all(&encode_line(&Answer { approve })?)?;
+            }
+            ServerMessage::File { item, size } => {
+                let sink = sink
+                    .take()
+                    .ok_or_else(|| CoreError::Invalid("unexpected file from scripd".into()))?;
+                let out = sink.begin(&item, size)?;
+                let copied = std::io::copy(&mut Read::take(&mut *reader, size), out)?;
+                out.flush()?;
+                if copied != size {
+                    return Err(CoreError::Invalid(
+                        "scripd stopped sending the file part way".into(),
+                    ));
+                }
             }
             ServerMessage::Reply { ok: Some(r), .. } => return Ok(r),
             ServerMessage::Reply { error, .. } => {
@@ -332,6 +538,36 @@ mod tests {
         assert!(read_line(&mut huge).await.is_err());
         let mut cut = AsyncBufReader::new(&b"{\"op\""[..]);
         assert!(read_line(&mut cut).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bodies_round_trip_and_truncation_is_detected() -> Result<()> {
+        let data: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect();
+        let mut wire = Vec::new();
+        write_body(&mut wire, &mut &data[..])?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+        pump_body(&mut &wire[..], tx).await;
+        let mut back = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            back.extend_from_slice(&chunk?);
+        }
+        assert_eq!(back, data);
+
+        // Cut before the terminator: the receiver gets an error, not a short file.
+        let cut = &wire[..wire.len() - 4];
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+        pump_body(&mut &cut[..], tx).await;
+        let mut saw_error = false;
+        while let Some(chunk) = rx.recv().await {
+            saw_error |= chunk.is_err();
+        }
+        assert!(saw_error);
+
+        // An oversized frame is refused before allocating it.
+        let mut hostile = u32::MAX.to_be_bytes().to_vec();
+        hostile.extend_from_slice(b"xx");
+        assert!(read_frame(&mut &hostile[..]).await.is_err());
         Ok(())
     }
 

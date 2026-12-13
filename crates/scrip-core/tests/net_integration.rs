@@ -1,6 +1,9 @@
 //! Real iroh endpoints on loopback (relays disabled): pairing, sync, membership, burns.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use scrip_core::blobs::BlobStore;
 
 use scrip_core::net::{
     Confirm, MeshNode, NetConfig, PairingPrompt, SharedEngine, approve_all, with_engine,
@@ -25,7 +28,8 @@ async fn peer(name: &str) -> Result<Peer> {
             .parse()
             .map_err(|e| CoreError::Invalid(format!("{e}")))?,
     };
-    let node = MeshNode::spawn(engine.clone(), config).await?;
+    let blobs = BlobStore::open_with(&dir.path().join("blobs"), Duration::from_millis(200)).await?;
+    let node = MeshNode::spawn(engine.clone(), blobs, config).await?;
     Ok(Peer {
         node,
         engine,
@@ -284,7 +288,8 @@ async fn peer_with(name: &str, approve: Confirm) -> Result<Peer> {
             .parse()
             .map_err(|e| CoreError::Invalid(format!("{e}")))?,
     };
-    let node = MeshNode::spawn(engine.clone(), config).await?;
+    let blobs = BlobStore::open_with(&dir.path().join("blobs"), Duration::from_millis(200)).await?;
+    let node = MeshNode::spawn(engine.clone(), blobs, config).await?;
     Ok(Peer {
         node,
         engine,
