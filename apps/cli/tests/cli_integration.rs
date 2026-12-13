@@ -132,7 +132,7 @@ fn spool_server() -> Result<SpoolServer, Box<dyn std::error::Error>> {
 fn scrip_cmd(d: &Daemon, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_scrip"));
     cmd.arg("--socket").arg(&d.socket).args(args);
-    cmd.env_remove("SCRIP_SOCKET");
+    cmd.env_remove("SCRIP_SOCKET").env_remove("SCRIP_GUEST_WEB");
     cmd
 }
 
@@ -553,5 +553,153 @@ fn a_clip_reaches_a_sleeping_device_through_the_spool() -> TestResult {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(scrip(&phone, &["paste"])?, "written while the phone slept");
+    Ok(())
+}
+
+/// `scrip guest` makes a room on the spool; a guest (the same client code a browser guest
+/// mirrors) reads it and replies; `scrip guest pull` imports the replies as clips credited to the
+/// room; `scrip guest close` deletes everything from the spool.
+#[test]
+fn a_guest_room_round_trip_through_the_cli() -> TestResult {
+    use scrip_core::guest::{GuestRoom, RoomEntry};
+    use scrip_proto::guest::{CardBody, GuestCard};
+
+    let spool = spool_server()?;
+    let laptop = daemon("laptop")?;
+    let dir = tempfile::tempdir()?;
+    let photo = dir.path().join("photo.bin");
+    std::fs::write(&photo, binary_sample(100_000))?;
+    let photo_arg = photo.to_str().ok_or("path")?;
+
+    // Refused before anything is created.
+    for bad in [
+        vec!["guest", "--spool", &spool.url, "--ttl", "25h", "-t", "x"],
+        vec![
+            "guest",
+            "--spool",
+            &spool.url,
+            "--web",
+            "http://evil.example/",
+            "-t",
+            "x",
+        ],
+        vec!["guest", "--spool", &spool.url, "/no/such/file"],
+    ] {
+        assert!(
+            !scrip_with_input(&laptop, &bad, "")?.status.success(),
+            "{bad:?}"
+        );
+    }
+    assert!(
+        scrip_json(&laptop, &["guest", "list"])?["rooms"]
+            .as_array()
+            .ok_or("rooms")?
+            .is_empty()
+    );
+
+    let made = scrip_json(
+        &laptop,
+        &[
+            "guest",
+            "--spool",
+            &spool.url,
+            "--web",
+            "https://guest.example/",
+            "--ttl",
+            "30m",
+            "-t",
+            "hi there",
+            photo_arg,
+        ],
+    )?;
+    let room = made["room"]["room"].as_str().ok_or("room ref")?.to_owned();
+    let url = made["room"]["url"].as_str().ok_or("url")?.to_owned();
+    assert_eq!(made["room"]["sent"], 2);
+    assert!(url.starts_with("https://guest.example/#k="), "{url}");
+
+    // Plain output: just the link on stdout (no QR code into a pipe), default guest page.
+    let plain = scrip(
+        &laptop,
+        &["guest", "--spool", &spool.url, "-t", "second room"],
+    )?;
+    assert!(
+        plain
+            .trim()
+            .starts_with(scrip_core::guest::DEFAULT_GUEST_WEB),
+        "{plain}"
+    );
+    assert!(!plain.contains('\u{2580}'));
+    assert_eq!(plain.lines().count(), 1);
+
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(async {
+        let guest = GuestRoom::from_link(&url)?;
+        let mut bodies = Vec::new();
+        for listed in guest.list().await? {
+            if let Some(RoomEntry::Card(card)) = guest.read(&listed).await? {
+                bodies.push(card.body);
+            }
+        }
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies.contains(&CardBody::Text("hi there".into())));
+        assert!(bodies.contains(&CardBody::File {
+            name: "photo.bin".into(),
+            mime: String::new(),
+            bytes: binary_sample(100_000),
+        }));
+        guest
+            .post(&GuestCard::text("reply from the guest", 1))
+            .await?;
+        guest
+            .post(&GuestCard {
+                created_ms: 2,
+                body: CardBody::File {
+                    name: "CON.txt".into(),
+                    mime: "text/plain".into(),
+                    bytes: b"guest file".to_vec(),
+                },
+            })
+            .await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+
+    let pulled = scrip(&laptop, &["guest", "pull", &room])?;
+    let from = format!("(from guest room {room})");
+    assert_eq!(
+        pulled.lines().filter(|l| l.contains(&from)).count(),
+        2,
+        "{pulled}"
+    );
+    assert!(pulled.contains("reply from the guest"));
+    assert!(pulled.contains("_CON.txt"));
+    let list = scrip_json(&laptop, &["list"])?;
+    assert!(texts(&list).contains(&"reply from the guest".to_owned()));
+    // Nothing new the second time.
+    let again = scrip_json(&laptop, &["guest", "pull"])?;
+    assert!(
+        again["report"]["imported"]
+            .as_array()
+            .ok_or("imported")?
+            .is_empty()
+    );
+    // The imported file is an ordinary clip: grab it.
+    scrip(&laptop, &["grab", "-o", dir.path().to_str().ok_or("dir")?])?;
+    assert_eq!(std::fs::read(dir.path().join("_CON.txt"))?, b"guest file");
+
+    let rooms = scrip(&laptop, &["guest", "list"])?;
+    assert_eq!(rooms.lines().count(), 2, "{rooms}");
+    assert!(rooms.contains(&room));
+    let closed = scrip(&laptop, &["guest", "close", &room])?;
+    assert!(closed.contains("deleted 4 item(s)"), "{closed}");
+    runtime.block_on(async {
+        assert!(GuestRoom::from_link(&url)?.list().await?.is_empty());
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    assert_eq!(scrip(&laptop, &["guest", "list"])?.lines().count(), 1);
+    assert!(
+        !scrip_with_input(&laptop, &["guest", "pull", &room], "")?
+            .status
+            .success()
+    );
     Ok(())
 }

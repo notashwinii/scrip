@@ -222,6 +222,44 @@ pub fn spool_line(outcome: &SpoolOutcome) -> String {
     line
 }
 
+/// Time left until `expires_at` (unix seconds) from `now`: `52m`, `3h 05m`, or `expired`.
+pub fn remaining(now: u64, expires_at: u64) -> String {
+    let secs = expires_at.saturating_sub(now);
+    match secs {
+        0 => "expired".to_owned(),
+        1..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        _ => format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60),
+    }
+}
+
+/// Modules of quiet zone around a terminal QR code.
+const QR_QUIET: i32 = 2;
+
+/// `text` as a QR code for a terminal: two module rows per line, drawn with upper half blocks
+/// whose foreground is the top module and background the bottom one, in explicit black and
+/// white so it scans whatever the terminal's colours.
+pub fn qr_lines(text: &str) -> Result<Vec<String>, String> {
+    use qrcodegen::{QrCode, QrCodeEcc};
+    let qr = QrCode::encode_text(text, QrCodeEcc::Low).map_err(|e| e.to_string())?;
+    let size = qr.size();
+    let dark = |x: i32, y: i32| qr.get_module(x, y);
+    let mut lines = Vec::new();
+    let mut y = -QR_QUIET;
+    while y < size + QR_QUIET {
+        let mut line = String::new();
+        for x in -QR_QUIET..size + QR_QUIET {
+            let fg = if dark(x, y) { 30 } else { 97 };
+            let bg = if dark(x, y + 1) { 40 } else { 107 };
+            line.push_str(&format!("\x1b[{fg};{bg}m\u{2580}"));
+        }
+        line.push_str("\x1b[0m");
+        lines.push(line);
+        y += 2;
+    }
+    Ok(lines)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,6 +402,38 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn remaining_time_is_short_and_readable() {
+        assert_eq!(remaining(100, 100), "expired");
+        assert_eq!(remaining(200, 100), "expired");
+        assert_eq!(remaining(100, 145), "45s");
+        assert_eq!(remaining(0, 3599), "59m");
+        assert_eq!(remaining(0, 3600), "1h 00m");
+        assert_eq!(remaining(0, 86_400 - 60), "23h 59m");
+    }
+
+    #[test]
+    fn qr_codes_are_half_block_rows_with_a_quiet_zone() -> Result<(), String> {
+        let url = format!(
+            "https://guest.example/#k={}&e=1800003600&s=https%3A%2F%2Fspool.example.com",
+            "A".repeat(43)
+        );
+        let lines = qr_lines(&url)?;
+        let size = qrcodegen::QrCode::encode_text(&url, qrcodegen::QrCodeEcc::Low)
+            .map_err(|e| e.to_string())?
+            .size();
+        let span = usize::try_from(size + 2 * QR_QUIET).map_err(|e| e.to_string())?;
+        assert_eq!(lines.len(), span.div_ceil(2));
+        for line in &lines {
+            assert_eq!(line.matches('\u{2580}').count(), span);
+            assert!(line.ends_with("\x1b[0m"));
+        }
+        // The quiet zone is light: the first row is white on white.
+        assert!(lines[0].starts_with("\x1b[97;107m"));
+        assert!(qr_lines(&"x".repeat(10_000)).is_err());
+        Ok(())
     }
 
     #[test]

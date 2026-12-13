@@ -3,7 +3,7 @@
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use scrip_cli::{
     Clip, classify_input, content_text, feed_line, short_id, spool_line, sync_line, terminal_safe,
 };
@@ -87,6 +87,45 @@ enum Command {
     Invite,
     /// Join another device's mesh with its invite (this device must have no clips yet).
     Join { ticket: String },
+    /// Share with someone who has no Scrip: makes a guest room and prints its link and QR
+    /// code. Anyone with the link can read the room and add to it until it expires.
+    /// `scrip guest pull` imports what they send back.
+    Guest(GuestArgs),
+}
+
+#[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
+struct GuestArgs {
+    #[command(subcommand)]
+    action: Option<GuestAction>,
+    /// How long the room lives: 1h by default, at most 24h (also 30m, 90s).
+    #[arg(long, default_value = "1h")]
+    ttl: String,
+    /// Text to share (repeatable); a lone http(s) URL is shared as a link.
+    #[arg(short = 't', long = "text")]
+    texts: Vec<String>,
+    /// Spool that holds the room [default: the mesh's spool]. Its CORS settings must allow the
+    /// guest page's origin.
+    #[arg(long)]
+    spool: Option<String>,
+    /// Guest page the link opens [default: the project's hosted page].
+    #[arg(long, env = "SCRIP_GUEST_WEB")]
+    web: Option<String>,
+    /// Do not print the QR code.
+    #[arg(long)]
+    no_qr: bool,
+    /// Files to share (each at most 25 MiB). Name a file called like a subcommand `./list`.
+    files: Vec<PathBuf>,
+}
+
+#[derive(Subcommand, Debug)]
+enum GuestAction {
+    /// Show this device's open guest rooms and their links.
+    List,
+    /// Import what guests put in a room (every open room by default) into your clips.
+    Pull { room: Option<String> },
+    /// Delete a room's items from the spool and forget its key.
+    Close { room: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -124,6 +163,35 @@ fn run(cli: Cli) -> Result<()> {
             force,
         } => return grab(&socket, reference.as_deref(), dir, *force, cli.json),
         Command::Get { id } => return get(&socket, id, cli.json),
+        Command::Guest(GuestArgs {
+            action: None,
+            ttl,
+            texts,
+            spool,
+            web,
+            no_qr,
+            files,
+        }) => {
+            let request = Request::GuestCreate {
+                ttl_secs: scrip_core::guest::parse_ttl(ttl)?,
+                spool: spool.clone(),
+                web: web.clone(),
+                texts: texts.clone(),
+            };
+            return guest_create(&socket, request, files, *no_qr, cli.json);
+        }
+        Command::Guest(GuestArgs {
+            action: Some(GuestAction::List),
+            ..
+        }) => Request::GuestRooms,
+        Command::Guest(GuestArgs {
+            action: Some(GuestAction::Pull { room }),
+            ..
+        }) => Request::GuestPull { room: room.clone() },
+        Command::Guest(GuestArgs {
+            action: Some(GuestAction::Close { room }),
+            ..
+        }) => Request::GuestClose { room: room.clone() },
         Command::Add { text } if is_stdin(text) => match read_clip()? {
             Clip::Text(text) => Request::Add { text },
             Clip::File { name, prefix } => {
@@ -228,6 +296,89 @@ fn drop_files(socket: &Path, files: &[PathBuf], json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Creates a guest room, puts the files in it, and prints its link (and QR code on a terminal).
+/// Files are checked before the room is made.
+fn guest_create(
+    socket: &Path,
+    request: Request,
+    files: &[PathBuf],
+    no_qr: bool,
+    json: bool,
+) -> Result<()> {
+    let max = u64::try_from(scrip_core::guest::MAX_GUEST_FILE).unwrap_or(u64::MAX);
+    let mut opened = Vec::new();
+    for path in files {
+        let shown = terminal_safe(&path.display().to_string(), false);
+        let file = std::fs::File::open(path)
+            .map_err(|e| CoreError::Invalid(format!("cannot open {shown}: {e}")))?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(CoreError::Invalid(format!("{shown} is not a regular file")));
+        }
+        if meta.len() > max {
+            return Err(CoreError::Invalid(format!(
+                "{shown} is larger than the {} a guest room item holds",
+                format_size(max)
+            )));
+        }
+        let name = path
+            .file_name()
+            .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+        opened.push((name, file));
+    }
+    let mut response = ipc::call(socket, &request, &mut NoTerminal)?;
+    for (name, mut file) in opened {
+        let Response::GuestRoom { room } = &response else {
+            return Err(CoreError::Invalid("unexpected reply from scripd".into()));
+        };
+        let reference = room.room.clone();
+        response = ipc::send_guest_file(socket, &reference, &name, &mut file).map_err(|e| {
+            CoreError::Invalid(format!(
+                "{e} (room {reference} is open; `scrip guest close {reference}` removes it)"
+            ))
+        })?;
+    }
+    if json {
+        return print_json(&response);
+    }
+    let Response::GuestRoom { room } = response else {
+        return Err(CoreError::Invalid("unexpected reply from scripd".into()));
+    };
+    let mut out = std::io::stdout().lock();
+    if !no_qr && std::io::stdout().is_terminal() {
+        match scrip_cli::qr_lines(&room.url) {
+            Ok(lines) => {
+                for line in lines {
+                    writeln!(out, "{line}")?;
+                }
+            }
+            Err(e) => eprintln!("no QR code: {e}"),
+        }
+    }
+    writeln!(out, "{}", room.url)?;
+    let now = u64::try_from(now_ms() / 1000).unwrap_or(0);
+    eprintln!(
+        "room {}: {} item(s), expires in {}. Anyone with this link can read the room and add to \
+         it until then. Import replies with `scrip guest pull {}`.",
+        room.room,
+        room.sent,
+        scrip_cli::remaining(now, room.expires_at),
+        room.room
+    );
+    Ok(())
+}
+
+/// Prompts for requests that never pair.
+struct NoTerminal;
+
+impl ClientPrompts for NoTerminal {
+    fn ticket(&mut self, _ticket: &str) {}
+
+    fn confirm(&mut self, _peer_id: &str, _peer_name: &str, _code: &str) -> bool {
+        false
+    }
 }
 
 /// Saves a file item into `dir` (never over an existing file unless `force`).
@@ -340,14 +491,6 @@ impl FileSink for StdoutSink<'_> {
 fn print_response(command: &Command, response: Response) -> Result<()> {
     let mut out = std::io::stdout().lock();
     match (command, response) {
-        // Guest rooms have no command here yet.
-        (
-            _,
-            Response::GuestRoom { .. }
-            | Response::GuestRooms { .. }
-            | Response::GuestPulled { .. }
-            | Response::GuestClosed { .. },
-        ) => {}
         (Command::Paste, Response::Items { items, .. }) => {
             let item = items
                 .first()
@@ -449,6 +592,49 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
             },
             Response::Done,
         ) => writeln!(out, "spool turned off for every device")?,
+        (_, Response::GuestRoom { room }) => writeln!(out, "{}", room.url)?,
+        (_, Response::GuestRooms { rooms }) => {
+            if rooms.is_empty() {
+                eprintln!("no open guest rooms; make one with `scrip guest`");
+            }
+            let now = u64::try_from(now_ms() / 1000).unwrap_or(0);
+            for r in rooms {
+                writeln!(
+                    out,
+                    "{}  expires in {}  sent {}  received {}  {}",
+                    r.room,
+                    scrip_cli::remaining(now, r.expires_at),
+                    r.sent,
+                    r.received,
+                    terminal_safe(&r.url, false)
+                )?;
+            }
+        }
+        (_, Response::GuestPulled { report }) => {
+            let now = now_ms();
+            for item in &report.imported {
+                let from = terminal_safe(&item.author, false);
+                writeln!(out, "{}  (from {from})", feed_line(item, now))?;
+            }
+            if report.imported.is_empty() {
+                eprintln!("nothing new from {} room(s)", report.rooms);
+            }
+            if report.rejected > 0 {
+                eprintln!("refused {} unreadable item(s)", report.rejected);
+            }
+            if report.failed > 0 || report.more {
+                eprintln!("more is waiting; run `scrip guest pull` again");
+            }
+            for e in &report.errors {
+                eprintln!("{}", terminal_safe(e, false));
+            }
+        }
+        (_, Response::GuestClosed { room, deleted }) => {
+            writeln!(
+                out,
+                "closed room {room}; deleted {deleted} item(s) from the spool"
+            )?;
+        }
         (_, Response::Done) => {}
     }
     Ok(())

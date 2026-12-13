@@ -40,6 +40,8 @@ use crate::spool::{Fetched, Listed, PutOutcome, Refusal, SpoolHttp, SpoolUrl};
 /// `SCRIP_GUEST_WEB` environment variable): the project's hosted copy of `apps/guest-web`.
 /// Whoever serves the page can read rooms opened with it, so self-host for full control.
 pub const DEFAULT_GUEST_WEB: &str = "https://notashwinii.github.io/scrip/";
+/// Largest file one guest room item holds.
+pub const MAX_GUEST_FILE: usize = scrip_proto::guest::MAX_CARD_FILE;
 /// Most envelopes one pull downloads per room.
 pub const MAX_PULL_ENVELOPES: usize = 64;
 /// Most envelope bytes one pull downloads per room.
