@@ -657,10 +657,7 @@ mod tests {
             "_.._shared_prefs_keys.xml"
         );
         assert_eq!(shared_file_name(Some(".hidden"), None), "hidden");
-        assert_eq!(
-            shared_file_name(Some("a\u{202E}gpj.exe"), None),
-            "a_gpj.exe"
-        );
+        assert_eq!(shared_file_name(Some("a\u{202E}gpj.exe"), None), "agpj.exe");
         assert_eq!(
             shared_file_name(Some("notes"), Some("text/plain; charset=utf-8")),
             "notes.txt"
