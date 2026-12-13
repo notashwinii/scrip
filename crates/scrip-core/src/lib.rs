@@ -6,6 +6,7 @@ pub mod doc;
 pub mod engine;
 pub mod error;
 pub mod files;
+pub mod guest;
 pub mod model;
 pub mod net;
 pub mod service;

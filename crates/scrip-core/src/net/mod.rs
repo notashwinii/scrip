@@ -492,7 +492,22 @@ impl MeshNode {
     where
         S: futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
     {
-        blobs::add_file(&self.engine, &self.blobs, name, data).await
+        blobs::add_file(&self.engine, &self.blobs, name, None, data).await
+    }
+
+    /// [`MeshNode::add_file`] credited to `author` instead of this device.
+    pub async fn add_file_as<S>(&self, name: &str, author: &str, data: S) -> Result<Item>
+    where
+        S: futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
+    {
+        blobs::add_file(
+            &self.engine,
+            &self.blobs,
+            name,
+            Some(author.to_owned()),
+            data,
+        )
+        .await
     }
 
     /// Makes stored file bytes match the items this device retains: bytes of burned or expired

@@ -14,8 +14,11 @@
 //! confirm the six-digit code. An inviting device approves joiners only while an
 //! [`Request::Invite`] is running, so a leaked invite is useless once nobody is waiting on it.
 
+mod guest;
 #[cfg(unix)]
 pub mod ipc;
+
+pub use guest::GuestPullReport;
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -34,6 +37,7 @@ use crate::blobs::BlobStore;
 use crate::engine::{BLOB_DIR, DB_FILE, Engine, now_ms};
 use crate::error::{CoreError, Result};
 use crate::files::OutputFile;
+use crate::guest::GuestRoomView;
 use crate::model::{BlobRef, Item, ItemKind, NewItem};
 use crate::net::{Confirm, MeshNode, NetConfig, PairingPrompt, SharedEngine, with_engine};
 use crate::spool::Spool;
@@ -96,6 +100,30 @@ pub enum Request {
     /// they are not here. Over the socket the bytes precede the reply; in process use
     /// [`Service::open_file`].
     ReadFile { id: String },
+    /// Creates a guest room living `ttl_secs` on `spool` (default: the mesh's spool) whose link
+    /// points at the guest page `web` (default [`crate::guest::DEFAULT_GUEST_WEB`]), and puts
+    /// `texts` in it.
+    GuestCreate {
+        ttl_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spool: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        web: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        texts: Vec<String>,
+    },
+    /// Puts a file named `name` into guest room `room`. Over the socket its bytes follow the
+    /// request line (like [`Request::AddFile`]); in process use [`Service::guest_add_file`].
+    GuestAddFile { room: String, name: String },
+    /// This device's open guest rooms.
+    GuestRooms,
+    /// Imports what guests put in room `room` (every open room when absent) into the feed.
+    GuestPull {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<String>,
+    },
+    /// Deletes a guest room's items from the spool and forgets its key.
+    GuestClose { room: String },
 }
 
 /// What a [`Request`] returns.
@@ -134,6 +162,21 @@ pub enum Response {
     Joined {
         inviter_id: String,
         synced: bool,
+    },
+    /// A guest room (just created, or with an item added).
+    GuestRoom {
+        room: GuestRoomView,
+    },
+    GuestRooms {
+        rooms: Vec<GuestRoomView>,
+    },
+    GuestPulled {
+        report: GuestPullReport,
+    },
+    GuestClosed {
+        room: String,
+        /// Envelopes deleted from the spool.
+        deleted: usize,
     },
     Done,
 }
@@ -319,6 +362,8 @@ pub struct Service {
     offline: bool,
     /// The last spool round's outcome.
     spool_last: Mutex<Option<SpoolOutcome>>,
+    /// One guest-room operation at a time (they rewrite the stored room list).
+    guest: tokio::sync::Mutex<()>,
     /// Held for the service's lifetime: one owner per data directory.
     #[cfg(unix)]
     _lock: std::fs::File,
@@ -376,6 +421,7 @@ impl Service {
             spool_round: tokio::sync::Mutex::new(()),
             offline: config.offline,
             spool_last: Mutex::new(None),
+            guest: tokio::sync::Mutex::new(()),
             #[cfg(unix)]
             _lock: lock,
         })
@@ -476,9 +522,22 @@ impl Service {
             }
             Request::Invite => self.invite(prompter).await,
             Request::Join { ticket } => self.join(&ticket, prompter).await,
-            Request::AddFile { .. } | Request::ReadFile { .. } => Err(CoreError::Invalid(
-                "file requests carry their bytes as a stream; use add_file or open_file".into(),
-            )),
+            Request::GuestCreate {
+                ttl_secs,
+                spool,
+                web,
+                texts,
+            } => self.guest_create(ttl_secs, spool, web, texts).await,
+            Request::GuestRooms => self.guest_list().await,
+            Request::GuestPull { room } => self.guest_pull(room).await,
+            Request::GuestClose { room } => self.guest_close(&room).await,
+            Request::AddFile { .. } | Request::ReadFile { .. } | Request::GuestAddFile { .. } => {
+                Err(CoreError::Invalid(
+                    "file requests carry their bytes as a stream; use add_file, open_file or \
+                     guest_add_file"
+                        .into(),
+                ))
+            }
         }
     }
 
@@ -550,6 +609,7 @@ impl Service {
     /// [`Engine::collect_garbage`]) and drops the bytes of files no longer retained.
     pub async fn maintain(&self) -> Result<()> {
         with_engine(&self.engine, |e| e.collect_garbage(now_ms())).await?;
+        self.prune_guest_rooms().await?;
         self.node.reconcile_blobs().await?;
         Ok(())
     }

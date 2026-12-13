@@ -275,6 +275,7 @@ pub(super) async fn add_file<S>(
     engine: &SharedEngine,
     blobs: &BlobStore,
     name: &str,
+    author: Option<String>,
     data: S,
 ) -> Result<Item>
 where
@@ -287,7 +288,12 @@ where
     let _tags = blobs.tag_lock().lock().await;
     blobs.tag_pending(hash).await?;
     let new = NewItem::File { name, mime, blob };
-    let item = match with_engine(engine, move |e| e.add(new, now_ms())).await {
+    let item = match with_engine(engine, move |e| match author {
+        Some(author) => e.add_as(new, &author, now_ms()),
+        None => e.add(new, now_ms()),
+    })
+    .await
+    {
         Ok(item) => item,
         Err(e) => {
             let _ = blobs.untag_pending(hash).await;

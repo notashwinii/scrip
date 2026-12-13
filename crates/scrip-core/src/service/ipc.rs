@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! client → server  Request                       (one line)
-//! client → server  Body                          (AddFile only)
+//! client → server  Body                          (AddFile and GuestAddFile only)
 //! server → client  Ticket | Prompt …             (pairing only; each Prompt is answered)
 //! client → server  Answer                        (one line per Prompt)
 //! server → client  File, then exactly `size` raw bytes   (ReadFile only)
@@ -193,6 +193,16 @@ async fn handle_connection(service: &Service, stream: UnixStream) -> Result<()> 
             drain = added.is_err();
             added
         }
+        Ok(Request::GuestAddFile { room, name }) => {
+            let added = tokio::time::timeout(
+                FILE_DEADLINE,
+                receive_guest_file(service, &room, &name, &mut reader),
+            )
+            .await
+            .unwrap_or_else(|_| Err(CoreError::Invalid("the upload took too long".into())));
+            drain = added.is_err();
+            added
+        }
         Ok(Request::ReadFile { id }) => {
             // A client that hangs up (e.g. Ctrl-C on `grab`) cancels the request, including an
             // on-demand download from another device.
@@ -255,6 +265,39 @@ async fn receive_file<R: AsyncRead + Unpin>(
     });
     let (_, added) = tokio::join!(pump_body(reader, tx), service.add_file(name, body));
     Ok(Response::Item { item: added? })
+}
+
+/// Reads a request body (at most one guest card's worth of bytes) and puts it into a guest
+/// room as one file.
+async fn receive_guest_file<R: AsyncRead + Unpin>(
+    service: &Service,
+    room: &str,
+    name: &str,
+    reader: &mut R,
+) -> Result<Response> {
+    let cap = scrip_proto::guest::MAX_CARD_FILE;
+    let mut bytes = Vec::new();
+    loop {
+        match tokio::time::timeout(BODY_IDLE_TIMEOUT, read_frame(reader)).await {
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(chunk))) => {
+                if bytes.len() + chunk.len() > cap {
+                    return Err(CoreError::Invalid(format!(
+                        "a guest room item holds at most {}",
+                        crate::files::format_size(u64::try_from(cap).unwrap_or(u64::MAX))
+                    )));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                return Err(CoreError::Invalid(
+                    "the client stopped sending the file".into(),
+                ));
+            }
+        }
+    }
+    service.guest_add_file(room, name, bytes).await
 }
 
 /// Forwards body frames into `tx` until the terminator, an error (forwarded, ending the import),
@@ -556,13 +599,32 @@ fn call_inner(
 
 /// Adds a file item named `name` whose bytes are read from `source` and streamed to the daemon.
 pub fn send_file(socket: &Path, name: &str, source: &mut dyn Read) -> Result<Response> {
-    let stream = connect(socket)?;
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
     let request = Request::AddFile {
         name: name.to_owned(),
     };
-    writer.write_all(&encode_line(&request)?)?;
+    send_with_body(socket, &request, source)
+}
+
+/// Puts a file named `name`, read from `source`, into guest room `room`.
+pub fn send_guest_file(
+    socket: &Path,
+    room: &str,
+    name: &str,
+    source: &mut dyn Read,
+) -> Result<Response> {
+    let request = Request::GuestAddFile {
+        room: room.to_owned(),
+        name: name.to_owned(),
+    };
+    send_with_body(socket, &request, source)
+}
+
+/// Sends a request whose body (read from `source`) follows it.
+fn send_with_body(socket: &Path, request: &Request, source: &mut dyn Read) -> Result<Response> {
+    let stream = connect(socket)?;
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+    writer.write_all(&encode_line(request)?)?;
     let sent = match write_body(&mut writer, source) {
         // The file could not be read here: end the body without a terminator (the daemon then
         // discards what it got) and report the real cause at once.

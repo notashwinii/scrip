@@ -1,6 +1,7 @@
-//! The spool's HTTP API from the client side: signed `LIST`, `GET` and `PUT` with bounded
-//! timeouts and response sizes, and typed outcomes (proof of work is solved by the caller,
-//! which caches it).
+//! The spool's HTTP API from the client side: signed `LIST`, `GET`, `PUT` and `DELETE` with
+//! bounded timeouts and response sizes, and typed outcomes (proof of work is solved by the
+//! caller, which caches it). Works for any mailbox the caller holds the key of: a personal
+//! mesh's ([`scrip_proto::SpoolKeys`]) or a guest room's ([`scrip_proto::GuestRoomKeys`]).
 //!
 //! TLS uses rustls with the `ring` provider and the platform's certificate verifier; plain
 //! HTTP is only ever spoken to loopback hosts (see [`SpoolUrl`]). Redirects are not followed.
@@ -11,11 +12,11 @@ use std::time::Duration;
 use bytes::Bytes;
 
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
-use scrip_proto::SpoolKeys;
+use scrip_proto::MailboxCredentials;
 use scrip_proto::envelope::{is_well_formed_len, max_sealed_len};
 use scrip_proto::spool_auth::{
-    HEADER_BODY_HASH, HEADER_POW, HEADER_PUBKEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, RequestScope,
-    SpoolMethod, sign_request,
+    HEADER_BODY_HASH, HEADER_POW, HEADER_PUBKEY, HEADER_SIGNATURE, HEADER_TIMESTAMP, HEADER_TTL,
+    RequestScope, SpoolMethod, sign_request,
 };
 use serde::Deserialize;
 
@@ -190,21 +191,22 @@ impl SpoolHttp {
         }
     }
 
-    fn signed(
+    fn signed<K: MailboxCredentials + ?Sized>(
         &self,
         req: RequestBuilder,
-        keys: &SpoolKeys,
+        keys: &K,
         method: SpoolMethod,
         subject: [u8; 32],
+        ttl_secs: u64,
         timestamp: u64,
     ) -> Result<RequestBuilder> {
         let scope = RequestScope {
             audience: self.url.audience(),
             method,
             subject,
-            ttl_secs: 0,
+            ttl_secs,
         };
-        let auth = sign_request(&keys.signing_key, &scope, timestamp)?;
+        let auth = sign_request(keys.signing_key(), &scope, timestamp)?;
         Ok(req
             .header(HEADER_PUBKEY, auth.pubkey_hex())
             .header(HEADER_TIMESTAMP, auth.timestamp_secs.to_string())
@@ -212,8 +214,8 @@ impl SpoolHttp {
     }
 
     /// Lists the mailbox's live envelopes.
-    pub async fn list(&self, keys: &SpoolKeys) -> Result<Vec<Listed>> {
-        let url = self.url.mailbox(&keys.mailbox_id, None);
+    pub async fn list<K: MailboxCredentials + ?Sized>(&self, keys: &K) -> Result<Vec<Listed>> {
+        let url = self.url.mailbox(&keys.mailbox_id(), None);
         let resp = self
             .send(|| {
                 self.signed(
@@ -221,6 +223,7 @@ impl SpoolHttp {
                     keys,
                     SpoolMethod::List,
                     [0; 32],
+                    0,
                     now_secs(),
                 )
             })
@@ -247,7 +250,11 @@ impl SpoolHttp {
     /// Downloads one envelope, refusing anything but a well-formed envelope of the listed size
     /// whose BLAKE3 hash is its id (so a spool cannot substitute bytes). Only a failure to reach
     /// the spool at all is an error; a problem with this entry is [`Fetched::Bad`].
-    pub async fn get(&self, keys: &SpoolKeys, listed: &Listed) -> Result<Fetched> {
+    pub async fn get<K: MailboxCredentials + ?Sized>(
+        &self,
+        keys: &K,
+        listed: &Listed,
+    ) -> Result<Fetched> {
         let Some(size) = usize::try_from(listed.size)
             .ok()
             .filter(|&s| is_well_formed_len(s))
@@ -256,7 +263,7 @@ impl SpoolHttp {
         };
         let url = self
             .url
-            .mailbox(&keys.mailbox_id, Some(&hex::encode(listed.id)));
+            .mailbox(&keys.mailbox_id(), Some(&hex::encode(listed.id)));
         let resp = self
             .send(|| {
                 self.signed(
@@ -264,6 +271,7 @@ impl SpoolHttp {
                     keys,
                     SpoolMethod::Get,
                     listed.id,
+                    0,
                     now_secs(),
                 )
             })
@@ -291,18 +299,32 @@ impl SpoolHttp {
 
     /// Uploads a sealed envelope signed at `timestamp`, with a proof-of-work nonce for that
     /// timestamp's epoch if one is known. Only a failure to reach the spool is an error.
-    pub async fn put(
+    pub async fn put<K: MailboxCredentials + ?Sized>(
         &self,
-        keys: &SpoolKeys,
+        keys: &K,
         envelope: Bytes,
         timestamp: u64,
         pow_nonce: Option<u64>,
+    ) -> Result<PutOutcome> {
+        self.put_with_ttl(keys, envelope, timestamp, pow_nonce, 0)
+            .await
+    }
+
+    /// [`SpoolHttp::put`] asking the spool to keep the envelope for `ttl_secs` (signed; the
+    /// spool clamps it to its own range), or its default lifetime when `ttl_secs` is 0.
+    pub async fn put_with_ttl<K: MailboxCredentials + ?Sized>(
+        &self,
+        keys: &K,
+        envelope: Bytes,
+        timestamp: u64,
+        pow_nonce: Option<u64>,
+        ttl_secs: u64,
     ) -> Result<PutOutcome> {
         if envelope.len() > max_sealed_len() {
             return Err(CoreError::Spool("envelope is too large".into()));
         }
         let hash = *blake3::hash(&envelope).as_bytes();
-        let url = self.url.mailbox(&keys.mailbox_id, None);
+        let url = self.url.mailbox(&keys.mailbox_id(), None);
         let timeout = transfer_timeout(u64::try_from(envelope.len()).unwrap_or(u64::MAX));
         // A retry keeps `timestamp`: the proof-of-work nonce belongs to its epoch.
         let resp = self
@@ -316,7 +338,10 @@ impl SpoolHttp {
                 if let Some(nonce) = pow_nonce {
                     req = req.header(HEADER_POW, nonce.to_string());
                 }
-                self.signed(req, keys, SpoolMethod::Put, hash, timestamp)
+                if ttl_secs > 0 {
+                    req = req.header(HEADER_TTL, ttl_secs.to_string());
+                }
+                self.signed(req, keys, SpoolMethod::Put, hash, ttl_secs, timestamp)
             })
             .await?;
         Ok(match resp.status() {
@@ -333,6 +358,35 @@ impl SpoolHttp {
             }
             _ => PutOutcome::Refused(refusal(resp).await),
         })
+    }
+}
+
+impl SpoolHttp {
+    /// Deletes one envelope. `Ok(true)` when deleted, `Ok(false)` when it was already gone
+    /// (expired or deleted); a refusal is an error.
+    pub async fn delete<K: MailboxCredentials + ?Sized>(
+        &self,
+        keys: &K,
+        id: &[u8; 32],
+    ) -> Result<bool> {
+        let url = self.url.mailbox(&keys.mailbox_id(), Some(&hex::encode(id)));
+        let resp = self
+            .send(|| {
+                self.signed(
+                    self.client.delete(&url).timeout(SMALL_REQUEST_TIMEOUT),
+                    keys,
+                    SpoolMethod::Delete,
+                    *id,
+                    0,
+                    now_secs(),
+                )
+            })
+            .await?;
+        match resp.status() {
+            StatusCode::NO_CONTENT | StatusCode::OK => Ok(true),
+            StatusCode::NOT_FOUND | StatusCode::GONE => Ok(false),
+            _ => Err(refusal_error(resp).await),
+        }
     }
 }
 

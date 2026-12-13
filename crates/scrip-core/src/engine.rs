@@ -47,6 +47,8 @@ const SPOOL_FULL_AT_KEY: &str = "spool_full_at";
 const SPOOL_FULL_TRY_KEY: &str = "spool_full_try";
 /// The spool URL this device set itself (trusted even when it is plain-http loopback).
 const SPOOL_LOCAL_URL_KEY: &str = "spool_url_local";
+/// This device's guest rooms (JSON, secrets included; see [`crate::guest`]). Local only.
+const GUEST_ROOMS_KEY: &str = "guest_rooms";
 /// Upload records kept in `spool_sent`.
 const SENT_BURN: &str = "burn";
 const SENT_CONTENT: &str = "content";
@@ -338,6 +340,13 @@ impl Engine {
     }
 
     pub fn add(&mut self, new: NewItem, now_ms: i64) -> Result<Item> {
+        let author = self.author.clone();
+        self.add_as(new, &author, now_ms)
+    }
+
+    /// [`Engine::add`] credited to `author` instead of this device (guest-room imports say
+    /// which room they came from).
+    pub fn add_as(&mut self, new: NewItem, author: &str, now_ms: i64) -> Result<Item> {
         let (kind, content) = build_content(new)?;
         validate_content(kind, &content).map_err(CoreError::Invalid)?;
         let record = ContentRecord::seal(content)?;
@@ -345,9 +354,7 @@ impl Engine {
         let commit = record
             .commitment(&id)
             .ok_or_else(|| CoreError::Invalid("bad salt".into()))?;
-        let meta = self
-            .doc
-            .add_item(&id, kind, &commit, &self.author, now_ms)?;
+        let meta = self.doc.add_item(&id, kind, &commit, author, now_ms)?;
         let item = Item::from_parts(&meta, Some(record.content.clone()));
         self.persist(
             now_ms,
@@ -726,6 +733,16 @@ impl Engine {
             return None;
         }
         Some(url)
+    }
+
+    /// This device's stored guest rooms (see [`crate::guest`]), if any.
+    pub fn guest_rooms(&self) -> Result<Option<Vec<u8>>> {
+        self.db.meta_get(GUEST_ROOMS_KEY)
+    }
+
+    /// Replaces this device's stored guest rooms (never synced to other devices).
+    pub fn set_guest_rooms(&mut self, rooms: &[u8]) -> Result<()> {
+        self.db.meta_put(GUEST_ROOMS_KEY, rooms)
     }
 
     /// Sets (validated) or clears the spool URL for the whole mesh, remembering that this

@@ -340,6 +340,14 @@ impl FileSink for StdoutSink<'_> {
 fn print_response(command: &Command, response: Response) -> Result<()> {
     let mut out = std::io::stdout().lock();
     match (command, response) {
+        // Guest rooms have no command here yet.
+        (
+            _,
+            Response::GuestRoom { .. }
+            | Response::GuestRooms { .. }
+            | Response::GuestPulled { .. }
+            | Response::GuestClosed { .. },
+        ) => {}
         (Command::Paste, Response::Items { items, .. }) => {
             let item = items
                 .first()
