@@ -23,8 +23,14 @@ use super::{Prompter, Request, Response, Service};
 use crate::error::{CoreError, Result};
 use crate::net::{APPROVAL_TIMEOUT, PairingPrompt};
 
-/// Longest line the server accepts (a request carries at most one clip of inline text).
-pub const MAX_LINE: usize = 1024 * 1024;
+/// Longest line the server accepts: the largest request (a full scratchpad) even when JSON
+/// escaping multiplies its size.
+pub const MAX_LINE: usize = 8 * 1024 * 1024;
+/// Clients served at once (all of them this user's own; the cap keeps a runaway script from
+/// exhausting the daemon's file descriptors).
+const MAX_CLIENTS: usize = 64;
+/// A client must send its request this quickly.
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Longest reply line the client accepts (a feed page holds many clips, JSON-escaped).
 pub const MAX_REPLY: usize = 256 * 1024 * 1024;
 
@@ -98,7 +104,12 @@ pub fn bind(path: &Path) -> Result<UnixListener> {
 /// Serves `service` forever. Each connection runs one request.
 pub async fn serve(service: Arc<Service>, listener: UnixListener) {
     let uid = rustix::process::geteuid().as_raw();
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CLIENTS));
     loop {
+        // Wait for a free slot before accepting, so excess clients queue in the kernel backlog.
+        let Ok(slot) = slots.clone().acquire_owned().await else {
+            return;
+        };
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             // Transient (e.g. out of file descriptors): back off and keep serving.
@@ -114,6 +125,7 @@ pub async fn serve(service: Arc<Service>, listener: UnixListener) {
         }
         let service = service.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             if let Err(e) = handle_connection(&service, stream).await {
                 tracing::debug!(error = %e, "client connection ended with an error");
             }
@@ -137,7 +149,10 @@ async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> Result
 async fn handle_connection(service: &Service, stream: UnixStream) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut reader = AsyncBufReader::new(read);
-    let Some(line) = read_line(&mut reader).await? else {
+    let Ok(first) = tokio::time::timeout(REQUEST_TIMEOUT, read_line(&mut reader)).await else {
+        return Err(CoreError::Invalid("client sent no request".into()));
+    };
+    let Some(line) = first? else {
         return Ok(());
     };
     let outcome = match serde_json::from_str::<Request>(&line) {

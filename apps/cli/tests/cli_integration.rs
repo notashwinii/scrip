@@ -291,3 +291,47 @@ fn clips_round_trip_exactly_and_print_safely() -> TestResult {
     assert_eq!(list["items"].as_array().map(Vec::len), Some(32));
     Ok(())
 }
+
+/// A second `scrip invite` replaces the first: the first ends, its invite admits nobody, and the
+/// new one works.
+#[test]
+fn a_newer_invite_replaces_the_older_one() -> TestResult {
+    let laptop = daemon("laptop")?;
+    let phone = daemon("phone")?;
+    let start = |d: &Daemon| -> Result<
+        (Child, BufReader<std::process::ChildStdout>, String),
+        Box<dyn std::error::Error>,
+    > {
+        let mut child = scrip_cmd(d, &["invite"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(stdin) = child.stdin.as_mut() {
+            stdin.write_all(b"y\n")?;
+        }
+        let mut stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+        let mut ticket = String::new();
+        stdout.read_line(&mut ticket)?;
+        Ok((child, stdout, ticket.trim().to_owned()))
+    };
+    let (first, _first_out, old_ticket) = start(&laptop)?;
+    let (second, mut second_out, new_ticket) = start(&laptop)?;
+    let first = first.wait_with_output()?;
+    assert!(!first.status.success());
+    assert!(String::from_utf8_lossy(&first.stderr).contains("newer invite"));
+
+    let stale = scrip_with_input(&phone, &["join", &old_ticket], "y\n")?;
+    assert!(!stale.status.success(), "the replaced invite is dead");
+    let fresh = scrip_with_input(&phone, &["join", &new_ticket], "y\n")?;
+    assert!(
+        fresh.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut second_out, &mut rest)?;
+    assert!(second.wait_with_output()?.status.success());
+    assert!(scrip(&laptop, &["devices"])?.contains("phone"));
+    Ok(())
+}

@@ -66,7 +66,8 @@ fn main() -> std::process::ExitCode {
     match run(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("scrip: {e}");
+            // Errors can carry text from other devices (e.g. a peer's close reason).
+            eprintln!("scrip: {}", terminal_safe(&e.to_string(), false));
             std::process::ExitCode::FAILURE
         }
     }
@@ -190,7 +191,11 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
             let name = terminal_safe(&peer_name, false);
             writeln!(out, "approved {name}; it is joining and syncing now")?;
         }
-        (_, Response::Joined { .. }) => writeln!(out, "joined the mesh and synced")?,
+        (_, Response::Joined { synced: true, .. }) => writeln!(out, "joined the mesh and synced")?,
+        (_, Response::Joined { synced: false, .. }) => writeln!(
+            out,
+            "joined the mesh; the first sync did not finish and will continue in the background"
+        )?,
         (_, Response::Done) => {}
     }
     Ok(())
@@ -224,10 +229,12 @@ fn args_or_stdin(args: &[String]) -> Result<String> {
 
 /// Reads standard input exactly as given, refusing more than one request can carry.
 fn read_stdin() -> Result<String> {
+    // The scratchpad is the largest thing a request carries; JSON escaping it still fits a line.
+    let max = scrip_core::doc::MAX_SCRATCHPAD;
     let mut text = String::new();
-    let limit = u64::try_from(ipc::MAX_LINE).unwrap_or(u64::MAX);
+    let limit = u64::try_from(max).unwrap_or(u64::MAX);
     std::io::stdin().take(limit + 1).read_to_string(&mut text)?;
-    if text.len() > ipc::MAX_LINE {
+    if text.len() > max {
         return Err(CoreError::Invalid("input is too large for one clip".into()));
     }
     Ok(text)

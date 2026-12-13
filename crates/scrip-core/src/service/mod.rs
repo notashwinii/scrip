@@ -88,9 +88,11 @@ pub enum Response {
         peer_id: String,
         peer_name: String,
     },
-    /// This device joined a mesh and ran its first sync.
+    /// This device joined a mesh. `synced` is false when the first sync did not complete; the
+    /// background sync finishes it.
     Joined {
         inviter_id: String,
+        synced: bool,
     },
     Done,
 }
@@ -234,6 +236,9 @@ pub struct Service {
     engine: SharedEngine,
     node: MeshNode,
     approver: Arc<Approver>,
+    /// Makes opening a session, withdrawing older invites and minting the new one atomic with
+    /// respect to other invites, so the invite shown is always the one that is live.
+    invite_setup: tokio::sync::Mutex<()>,
     changed: Arc<Notify>,
     /// Held for the service's lifetime: one owner per data directory.
     #[cfg(unix)]
@@ -284,6 +289,7 @@ impl Service {
             engine,
             node,
             approver,
+            invite_setup: tokio::sync::Mutex::new(()),
             changed: Arc::default(),
             #[cfg(unix)]
             _lock: lock,
@@ -452,6 +458,7 @@ impl Service {
         // Only the invite shown now is ever honoured: older ones (abandoned, screenshotted) are
         // withdrawn, and this one is withdrawn as soon as this request ends.
         // Open the session first, so an older request ending now cannot withdraw this invite.
+        let setup = self.invite_setup.lock().await;
         let (session, mut asks) = self.approver.open();
         let mut guard = SessionGuard {
             approver: &self.approver,
@@ -461,6 +468,7 @@ impl Service {
         };
         self.node.revoke_invites();
         let ticket = self.node.invite().await?;
+        drop(setup);
         prompter.ticket(&ticket.encode()?).await?;
         let wait = Duration::from_secs(TICKET_TTL_SECS);
         let (prompt, answer) = tokio::select! {
@@ -476,7 +484,6 @@ impl Service {
             () = prompter.closed() => return Err(CoreError::Invalid("invite cancelled".into())),
         };
         let approved = prompter.confirm(&prompt).await;
-        guard.approved = approved;
         if answer.send(approved).is_err() {
             return Err(CoreError::Invalid(
                 "the joining device stopped waiting; run `scrip invite` again".into(),
@@ -485,6 +492,8 @@ impl Service {
         if !approved {
             return Err(CoreError::Invalid("pairing declined on this device".into()));
         }
+        // The joiner still has to redeem the invite (which uses it up), so keep it until then.
+        guard.approved = true;
         Ok(Response::Approved {
             peer_id: prompt.peer_id,
             peer_name: prompt.peer_name,
@@ -507,9 +516,18 @@ impl Service {
                 }
             }
         };
-        result?;
+        let synced = match result {
+            Ok(_) => true,
+            // Membership was committed and only the first sync failed: the device has joined,
+            // and the background sync completes the transfer.
+            Err(e) if self.is_paired().await.unwrap_or(false) => {
+                tracing::warn!(error = %e, "joined, but the first sync did not complete");
+                false
+            }
+            Err(e) => return Err(e),
+        };
         self.changed.notify_one();
-        Ok(Response::Joined { inviter_id })
+        Ok(Response::Joined { inviter_id, synced })
     }
 }
 

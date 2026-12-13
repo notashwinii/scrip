@@ -72,7 +72,7 @@ pub fn feed_line(item: &Item, now_ms: i64) -> String {
         "{}  {:<4}  {:>4}{pin}  {preview}",
         short_id(&item.id),
         item.kind.as_str(),
-        age(now_ms - item.created_at_ms),
+        age(now_ms.saturating_sub(item.created_at_ms)),
     )
 }
 
@@ -143,7 +143,7 @@ pub fn sync_line(outcome: &SyncOutcome) -> String {
             "{who}: synced ({} received, {} sent)",
             outcome.received, outcome.sent
         ),
-        Some(e) => format!("{who}: not reached ({e})"),
+        Some(e) => format!("{who}: not reached ({})", terminal_safe(e, false)),
     }
 }
 
@@ -183,6 +183,11 @@ mod tests {
         assert_eq!(age(60_000), "1m");
         assert_eq!(age(3_600_000), "1h");
         assert_eq!(age(2 * 86_400_000), "2d");
+        // A forged timestamp from another device must not overflow.
+        assert_eq!(
+            age(1_800_000_000_000_i64.saturating_sub(i64::MIN)),
+            "106751991167d"
+        );
     }
 
     #[test]
