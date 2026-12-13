@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Item, ItemKind } from "../api.js";
-import { age, expiresIn, formatSize, isoTime } from "../format.js";
+import { age, expiresIn, fileBadgeLabel, formatSize, isoTime } from "../format.js";
 
 export interface ItemActions {
   readonly onCopy: (text: string, what: string) => void;
@@ -33,9 +33,53 @@ const FILTER_OPTIONS: readonly { readonly kind: KindFilter; readonly label: stri
   { kind: "file", label: "Files" },
 ];
 
+type FeedRow =
+  | { readonly kind: "pinned-header" }
+  | { readonly kind: "recent-header" }
+  | {
+      readonly kind: "item";
+      readonly item: Item;
+      readonly firstInGroup: boolean;
+      readonly lastInGroup: boolean;
+    };
+
 export function Feed({ items, query, nowMs, error, busy, ...actions }: FeedProps) {
   const [filter, setFilter] = useState<KindFilter>("all");
   const [pinsOpen, setPinsOpen] = useState(true);
+  const prevPinnedIds = useRef<Set<string> | null>(null);
+
+  const searching = query.trim() !== "";
+  const presentKinds = new Set(items?.map((item) => item.kind) ?? []);
+  const kindsKey = [...presentKinds].sort().join(",");
+  const showFilters = items !== null && items.length > 0 && !searching && presentKinds.size > 1;
+  const activeFilter =
+    showFilters && (filter === "all" || presentKinds.has(filter)) ? filter : "all";
+
+  // Clear stale kind selection whenever filters hide or that kind disappears from the feed.
+  useEffect(() => {
+    if (!showFilters || (filter !== "all" && !kindsKey.split(",").includes(filter))) {
+      setFilter("all");
+    }
+  }, [showFilters, filter, kindsKey]);
+
+  const pinnedIdsKey = (items ?? [])
+    .filter((item) => item.pinned)
+    .map((item) => item.id)
+    .join(",");
+
+  // Re-open the Pinned section if a clip is pinned while collapsed so it never vanishes.
+  useEffect(() => {
+    const current = new Set(pinnedIdsKey === "" ? [] : pinnedIdsKey.split(","));
+    if (prevPinnedIds.current !== null) {
+      for (const id of current) {
+        if (!prevPinnedIds.current.has(id)) {
+          setPinsOpen(true);
+          break;
+        }
+      }
+    }
+    prevPinnedIds.current = current;
+  }, [pinnedIdsKey]);
 
   if (items === null) {
     return error === null ? (
@@ -56,16 +100,46 @@ export function Feed({ items, query, nowMs, error, busy, ...actions }: FeedProps
     );
   }
 
-  const searching = query.trim() !== "";
-  const presentKinds = new Set(items.map((item) => item.kind));
-  const showFilters = !searching && presentKinds.size > 1;
-  const activeFilter =
-    showFilters && (filter === "all" || presentKinds.has(filter)) ? filter : "all";
   const visible =
     activeFilter === "all" ? items : items.filter((item) => item.kind === activeFilter);
   const pinnedItems = visible.filter((item) => item.pinned);
   const recentItems = visible.filter((item) => !item.pinned);
   const splitSections = pinnedItems.length > 0 && recentItems.length > 0;
+
+  // Build one flat keyed array so moving a card between Pinned and Recent preserves its DOM node,
+  // keyboard focus, and expanded text state.
+  const rows: FeedRow[] = [];
+  if (splitSections) {
+    rows.push({ kind: "pinned-header" });
+    if (pinsOpen) {
+      pinnedItems.forEach((item, index) => {
+        rows.push({
+          kind: "item",
+          item,
+          firstInGroup: index === 0,
+          lastInGroup: index === pinnedItems.length - 1,
+        });
+      });
+    }
+    rows.push({ kind: "recent-header" });
+    recentItems.forEach((item, index) => {
+      rows.push({
+        kind: "item",
+        item,
+        firstInGroup: index === 0,
+        lastInGroup: index === recentItems.length - 1,
+      });
+    });
+  } else {
+    visible.forEach((item, index) => {
+      rows.push({
+        kind: "item",
+        item,
+        firstInGroup: index === 0,
+        lastInGroup: index === visible.length - 1,
+      });
+    });
+  }
 
   return (
     <>
@@ -77,7 +151,7 @@ export function Feed({ items, query, nowMs, error, busy, ...actions }: FeedProps
       {showFilters && (
         <fieldset
           aria-label="Filter clips by type"
-          className="m-0 inline-flex self-start rounded-xl border-0 bg-surface-subtle p-0.5 text-[12.5px] font-medium"
+          className="m-0 inline-flex self-start rounded-full border-0 bg-surface-subtle p-0.5"
         >
           {FILTER_OPTIONS.filter((opt) => opt.kind === "all" || presentKinds.has(opt.kind)).map(
             (opt) => {
@@ -88,8 +162,8 @@ export function Feed({ items, query, nowMs, error, busy, ...actions }: FeedProps
                   type="button"
                   aria-pressed={selected}
                   onClick={() => setFilter(opt.kind)}
-                  className={`rounded-[10px] px-3 py-1 transition-[background-color,color,box-shadow] duration-150 ${
-                    selected ? "bg-surface text-ink shadow-xs" : "text-muted hover:text-ink"
+                  className={`filter-chip ${
+                    selected ? "bg-segment-active text-ink shadow-xs" : "text-muted hover:text-ink"
                   }`}
                 >
                   {opt.label}
@@ -99,56 +173,66 @@ export function Feed({ items, query, nowMs, error, busy, ...actions }: FeedProps
           )}
         </fieldset>
       )}
-      <ul aria-label="Clips" className="flex flex-col gap-2.5">
-        {splitSections ? (
-          <>
-            <li className="flex items-center justify-between pt-0.5">
-              <button
-                type="button"
-                aria-expanded={pinsOpen}
-                onClick={() => setPinsOpen(!pinsOpen)}
-                className="flex items-center gap-1.5 rounded py-1 -my-1 text-[13px] font-semibold tracking-[-0.01em] text-ink transition-colors duration-150 hover:text-muted"
-              >
-                <svg
-                  aria-hidden="true"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  className={`size-3.5 text-faint transition-transform duration-150 ease-[var(--ease-out)] motion-reduce:transition-none ${
-                    pinsOpen ? "rotate-90" : ""
-                  }`}
-                >
-                  <path
-                    d="M6 3.75L10.25 8 6 12.25"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-                <span>Pinned</span>
-                <span className="font-normal tabular-nums text-muted">{pinnedItems.length}</span>
-              </button>
-            </li>
-            {pinsOpen &&
-              pinnedItems.map((item) => (
-                <li key={item.id}>
-                  <ItemCard item={item} nowMs={nowMs} busy={busy.has(item.id)} {...actions} />
-                </li>
-              ))}
-            <li className="pt-2 text-[13px] font-semibold tracking-[-0.01em] text-ink">Recent</li>
-            {recentItems.map((item) => (
-              <li key={item.id}>
-                <ItemCard item={item} nowMs={nowMs} busy={busy.has(item.id)} {...actions} />
+      <ul aria-label="Clips" className="flex flex-col">
+        {rows.map((row) => {
+          if (row.kind === "pinned-header") {
+            return (
+              <li key="header-pinned" role="presentation" className="pt-0.5 pb-1.5">
+                <h3 className="m-0">
+                  <button
+                    type="button"
+                    aria-expanded={pinsOpen}
+                    onClick={() => setPinsOpen(!pinsOpen)}
+                    className="section-toggle text-[13px] font-semibold tracking-[-0.01em] text-ink transition-colors duration-150 hover:text-muted"
+                  >
+                    <svg
+                      aria-hidden="true"
+                      viewBox="0 0 16 16"
+                      fill="none"
+                      className={`size-3.5 text-faint transition-transform duration-150 ease-[var(--ease-out)] motion-reduce:transition-none ${
+                        pinsOpen ? "rotate-90" : ""
+                      }`}
+                    >
+                      <path
+                        d="M6 3.75L10.25 8 6 12.25"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    <span>Pinned</span>
+                    <span className="font-normal tabular-nums text-muted">
+                      {pinnedItems.length}
+                    </span>
+                  </button>
+                </h3>
               </li>
-            ))}
-          </>
-        ) : (
-          visible.map((item) => (
-            <li key={item.id}>
-              <ItemCard item={item} nowMs={nowMs} busy={busy.has(item.id)} {...actions} />
+            );
+          }
+          if (row.kind === "recent-header") {
+            return (
+              <li key="header-recent" role="presentation" className="pt-5 pb-1.5">
+                <h3 className="m-0 text-[13px] font-semibold tracking-[-0.01em] text-ink">
+                  Recent
+                </h3>
+              </li>
+            );
+          }
+          return (
+            <li key={row.item.id}>
+              <ItemCard
+                item={row.item}
+                nowMs={nowMs}
+                busy={busy.has(row.item.id)}
+                grouped
+                firstInGroup={row.firstInGroup}
+                lastInGroup={row.lastInGroup}
+                {...actions}
+              />
             </li>
-          ))
-        )}
+          );
+        })}
       </ul>
     </>
   );
@@ -160,23 +244,41 @@ export interface ItemCardProps extends ItemActions {
   readonly item: Item;
   readonly nowMs: number;
   readonly busy: boolean;
+  readonly grouped?: boolean;
+  readonly firstInGroup?: boolean;
+  readonly lastInGroup?: boolean;
 }
 
-export function ItemCard({ item, nowMs, busy, ...actions }: ItemCardProps) {
+export function ItemCard({
+  item,
+  nowMs,
+  busy,
+  grouped = false,
+  firstInGroup = true,
+  lastInGroup = true,
+  ...actions
+}: ItemCardProps) {
   const label = describe(item);
+  const surfaceClass = grouped
+    ? [
+        "group-row border-x border-line px-4 pt-3.5 pb-3",
+        firstInGroup ? "rounded-t-2xl border-t" : "border-t border-t-line",
+        lastInGroup ? "rounded-b-2xl border-b" : "",
+      ].join(" ")
+    : "card px-4 pt-3.5 pb-3";
+
   return (
-    <article aria-label={label} className="card px-4 pt-3.5 pb-3">
+    <article aria-label={label} className={surfaceClass}>
       <div className="min-w-0">
         <Body item={item} />
       </div>
 
-      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[12px] text-muted">
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[12px] text-muted">
         <div className="flex min-w-0 items-center gap-1.5 tabular-nums">
           {item.pinned && (
-            <>
-              <span className="shrink-0 font-medium text-pin">Pinned</span>
-              <span aria-hidden="true">·</span>
-            </>
+            <span className="shrink-0 rounded-full bg-pin-soft px-2 py-0.5 text-[11px] font-semibold text-pin">
+              Pinned
+            </span>
           )}
           {item.author !== "" && (
             <>
@@ -195,7 +297,7 @@ export function ItemCard({ item, nowMs, busy, ...actions }: ItemCardProps) {
           )}
         </div>
 
-        <div className="card-actions flex min-w-0 flex-wrap items-center gap-0.5">
+        <div className="card-actions flex min-w-0 flex-wrap items-center gap-1">
           <PrimaryActions item={item} actions={actions} />
           <button
             type="button"
@@ -246,24 +348,32 @@ function Body({ item }: { readonly item: Item }) {
     const { link } = item;
     return (
       <div className="min-w-0">
-        <p className="truncate text-[14px] font-medium text-ink">{link.title ?? link.domain}</p>
-        <p className="mt-0.5 font-mono text-[12.5px] leading-[1.45] break-all text-link">
-          {link.url}
+        <p className="truncate text-[14.5px] font-semibold tracking-[-0.015em] text-ink">
+          {link.title ?? link.domain}
         </p>
+        <p className="mt-0.5 text-[13px] leading-[1.45] break-all text-link">{link.url}</p>
       </div>
     );
   }
   if (item.file !== undefined) {
     const { file } = item;
     return (
-      <div className="flex min-w-0 items-baseline justify-between gap-3">
-        <p className="min-w-0 truncate text-[14px] font-medium text-ink" title={file.name}>
-          {file.name}
-        </p>
-        <p className="shrink-0 font-mono text-[12px] tabular-nums text-muted">
-          {formatSize(file.size)}
-          {file.downloaded ? "" : " · remote"}
-        </p>
+      <div className="flex min-w-0 items-center gap-3">
+        <span aria-hidden="true" className="file-badge">
+          {fileBadgeLabel(file.name)}
+        </span>
+        <div className="min-w-0 flex-1">
+          <p
+            className="truncate text-[14.5px] font-semibold tracking-[-0.015em] text-ink"
+            title={file.name}
+          >
+            {file.name}
+          </p>
+          <p className="mt-0.5 text-[12px] tabular-nums text-muted">
+            {formatSize(file.size)}
+            {file.downloaded ? "" : " · remote"}
+          </p>
+        </div>
       </div>
     );
   }
@@ -277,7 +387,7 @@ function TextBody({ text }: { readonly text: string }) {
   return (
     <div>
       <pre
-        className={`font-mono text-[13px] leading-[1.6] break-words whitespace-pre-wrap text-ink ${
+        className={`font-mono text-[13.5px] leading-[1.6] tracking-[-0.01em] break-words whitespace-pre-wrap text-ink ${
           folded
             ? "max-h-[9.5rem] overflow-hidden [mask-image:linear-gradient(#000_70%,transparent)]"
             : ""
@@ -307,7 +417,7 @@ function PrimaryActions({ item, actions }: { readonly item: Item; readonly actio
     const { link } = item;
     return (
       <>
-        <button type="button" className="btn-action" onClick={() => actions.onOpen(link.url)}>
+        <button type="button" className="btn-pill" onClick={() => actions.onOpen(link.url)}>
           Open
         </button>
         <button
@@ -332,7 +442,7 @@ function PrimaryActions({ item, actions }: { readonly item: Item; readonly actio
   if (item.file !== undefined) {
     const { onSave } = actions;
     return onSave === undefined ? null : (
-      <button type="button" className="btn-action" onClick={() => onSave(item)}>
+      <button type="button" className="btn-pill" onClick={() => onSave(item)}>
         {item.file.downloaded ? "Save" : "Download"}
       </button>
     );
@@ -340,7 +450,7 @@ function PrimaryActions({ item, actions }: { readonly item: Item; readonly actio
   return (
     <button
       type="button"
-      className="btn-action"
+      className="btn-pill"
       onClick={() => actions.onCopy(item.text ?? "", "Text")}
     >
       Copy

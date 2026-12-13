@@ -282,15 +282,18 @@ export function Scratchpad({
   const changedElsewhere = incoming !== null || state === "conflict";
 
   return (
-    <section aria-labelledby={`${id}-title`} className="card">
-      <div className="flex items-center gap-2 px-3.5 py-2.5">
-        <h2 id={`${id}-title`} className="m-0 text-[13px] font-medium">
+    <section
+      aria-labelledby={`${id}-title`}
+      className="overflow-hidden rounded-2xl border border-line bg-surface-grouped transition-[border-color,box-shadow] duration-150 focus-within:border-accent focus-within:shadow-[0_0_0_3px_var(--link-soft)]"
+    >
+      <div className="flex items-center gap-2 px-4 pt-3 pb-1.5">
+        <h2 id={`${id}-title`} className="m-0 text-[13px] font-semibold tracking-[-0.01em]">
           <button
             type="button"
             aria-expanded={open}
             aria-controls={`${id}-body`}
             onClick={() => setOpen(!open)}
-            className="flex items-center gap-1.5 rounded text-muted transition-colors duration-150 hover:text-ink"
+            className="section-toggle text-muted transition-colors duration-150 hover:text-ink"
           >
             <svg
               aria-hidden="true"
@@ -320,9 +323,9 @@ export function Scratchpad({
           {stateText}
         </span>
       </div>
-      <div id={`${id}-body`} hidden={!open} className="px-3.5 pb-3">
+      <div id={`${id}-body`} hidden={!open} className="px-4 pt-0.5 pb-3.5">
         {changedElsewhere && (
-          <div className="mb-2.5 flex flex-wrap items-center gap-2 rounded-lg bg-pin-soft px-3 py-2 text-[12.5px] text-ink">
+          <div className="mb-2.5 flex flex-wrap items-center gap-2 rounded-xl bg-pin-soft px-3 py-2 text-[12.5px] text-ink">
             <span className="flex-1">
               Changed on another device. Your edits are kept until you choose.
             </span>
@@ -351,9 +354,9 @@ export function Scratchpad({
           placeholder={remote === null ? "Loading…" : "Notes…"}
           onChange={(e) => onChange(e.target.value)}
           onBlur={() => void flush()}
-          rows={4}
+          rows={2}
           spellCheck={false}
-          className="w-full min-h-[5.5rem] resize-y rounded-xl border border-transparent bg-surface-subtle px-3 py-2 font-mono text-[13px] leading-[1.6] text-ink placeholder:text-faint transition-[background-color,border-color,box-shadow] duration-150 focus:border-accent focus:bg-surface focus:shadow-[0_0_0_3px_var(--link-soft)] focus:outline-none"
+          className="w-full min-h-[3.25rem] max-h-60 resize-none border-0 bg-transparent p-0 text-[14px] leading-[1.6] text-ink placeholder:text-faint [field-sizing:content] focus:outline-none"
         />
       </div>
     </section>

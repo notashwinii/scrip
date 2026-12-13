@@ -73,3 +73,30 @@ export function expiresIn(expiresAtMs: number, nowMs: number): string {
   const left = expiresAtMs - nowMs;
   return left <= 0 ? "expiring" : `expires in ${age(left)}`;
 }
+
+/** Formats an invite remaining duration cleanly as `m:ss` (clamping below zero to `0:00`). */
+export function formatInviteCountdown(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return "0:00";
+  }
+  const whole = Math.floor(seconds);
+  const mins = Math.floor(whole / 60);
+  const secs = whole % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+/** Short uppercase extension label for a file icon badge (`PDF`, `PNG`, else `FILE`). */
+export function fileBadgeLabel(name: string): string {
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0 || dot === name.length - 1) {
+    return "FILE";
+  }
+  const ext = name
+    .slice(dot + 1)
+    .replace(/[^a-zA-Z0-9]/g, "")
+    .toUpperCase();
+  if (ext.length === 0 || ext.length > 4) {
+    return ext.length > 4 ? ext.slice(0, 4) : "FILE";
+  }
+  return ext;
+}

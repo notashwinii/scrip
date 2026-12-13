@@ -44,7 +44,7 @@ export function StatusBar({
   const dotColor = spoolError !== undefined ? "bg-pin" : "bg-ok";
 
   return (
-    <header className="sticky top-[var(--safe-top)] z-30 border-b border-line bg-canvas/85 backdrop-blur-xl backdrop-saturate-150">
+    <header className="frosted-bar sticky top-[var(--safe-top)] z-30 border-b border-line">
       <div className="mx-auto flex max-w-[640px] flex-wrap items-center gap-x-2 gap-y-2 px-4 py-2.5 sm:flex-nowrap">
         <div className="order-1 flex min-w-0 flex-1 items-center gap-2">
           <h1 className="min-w-0 truncate text-[15px] font-semibold tracking-[-0.02em] text-ink">
@@ -60,7 +60,7 @@ export function StatusBar({
           ) : status.paired ? (
             <button
               type="button"
-              className="btn-action shrink-0 gap-1.5 px-2 tabular-nums"
+              className="btn-action shrink-0 gap-1.5 rounded-full bg-surface-subtle px-2.5 py-1 tabular-nums hover:text-ink"
               onClick={onSync}
               disabled={syncing}
               aria-label={`${meshLabel(status)}${
@@ -90,7 +90,7 @@ export function StatusBar({
           )}
         </div>
 
-        <div className="order-3 relative w-full sm:order-2 sm:w-52">
+        <div className="order-3 relative w-full sm:order-2 sm:w-56">
           <svg
             aria-hidden="true"
             viewBox="0 0 16 16"

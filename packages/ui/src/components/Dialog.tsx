@@ -66,7 +66,7 @@ export function Dialog({ title, onClose, children, role = "dialog", focusKey }: 
   }
 
   return (
-    <div className="dialog-backdrop safe-pad fixed inset-0 z-40 flex items-center justify-center backdrop-blur-md">
+    <div className="dialog-backdrop safe-pad fixed inset-0 z-40 flex items-center justify-center">
       <div
         ref={panel}
         role={role}

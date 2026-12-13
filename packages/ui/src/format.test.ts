@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { ApiError, toApiError } from "./api.js";
-import { age, expiresIn, formatSize, sortFeed } from "./format.js";
+import {
+  age,
+  expiresIn,
+  fileBadgeLabel,
+  formatInviteCountdown,
+  formatSize,
+  sortFeed,
+} from "./format.js";
 
 describe("sortFeed", () => {
   it("puts pinned items first, then newest first, ties by id", () => {
@@ -48,6 +55,29 @@ describe("expiresIn", () => {
   it("counts down to expiry", () => {
     expect(expiresIn(10 * 86_400_000, 4 * 86_400_000)).toBe("expires in 6d");
     expect(expiresIn(1000, 2000)).toBe("expiring");
+  });
+});
+
+describe("formatInviteCountdown", () => {
+  it("formats minutes and padded seconds and clamps non-positive values", () => {
+    expect(formatInviteCountdown(600)).toBe("10:00");
+    expect(formatInviteCountdown(119)).toBe("1:59");
+    expect(formatInviteCountdown(5.9)).toBe("0:05");
+    expect(formatInviteCountdown(0)).toBe("0:00");
+    expect(formatInviteCountdown(-5)).toBe("0:00");
+    expect(formatInviteCountdown(Number.NaN)).toBe("0:00");
+    expect(formatInviteCountdown(Number.POSITIVE_INFINITY)).toBe("0:00");
+  });
+});
+
+describe("fileBadgeLabel", () => {
+  it("extracts up to four alphanumeric uppercase chars or falls back to FILE", () => {
+    expect(fileBadgeLabel("report.pdf")).toBe("PDF");
+    expect(fileBadgeLabel("photo.jpeg")).toBe("JPEG");
+    expect(fileBadgeLabel("archive.tar.gz")).toBe("GZ");
+    expect(fileBadgeLabel("Makefile")).toBe("FILE");
+    expect(fileBadgeLabel(".hidden")).toBe("FILE");
+    expect(fileBadgeLabel("file.abcdef")).toBe("ABCD");
   });
 });
 

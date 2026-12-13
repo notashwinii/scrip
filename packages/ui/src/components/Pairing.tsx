@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { type PairingCode, type ScripApi, newSessionId, toApiError } from "../api.js";
+import { formatInviteCountdown } from "../format.js";
 import { Dialog } from "./Dialog.js";
 import { QrCode } from "./QrCode.js";
 
@@ -24,13 +25,6 @@ export interface PairingDialogProps {
 }
 
 const INVITE_TTL_MS = 10 * 60_000;
-
-function formatInviteCountdown(seconds: number): string {
-  const clamped = Math.max(0, seconds);
-  const mins = Math.floor(clamped / 60);
-  const secs = clamped % 60;
-  return `${mins}:${String(secs).padStart(2, "0")}`;
-}
 
 /**
  * Adding a device. The inviting device shows an invite (text and QR); the joining device pastes
@@ -61,8 +55,12 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
 
   const showInviteCountdown =
     step.at === "inviting" && step.ticket !== null && expiresAtMs !== null;
+  const remainingSecs =
+    expiresAtMs === null ? 600 : Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000));
+  const inviteExpired = showInviteCountdown && remainingSecs <= 0;
+
   useEffect(() => {
-    if (!showInviteCountdown) {
+    if (!showInviteCountdown || inviteExpired) {
       return;
     }
     const timer = setInterval(() => {
@@ -71,7 +69,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
       }
     }, 1000);
     return () => clearInterval(timer);
-  }, [showInviteCountdown]);
+  }, [showInviteCountdown, inviteExpired]);
 
   function show(next: Step) {
     if (live.current) {
@@ -231,12 +229,24 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
               </p>
               <div className="flex w-full">{cancelButton}</div>
             </>
+          ) : inviteExpired ? (
+            <div className="flex w-full flex-col gap-3">
+              <p role="alert" className="text-[13.5px] font-medium text-burn">
+                This invite expired.
+              </p>
+              <p className="text-[13px] text-muted">
+                Create a new invite when the other device is ready.
+              </p>
+              <div className="flex gap-2">
+                <button type="button" className="btn btn-primary" data-autofocus onClick={invite}>
+                  New invite
+                </button>
+                {cancelButton}
+              </div>
+            </div>
           ) : (
             (() => {
-              const remainingSecs =
-                expiresAtMs === null ? 600 : Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000));
-              const countdownTone =
-                remainingSecs === 0 ? "text-burn" : remainingSecs < 120 ? "text-pin" : "text-muted";
+              const countdownTone = remainingSecs < 120 ? "text-pin" : "text-muted";
               return (
                 <>
                   <p className="w-full text-[13px] text-muted">
@@ -251,7 +261,6 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
                   <button
                     type="button"
                     className="btn btn-quiet text-[13px] text-link"
-                    aria-expanded={showCode}
                     onClick={() => setShowCode(!showCode)}
                   >
                     {showCode ? "Hide invite code" : "View invite code"}

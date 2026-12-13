@@ -299,6 +299,103 @@ describe("Feed", () => {
       within(screen.getByRole("list", { name: "Clips" })).getAllByRole("article"),
     ).toHaveLength(3);
   });
+
+  it("keeps focus and expanded text state when pinning or unpinning moves a card", async () => {
+    const user = userEvent.setup();
+    const longText = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`).join("\n");
+    const first = item({ id: "move-1", kind: "text", text: longText, pinned: false });
+    const anchor = item({ id: "keep-2", kind: "text", text: "already pinned", pinned: true });
+    const a = actions();
+    const { rerender } = render(<Feed items={[first, anchor]} {...empty} {...a} />);
+
+    await user.click(screen.getByRole("button", { name: "Show all" }));
+    expect(screen.getByRole("button", { name: "Show less" })).toBeInTheDocument();
+
+    const pinBtn = screen.getByRole("button", { name: "Pin" });
+    pinBtn.focus();
+    expect(pinBtn).toHaveFocus();
+    await user.click(pinBtn);
+    expect(a.onPin).toHaveBeenCalledWith(first, true);
+
+    rerender(<Feed items={[{ ...first, pinned: true }, anchor]} {...empty} {...a} />);
+    expect(pinBtn).toHaveFocus();
+    expect(pinBtn).toHaveTextContent("Unpin");
+    expect(screen.getByRole("button", { name: "Show less" })).toBeInTheDocument();
+
+    rerender(<Feed items={[first, anchor]} {...empty} {...a} />);
+    expect(pinBtn).toHaveFocus();
+    expect(pinBtn).toHaveTextContent("Pin");
+    expect(screen.getByRole("button", { name: "Show less" })).toBeInTheDocument();
+  });
+
+  it("re-opens a collapsed Pinned section when a newly pinned item arrives", async () => {
+    const user = userEvent.setup();
+    const pinnedFirst = item({ id: "p1", kind: "text", text: "first pin", pinned: true });
+    const recentItem = item({ id: "r1", kind: "text", text: "later pin", pinned: false });
+    const recentStay = item({ id: "r2", kind: "text", text: "still recent", pinned: false });
+    const { rerender } = render(
+      <Feed items={[pinnedFirst, recentItem, recentStay]} {...empty} {...actions()} />,
+    );
+
+    const toggle = screen.getByRole("button", { name: /Pinned/ });
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("first pin")).toBeNull();
+
+    rerender(
+      <Feed
+        items={[pinnedFirst, { ...recentItem, pinned: true }, recentStay]}
+        {...empty}
+        {...actions()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: /Pinned/ })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("later pin")).toBeInTheDocument();
+    expect(screen.getByText("first pin")).toBeInTheDocument();
+  });
+
+  it("hides kind filters during search or single-kind lists and resets vanished filters", async () => {
+    const user = userEvent.setup();
+    const textItem = item({ id: "t1", kind: "text", text: "note body" });
+    const linkItem = item({
+      id: "l1",
+      kind: "link",
+      link: { url: "https://x.example/", rawUrl: "https://x.example/", domain: "x.example" },
+    });
+    const fileItem = item({
+      id: "f1",
+      kind: "file",
+      file: { name: "doc.pdf", size: 42, downloaded: true },
+    });
+
+    const { rerender } = render(<Feed items={[textItem]} {...empty} {...actions()} />);
+    expect(screen.queryByRole("group", { name: "Filter clips by type" })).toBeNull();
+
+    rerender(<Feed items={[textItem, linkItem]} {...empty} query="note" {...actions()} />);
+    expect(screen.queryByRole("group", { name: "Filter clips by type" })).toBeNull();
+
+    rerender(<Feed items={[textItem, linkItem]} {...empty} {...actions()} />);
+    const group = screen.getByRole("group", { name: "Filter clips by type" });
+    await user.click(within(group).getByRole("button", { name: "Links" }));
+    expect(screen.queryByText("note body")).toBeNull();
+
+    rerender(<Feed items={[textItem, fileItem]} {...empty} {...actions()} />);
+    expect(screen.getByText("note body")).toBeInTheDocument();
+    expect(screen.getByText("doc.pdf")).toBeInTheDocument();
+
+    rerender(<Feed items={[textItem, linkItem]} {...empty} {...actions()} />);
+    await user.click(
+      within(screen.getByRole("group", { name: "Filter clips by type" })).getByRole("button", {
+        name: "Links",
+      }),
+    );
+    expect(screen.queryByText("note body")).toBeNull();
+
+    rerender(<Feed items={[textItem, linkItem]} {...empty} query="x" {...actions()} />);
+    rerender(<Feed items={[textItem, linkItem]} {...empty} {...actions()} />);
+    expect(screen.getByText("note body")).toBeInTheDocument();
+    expect(screen.getByText("x.example")).toBeInTheDocument();
+  });
 });
 
 describe("QrCode", () => {

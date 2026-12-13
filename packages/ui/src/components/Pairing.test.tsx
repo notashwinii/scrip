@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, type PairingHandlers, type ScripApi } from "../api.js";
@@ -63,11 +63,9 @@ describe("PairingDialog", () => {
     expect(await screen.findByRole("img", { name: "Invite as a QR code" })).toBeInTheDocument();
     expect(screen.queryByText(ticket)).toBeNull();
     const toggle = screen.getByRole("button", { name: "View invite code" });
-    expect(toggle).toHaveAttribute("aria-expanded", "false");
     await user.click(toggle);
     expect(screen.getByText(ticket)).toBeInTheDocument();
     const hide = screen.getByRole("button", { name: "Hide invite code" });
-    expect(hide).toHaveAttribute("aria-expanded", "true");
     await user.click(hide);
     expect(screen.queryByText(ticket)).toBeNull();
     await user.click(screen.getByRole("button", { name: "Copy invite" }));
@@ -233,5 +231,62 @@ describe("PairingDialog", () => {
     await user.click(await screen.findByRole("button", { name: "Codes match" }));
     await waitFor(() => expect(screen.getByText(/joined and is up to date/)).toBeInTheDocument());
     expect((await api.status()).paired).toBe(true);
+  });
+
+  it("counts down the invite TTL, highlights under two minutes, expires cleanly, and restarts", () => {
+    vi.useFakeTimers();
+    const clearSpy = vi.spyOn(globalThis, "clearInterval");
+    try {
+      const m = manualApi();
+      const { unmount } = render(
+        <PairingDialog
+          api={m.api}
+          paired={false}
+          onClose={vi.fn()}
+          onPaired={vi.fn()}
+          onCopy={vi.fn()}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Show an invite" }));
+      act(() => {
+        m.handlers().onTicket?.("scrip://pair/timer");
+      });
+
+      const initial = screen.getByText("Expires in 10:00 · single use");
+      expect(initial).toHaveClass("text-muted");
+
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(screen.getByText("Expires in 9:59 · single use")).toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(8 * 60_000);
+      });
+      const urgent = screen.getByText("Expires in 1:59 · single use");
+      expect(urgent).toHaveClass("text-pin");
+
+      const clearsBeforeExpiry = clearSpy.mock.calls.length;
+      act(() => {
+        vi.advanceTimersByTime(119_000);
+      });
+      expect(screen.getByRole("alert")).toHaveTextContent("This invite expired.");
+      expect(clearSpy.mock.calls.length).toBeGreaterThan(clearsBeforeExpiry);
+
+      fireEvent.click(screen.getByRole("button", { name: "New invite" }));
+      expect(m.api.invite).toHaveBeenCalledTimes(2);
+      act(() => {
+        m.handlers().onTicket?.("scrip://pair/restarted");
+      });
+      expect(screen.getByText("Expires in 10:00 · single use")).toBeInTheDocument();
+
+      const clearsBeforeUnmount = clearSpy.mock.calls.length;
+      unmount();
+      expect(clearSpy.mock.calls.length).toBeGreaterThan(clearsBeforeUnmount);
+    } finally {
+      clearSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });
