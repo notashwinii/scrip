@@ -1,0 +1,185 @@
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { ScripApp } from "./App.js";
+import { ApiError } from "./api.js";
+import { createMockApi } from "./mock.js";
+
+/** Long enough that polling never fires during a test. */
+const NO_POLL = 600_000;
+
+async function clips() {
+  return within(await screen.findByRole("list", { name: "Clips" }));
+}
+
+describe("ScripApp", () => {
+  it("connects, then shows the device, the scratchpad and the feed with pins on top", async () => {
+    const api = createMockApi({ seed: true });
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    expect(screen.getByText("Connecting to scripd…")).toBeInTheDocument();
+    const list = await clips();
+    expect(screen.getByRole("heading", { name: "arch-laptop" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /1 other device/ })).toBeInTheDocument();
+    const cards = list.getAllByRole("article");
+    expect(cards[0]).toHaveTextContent("Pinned");
+    expect(await screen.findByDisplayValue(/groceries/)).toBeInTheDocument();
+  });
+
+  it("filters by search through the service", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi({ seed: true });
+    const feed = vi.spyOn(api, "feed");
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    await clips();
+    await user.type(screen.getByRole("searchbox", { name: "Search clips" }), "boarding");
+    await waitFor(() => expect(feed).toHaveBeenLastCalledWith("boarding"));
+    await waitFor(async () => expect((await clips()).getAllByRole("article")).toHaveLength(1));
+    expect(screen.getByText("boarding-pass.pdf")).toBeInTheDocument();
+    await user.clear(screen.getByRole("searchbox", { name: "Search clips" }));
+    await user.type(screen.getByRole("searchbox", { name: "Search clips" }), "nothing like it");
+    expect(await screen.findByText("No clips match “nothing like it”.")).toBeInTheDocument();
+  });
+
+  it("adds a clip with Enter", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi();
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    expect(await screen.findByText("Nothing here yet")).toBeInTheDocument();
+    const box = screen.getByLabelText("New clip");
+    await user.type(box, "https://example.com/?utm_source=x{Enter}");
+    expect(await screen.findByRole("article", { name: "Link to example.com" })).toBeInTheDocument();
+    expect(box).toHaveValue("");
+  });
+
+  it("burns only after the person confirms", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi({ seed: true });
+    const burn = vi.spyOn(api, "burn");
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    const list = await clips();
+    const before = list.getAllByRole("article").length;
+    const first = list.getAllByRole("article")[0];
+    if (first === undefined) throw new Error("no card");
+
+    await user.click(within(first).getByRole("button", { name: "Burn" }));
+    const ask = screen.getByRole("alertdialog", { name: "Burn this clip?" });
+    expect(within(ask).getByRole("button", { name: "Keep it" })).toHaveFocus();
+    await user.click(within(ask).getByRole("button", { name: "Keep it" }));
+    expect(burn).not.toHaveBeenCalled();
+    expect(first).toBeInTheDocument();
+    expect(within(first).getByRole("button", { name: "Burn" })).toHaveFocus();
+
+    await user.click(within(first).getByRole("button", { name: "Burn" }));
+    const again = screen.getByRole("alertdialog", { name: "Burn this clip?" });
+    await user.click(within(again).getByRole("button", { name: "Burn" }));
+    expect(burn).toHaveBeenCalledTimes(1);
+    await waitFor(async () =>
+      expect((await clips()).getAllByRole("article")).toHaveLength(before - 1),
+    );
+    expect(await screen.findByText("Burned on every device")).toBeInTheDocument();
+  });
+
+  it("pins through the service and moves the clip to the top", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi({ seed: true });
+    const pin = vi.spyOn(api, "pin");
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    const list = await clips();
+    const link = list.getByRole("article", { name: "Link to rust-lang.org" });
+    await user.click(within(link).getByRole("button", { name: "Pin" }));
+    expect(pin).toHaveBeenCalledWith(expect.any(String), true);
+    await waitFor(async () => {
+      const pinned = (await clips())
+        .getAllByRole("article")
+        .filter((a) => within(a).queryByText("Pinned") !== null)
+        .map((a) => a.getAttribute("aria-label"));
+      expect(pinned).toContain("Link to rust-lang.org");
+    });
+  });
+
+  it("copies through the api and says so", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi({ seed: true });
+    const copy = vi.spyOn(api, "copyText");
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    const list = await clips();
+    const link = list.getByRole("article", { name: "Link to rust-lang.org" });
+    await user.click(within(link).getByRole("button", { name: "Copy" }));
+    expect(copy).toHaveBeenCalledWith("https://www.rust-lang.org/learn/get-started");
+    expect(await screen.findByText("Link copied")).toBeInTheDocument();
+  });
+
+  it("shows an actionable error when scripd is unreachable, and retries", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi({ unreachable: true });
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Scrip can’t reach scripd");
+    expect(alert).toHaveTextContent("is it running?");
+    expect(screen.getByText("Not connected")).toBeInTheDocument();
+    api.setReachable(true);
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Nothing here yet")).toBeInTheDocument();
+  });
+
+  it("drops to the error screen when scripd goes away mid-session", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi({ seed: true });
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    const list = await clips();
+    api.setReachable(false);
+    const first = list.getAllByRole("article")[0];
+    if (first === undefined) throw new Error("no card");
+    await user.click(within(first).getByRole("button", { name: "Unpin" }));
+    expect(await screen.findByText("Scrip can’t reach scripd")).toBeInTheDocument();
+  });
+
+  it("reports a failed action without leaving the feed", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi({ seed: true });
+    vi.spyOn(api, "addText").mockRejectedValue(new ApiError("failed", "inline text too large"));
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    await clips();
+    await user.type(screen.getByLabelText("New clip"), "hello{Enter}");
+    expect(await screen.findByText("Not added: inline text too large")).toBeInTheDocument();
+    expect(screen.getByLabelText("New clip")).toHaveValue("hello");
+  });
+
+  it("picks up changes from other devices on the next refresh", async () => {
+    const api = createMockApi();
+    render(<ScripApp api={api} pollMs={50} />);
+    expect(await screen.findByText("Nothing here yet")).toBeInTheDocument();
+    api.arrive({
+      id: "0190a1b2-0000-7000-8000-00000000f00d",
+      kind: "text",
+      createdAtMs: Date.now(),
+      expiresAtMs: Date.now() + 86_400_000,
+      author: "phone",
+      pinned: false,
+      pending: false,
+      text: "sent from the phone",
+    });
+    api.remotePad("pad from the phone");
+    expect(await screen.findByText("sent from the phone")).toBeInTheDocument();
+    expect(await screen.findByDisplayValue("pad from the phone")).toBeInTheDocument();
+  });
+
+  it("sets the spool in settings and reports invalid URLs", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi({ seed: true });
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    await clips();
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = screen.getByRole("dialog", { name: "Settings" });
+    expect(await within(dialog).findByText("pixel-8")).toBeInTheDocument();
+    const field = within(dialog).getByLabelText("Spool URL");
+    await user.type(field, "http://spool.example");
+    await user.click(within(dialog).getByRole("button", { name: "Save spool" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("must use https");
+    await user.clear(field);
+    await user.type(field, "https://spool.example");
+    await user.click(within(dialog).getByRole("button", { name: "Save spool" }));
+    expect(await screen.findByText("Spool set for every device")).toBeInTheDocument();
+    expect((await api.status()).spoolUrl).toBe("https://spool.example");
+  });
+});

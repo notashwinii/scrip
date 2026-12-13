@@ -1,0 +1,84 @@
+import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef } from "react";
+
+const FOCUSABLE =
+  'button:not([disabled]), [href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+export interface DialogProps {
+  readonly title: string;
+  readonly onClose: () => void;
+  readonly children: ReactNode;
+  /** `alertdialog` for questions that need an answer (burn, code check). */
+  readonly role?: "dialog" | "alertdialog";
+  /** Changing it moves focus again, for dialogs whose content changes step by step. */
+  readonly focusKey?: string;
+}
+
+/**
+ * A modal: focus moves in (to `[data-autofocus]`, else the first control), Tab stays inside,
+ * Escape closes, and focus returns where it was.
+ */
+export function Dialog({ title, onClose, children, role = "dialog", focusKey }: DialogProps) {
+  const titleId = useId();
+  const panel = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+
+  useEffect(() => {
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    return () => previous?.focus();
+  }, []);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: focusKey is the trigger.
+  useEffect(() => {
+    const root = panel.current;
+    const first =
+      root?.querySelector<HTMLElement>("[data-autofocus]") ??
+      root?.querySelector<HTMLElement>(FOCUSABLE) ??
+      root;
+    first?.focus();
+  }, [focusKey]);
+
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      close.current();
+      return;
+    }
+    if (event.key !== "Tab" || panel.current === null) {
+      return;
+    }
+    const controls = [...panel.current.querySelectorAll<HTMLElement>(FOCUSABLE)];
+    const first = controls[0];
+    const last = controls[controls.length - 1];
+    if (first === undefined || last === undefined) {
+      event.preventDefault();
+      return;
+    }
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-ink/35 p-3">
+      <div
+        ref={panel}
+        role={role}
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        onKeyDown={onKeyDown}
+        className="slip slip-enter max-h-[90vh] w-full max-w-md overflow-y-auto p-5 shadow-xl"
+      >
+        <h2 id={titleId} className="mb-3 text-[15px] font-semibold">
+          {title}
+        </h2>
+        {children}
+      </div>
+    </div>
+  );
+}

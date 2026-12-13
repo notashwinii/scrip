@@ -1,0 +1,386 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { type Item, type ScripApi, type Status, toApiError } from "./api.js";
+import { Composer } from "./components/Composer.js";
+import { Dialog } from "./components/Dialog.js";
+import { Feed, describe } from "./components/Feed.js";
+import { NoticeStack, useNotices } from "./components/Notices.js";
+import { PairingDialog } from "./components/Pairing.js";
+import { Scratchpad } from "./components/Scratchpad.js";
+import { SettingsDialog } from "./components/Settings.js";
+import { StatusBar } from "./components/StatusBar.js";
+import { sortFeed } from "./format.js";
+
+export interface ScripAppProps {
+  readonly api: ScripApi;
+  /**
+   * How often the window refreshes while it is visible. The service has no push channel to
+   * the window yet, so changes from other devices appear within one interval.
+   */
+  readonly pollMs?: number;
+  readonly now?: () => number;
+}
+
+type Connection =
+  | { readonly state: "connecting" }
+  | { readonly state: "down"; readonly message: string }
+  | { readonly state: "up" };
+
+/** The whole single-screen app, running against any {@link ScripApi}. */
+export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) {
+  const [connection, setConnection] = useState<Connection>({ state: "connecting" });
+  const [status, setStatus] = useState<Status | null>(null);
+  const [items, setItems] = useState<Item[] | null>(null);
+  const [feedError, setFeedError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  const [pad, setPad] = useState<string | null>(null);
+  const [dialog, setDialog] = useState<"pair" | "settings" | null>(null);
+  const [burning, setBurning] = useState<Item | null>(null);
+  const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
+  const [syncing, setSyncing] = useState(false);
+  const [nowMs, setNowMs] = useState(now);
+  const { notices, push } = useNotices();
+
+  const query$ = useRef(query);
+  const feedSeq = useRef(0);
+  /** Bumped around every scratchpad save, so a read that raced a save is discarded. */
+  const padEpoch = useRef(0);
+  const up = connection.state === "up";
+
+  const lost = useCallback((error: unknown): boolean => {
+    const e = toApiError(error);
+    if (e.kind === "unreachable") {
+      setConnection({ state: "down", message: e.message });
+      return true;
+    }
+    return false;
+  }, []);
+
+  const fail = useCallback(
+    (error: unknown, what: string) => {
+      const e = toApiError(error);
+      if (!lost(e) && e.kind !== "cancelled") {
+        push(`${what}: ${e.message}`, "error");
+      }
+    },
+    [lost, push],
+  );
+
+  const loadFeed = useCallback(async () => {
+    feedSeq.current += 1;
+    const seq = feedSeq.current;
+    const q = query$.current.trim();
+    try {
+      const list = await api.feed(q === "" ? undefined : q);
+      if (seq === feedSeq.current) {
+        setItems(sortFeed(list));
+        setFeedError(null);
+      }
+    } catch (error) {
+      if (seq === feedSeq.current && !lost(error)) {
+        setFeedError(toApiError(error).message);
+      }
+    }
+  }, [api, lost]);
+
+  const refresh = useCallback(async () => {
+    const epoch = padEpoch.current;
+    await Promise.all([
+      api.status().then(setStatus, lost),
+      loadFeed(),
+      api.pad().then((text) => {
+        if (epoch === padEpoch.current) {
+          setPad(text);
+        }
+      }, lost),
+    ]);
+  }, [api, loadFeed, lost]);
+
+  const connect = useCallback(async () => {
+    setConnection({ state: "connecting" });
+    try {
+      setStatus(await api.connect());
+      setConnection({ state: "up" });
+    } catch (error) {
+      setConnection({ state: "down", message: toApiError(error).message });
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void connect();
+  }, [connect]);
+
+  // Load at once when connected, then keep fresh while the window is visible.
+  useEffect(() => {
+    if (!up) {
+      return;
+    }
+    void refresh();
+    const tick = () => {
+      if (document.visibilityState === "visible") {
+        setNowMs(now());
+        void refresh();
+      }
+    };
+    const timer = setInterval(tick, pollMs);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [up, pollMs, refresh, now]);
+
+  // Searching: wait for a pause in typing.
+  useEffect(() => {
+    query$.current = query;
+    if (!up) {
+      return;
+    }
+    const timer = setTimeout(() => void loadFeed(), 150);
+    return () => clearTimeout(timer);
+  }, [query, up, loadFeed]);
+
+  function mark(id: string, on: boolean) {
+    setBusy((set) => {
+      const next = new Set(set);
+      if (on) {
+        next.add(id);
+      } else {
+        next.delete(id);
+      }
+      return next;
+    });
+  }
+
+  async function add(text: string): Promise<boolean> {
+    try {
+      await api.addText(text);
+      void loadFeed();
+      return true;
+    } catch (error) {
+      fail(error, "Not added");
+      return false;
+    }
+  }
+
+  async function addFiles() {
+    if (api.addFiles === undefined) {
+      return;
+    }
+    try {
+      const added = await api.addFiles();
+      if (added.length > 0) {
+        push(added.length === 1 ? "File added" : `${added.length} files added`);
+        void loadFeed();
+      }
+    } catch (error) {
+      fail(error, "Not added");
+    }
+  }
+
+  async function copy(text: string, what: string) {
+    try {
+      await api.copyText(text);
+      push(`${what} copied`);
+    } catch (error) {
+      fail(error, "Not copied");
+    }
+  }
+
+  async function open(url: string) {
+    try {
+      await api.openLink(url);
+    } catch (error) {
+      fail(error, "Not opened");
+    }
+  }
+
+  async function save(item: Item) {
+    if (api.saveFile === undefined) {
+      return;
+    }
+    mark(item.id, true);
+    try {
+      const path = await api.saveFile(item.id);
+      if (path !== null) {
+        push(`Saved to ${path}`);
+        void loadFeed();
+      }
+    } catch (error) {
+      fail(error, "Not saved");
+    } finally {
+      mark(item.id, false);
+    }
+  }
+
+  async function pin(item: Item, pinned: boolean) {
+    mark(item.id, true);
+    try {
+      await api.pin(item.id, pinned);
+      await loadFeed();
+    } catch (error) {
+      fail(error, pinned ? "Not pinned" : "Not unpinned");
+    } finally {
+      mark(item.id, false);
+    }
+  }
+
+  async function burn(item: Item) {
+    setBurning(null);
+    mark(item.id, true);
+    try {
+      await api.burn(item.id);
+      setItems((list) => list?.filter((i) => i.id !== item.id) ?? null);
+      push("Burned on every device");
+      void loadFeed();
+    } catch (error) {
+      fail(error, "Not burned");
+    } finally {
+      mark(item.id, false);
+    }
+  }
+
+  const savePad = useCallback(
+    async (text: string) => {
+      padEpoch.current += 1;
+      try {
+        await api.setPad(text);
+      } catch (error) {
+        lost(error);
+        throw error;
+      } finally {
+        padEpoch.current += 1;
+      }
+    },
+    [api, lost],
+  );
+
+  async function sync() {
+    setSyncing(true);
+    try {
+      const report = await api.sync();
+      const reached = report.peers.filter((p) => p.reached).length;
+      const total = report.peers.length;
+      push(total === 0 ? "No other devices yet" : `Reached ${reached} of ${total} devices`);
+      void refresh();
+    } catch (error) {
+      fail(error, "Sync failed");
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  return (
+    <div className="min-h-full">
+      <StatusBar
+        status={up ? status : null}
+        query={query}
+        syncing={syncing}
+        offline={connection.state === "down"}
+        onQuery={setQuery}
+        onSync={() => void sync()}
+        onPair={() => setDialog("pair")}
+        onSettings={() => setDialog("settings")}
+      />
+      <main className="mx-auto flex max-w-2xl flex-col gap-3 px-4 pt-3 pb-16">
+        {connection.state === "connecting" && (
+          <p className="py-16 text-center text-muted" aria-busy="true">
+            Connecting to scripd…
+          </p>
+        )}
+        {connection.state === "down" && (
+          <Unreachable message={connection.message} onRetry={() => void connect()} />
+        )}
+        {up && (
+          <>
+            <Composer onAdd={add} onAddFiles={api.addFiles === undefined ? undefined : addFiles} />
+            <Scratchpad remote={pad} onSave={savePad} />
+            <Feed
+              items={items}
+              query={query}
+              nowMs={nowMs}
+              error={feedError}
+              busy={busy}
+              onCopy={(text, what) => void copy(text, what)}
+              onOpen={(url) => void open(url)}
+              onSave={api.saveFile === undefined ? undefined : (item) => void save(item)}
+              onPin={(item, pinned) => void pin(item, pinned)}
+              onBurn={setBurning}
+            />
+          </>
+        )}
+      </main>
+
+      {burning !== null && (
+        <Dialog title="Burn this clip?" role="alertdialog" onClose={() => setBurning(null)}>
+          <p className="mb-1 font-medium break-words">{describe(burning)}</p>
+          <p className="mb-4 text-muted">
+            It is destroyed on every device and cannot be brought back.
+          </p>
+          <div className="flex gap-2">
+            <button type="button" className="btn btn-danger" onClick={() => void burn(burning)}>
+              Burn
+            </button>
+            <button
+              type="button"
+              className="btn ml-auto"
+              data-autofocus
+              onClick={() => setBurning(null)}
+            >
+              Keep it
+            </button>
+          </div>
+        </Dialog>
+      )}
+
+      {dialog === "pair" && status !== null && (
+        <PairingDialog
+          api={api}
+          paired={status.paired}
+          onClose={() => setDialog(null)}
+          onPaired={() => void refresh()}
+          onCopy={(text, what) => void copy(text, what)}
+        />
+      )}
+
+      {dialog === "settings" && status !== null && (
+        <SettingsDialog
+          api={api}
+          status={status}
+          nowMs={nowMs}
+          onClose={() => setDialog(null)}
+          onChanged={(message) => {
+            push(message);
+            void refresh();
+          }}
+        />
+      )}
+
+      <NoticeStack notices={notices} />
+    </div>
+  );
+}
+
+function Unreachable({
+  message,
+  onRetry,
+}: { readonly message: string; readonly onRetry: () => void }) {
+  return (
+    <section role="alert" className="slip mt-6 p-5">
+      <h2 className="mb-1.5 text-[15px] font-semibold">Scrip can’t reach scripd</h2>
+      <p className="mb-3 text-muted">
+        scripd keeps this device’s clips and syncs them. The app starts it when it can; this time
+        that did not work.
+      </p>
+      <p className="mb-4 rounded-md bg-paper px-3 py-2 font-mono text-[12px] break-words">
+        {message}
+      </p>
+      <p className="mb-4 text-[13px]">
+        Start it in a terminal with <code className="font-mono">scripd</code>, or once for good with{" "}
+        <code className="font-mono">systemctl --user enable --now scripd</code>, then try again.
+      </p>
+      <button type="button" className="btn btn-primary" onClick={onRetry} data-autofocus>
+        Try again
+      </button>
+    </section>
+  );
+}

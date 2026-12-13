@@ -1,0 +1,167 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
+import { ApiError, type PairingHandlers, type ScripApi } from "../api.js";
+import { createMockApi } from "../mock.js";
+import { PairingDialog } from "./Pairing.js";
+
+/** An api whose pairing calls the test drives by hand. */
+function manualApi() {
+  let handlers: PairingHandlers | null = null;
+  let finish: ((value: unknown) => void) | null = null;
+  let fail: ((error: unknown) => void) | null = null;
+  const api: ScripApi = {
+    ...createMockApi(),
+    invite: vi.fn((h: PairingHandlers) => {
+      handlers = h;
+      return new Promise<{ peerName: string }>((resolve, reject) => {
+        finish = resolve as (value: unknown) => void;
+        fail = reject;
+      });
+    }),
+    join: vi.fn((_ticket: string, h: PairingHandlers) => {
+      handlers = h;
+      return new Promise<{ synced: boolean }>((resolve, reject) => {
+        finish = resolve as (value: unknown) => void;
+        fail = reject;
+      });
+    }),
+    answerPairing: vi.fn(async (_approve: boolean) => {}),
+    cancelPairing: vi.fn(async () => {}),
+  };
+  return {
+    api,
+    handlers: () => {
+      if (handlers === null) throw new Error("pairing not started");
+      return handlers;
+    },
+    finish: (value: unknown) => finish?.(value),
+    fail: (error: unknown) => fail?.(error),
+  };
+}
+
+function renderDialog(api: ScripApi, paired = false) {
+  const props = {
+    onClose: vi.fn(),
+    onPaired: vi.fn(),
+    onCopy: vi.fn(),
+  };
+  render(<PairingDialog api={api} paired={paired} {...props} />);
+  return props;
+}
+
+describe("PairingDialog", () => {
+  it("shows the invite as text and QR, then the code, and approves on request", async () => {
+    const user = userEvent.setup();
+    const m = manualApi();
+    const props = renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Show an invite" }));
+    expect(screen.getByText("Creating an invite…")).toBeInTheDocument();
+
+    const ticket = "scrip://pair/abc123";
+    m.handlers().onTicket?.(ticket);
+    expect(await screen.findByText(ticket)).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: "Invite as a QR code" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Copy invite" }));
+    expect(props.onCopy).toHaveBeenCalledWith(ticket, "Invite");
+
+    m.handlers().onConfirm({ peerId: "ab", peerName: "phone", code: "482-193" });
+    const dialog = await screen.findByRole("alertdialog", { name: "Check the code" });
+    expect(dialog).toHaveTextContent("482-193");
+    expect(dialog).toHaveTextContent("phone wants to join");
+    const approve = screen.getByRole("button", { name: "Codes match, approve" });
+    expect(approve).toHaveFocus();
+    await user.click(approve);
+    expect(m.api.answerPairing).toHaveBeenCalledWith(true);
+
+    m.finish({ peerName: "phone" });
+    expect(await screen.findByText(/phone joined/)).toBeInTheDocument();
+    expect(props.onPaired).toHaveBeenCalled();
+  });
+
+  it("declines when the codes differ and reports that nobody was added", async () => {
+    const user = userEvent.setup();
+    const m = manualApi();
+    renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Show an invite" }));
+    m.handlers().onConfirm({ peerId: "ab", peerName: "phone", code: "111-111" });
+    await user.click(await screen.findByRole("button", { name: "They differ" }));
+    expect(m.api.answerPairing).toHaveBeenCalledWith(false);
+    m.fail(new ApiError("failed", "pairing declined on this device"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("pairing declined on this device");
+  });
+
+  it("cancels a running invite when closed", async () => {
+    const user = userEvent.setup();
+    const m = manualApi();
+    const props = renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Show an invite" }));
+    m.handlers().onTicket?.("scrip://pair/x");
+    await user.click(await screen.findByRole("button", { name: "Cancel" }));
+    expect(m.api.cancelPairing).toHaveBeenCalled();
+    expect(props.onClose).toHaveBeenCalled();
+  });
+
+  it("closes on Escape, cancelling the pairing", async () => {
+    const user = userEvent.setup();
+    const m = manualApi();
+    const props = renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Show an invite" }));
+    await user.keyboard("{Escape}");
+    expect(m.api.cancelPairing).toHaveBeenCalled();
+    expect(props.onClose).toHaveBeenCalled();
+  });
+
+  it("joins with a pasted invite after the code is confirmed", async () => {
+    const user = userEvent.setup();
+    const m = manualApi();
+    const props = renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Join with an invite" }));
+    const field = screen.getByLabelText("Invite from the other device");
+    expect(field).toHaveFocus();
+    await user.click(screen.getByRole("button", { name: "Join" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(/paste the invite/i);
+    expect(m.api.join).not.toHaveBeenCalled();
+
+    await user.type(field, "  scrip://pair/zzz  ");
+    await user.click(screen.getByRole("button", { name: "Join" }));
+    expect(m.api.join).toHaveBeenCalledWith("scrip://pair/zzz", expect.anything());
+    m.handlers().onConfirm({ peerId: "cd", peerName: "", code: "615-027" });
+    expect(await screen.findByText("615-027")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Codes match" }));
+    expect(m.api.answerPairing).toHaveBeenCalledWith(true);
+    m.finish({ synced: false });
+    expect(await screen.findByText(/first sync is still finishing/)).toBeInTheDocument();
+    expect(props.onPaired).toHaveBeenCalled();
+  });
+
+  it("shows why a join failed and lets the person try again", async () => {
+    const user = userEvent.setup();
+    const m = manualApi();
+    renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Join with an invite" }));
+    await user.type(screen.getByLabelText("Invite from the other device"), "scrip://pair/old");
+    await user.click(screen.getByRole("button", { name: "Join" }));
+    m.fail({ kind: "failed", message: "this device has local items or notes" });
+    expect(await screen.findByRole("alert")).toHaveTextContent("this device has local items");
+    expect(screen.getByLabelText("Invite from the other device")).toHaveValue("scrip://pair/old");
+  });
+
+  it("only offers to invite on a device that is already paired", () => {
+    renderDialog(manualApi().api, true);
+    expect(screen.queryByRole("button", { name: "Join with an invite" })).toBeNull();
+    expect(screen.getByText(/already in a mesh/)).toBeInTheDocument();
+  });
+
+  it("runs end to end against the mock", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi();
+    renderDialog(api);
+    await user.click(screen.getByRole("button", { name: "Join with an invite" }));
+    await user.type(screen.getByLabelText("Invite from the other device"), "scrip://pair/abc");
+    await user.click(screen.getByRole("button", { name: "Join" }));
+    await user.click(await screen.findByRole("button", { name: "Codes match" }));
+    await waitFor(() => expect(screen.getByText(/joined and is up to date/)).toBeInTheDocument());
+    expect((await api.status()).paired).toBe(true);
+  });
+});
