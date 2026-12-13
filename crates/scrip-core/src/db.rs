@@ -470,7 +470,7 @@ impl Db {
                 insert.execute(params![
                     item.id,
                     item.kind.as_str(),
-                    item.created_at_ms,
+                    crate::model::shown_created_ms(item.created_at_ms, seen_ms),
                     item.author,
                     item.status.as_str(),
                     item.pinned,
@@ -691,10 +691,39 @@ mod tests {
             },
         )?;
         assert_eq!(ids(db.feed(0, None, None, 10, 0)?), ["honest", "liar"]);
+        // The shown creation time is capped the same way, so it is always a valid date.
+        let shown = db.feed(0, None, None, 10, 0)?;
+        assert_eq!(shown[1].created_at_ms, t0 + MAX_CLOCK_SKEW_MS);
         // ...and it still expires a TTL after it was first seen.
         let expiry = t0 + MAX_CLOCK_SKEW_MS + DEFAULT_TTL_MS;
         assert!(ids(db.feed(expiry - 1, None, None, 10, 0)?).contains(&"liar".to_owned()));
         assert!(!ids(db.feed(expiry, None, None, 10, 0)?).contains(&"liar".to_owned()));
+        Ok(())
+    }
+
+    #[test]
+    fn shown_creation_times_stay_within_valid_dates() -> Result<()> {
+        let mut db = Db::open_in_memory()?;
+        let t0 = 1_800_000_000_000;
+        // Pinned, so neither ever expires from the feed: a bad time must still be shown safely.
+        let mut ancient = item("ancient", 0, true, "x");
+        ancient.created_at_ms = i64::MIN;
+        let mut future = item("future", 0, true, "y");
+        future.created_at_ms = i64::MAX;
+        db.save(
+            b"s",
+            &SaveSet {
+                view: Some(&[ancient, future]),
+                now_ms: t0,
+                ..Default::default()
+            },
+        )?;
+        let shown = db.feed(t0, None, None, 10, 0)?;
+        let at = |id: &str| shown.iter().find(|i| i.id == id).map(|i| i.created_at_ms);
+        assert_eq!(at("ancient"), Some(0));
+        assert_eq!(at("future"), Some(t0 + MAX_CLOCK_SKEW_MS));
+        assert_eq!(crate::model::shown_created_ms(i64::MIN, i64::MAX), 0);
+        assert_eq!(crate::model::shown_created_ms(5, i64::MAX), 5);
         Ok(())
     }
 

@@ -27,6 +27,15 @@ pub const EMPTY_BLOB_HASH: &str =
     "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262";
 /// Remote clocks may run ahead; created times further in the future are clamped when sorting.
 pub const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
+
+/// The creation time shown for an item: a peer may write any `i64` into the CRDT, so it is
+/// kept between the epoch and [`MAX_CLOCK_SKEW_MS`] after this device first saw the item (the
+/// same cap the feed order uses). Every value is then a valid date for any client.
+pub fn shown_created_ms(created_at_ms: i64, first_seen_ms: i64) -> i64 {
+    created_at_ms
+        .min(first_seen_ms.saturating_add(MAX_CLOCK_SKEW_MS))
+        .max(0)
+}
 /// Upper bound on one serialized (JSON) content record: every field at its cap with
 /// worst-case JSON escaping (6 bytes per input byte), plus framing.
 pub const MAX_CONTENT_RECORD: usize =

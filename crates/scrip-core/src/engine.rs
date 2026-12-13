@@ -385,7 +385,11 @@ impl Engine {
 
     pub fn item(&self, id: &str) -> Result<Item> {
         let mut meta = self.effective(self.doc.item(id)?);
-        meta.expires_at_ms = Self::clamped_expiry(&meta, &self.db.first_seen()?, now_ms());
+        let first_seen = self.db.first_seen()?;
+        let now = now_ms();
+        meta.expires_at_ms = Self::clamped_expiry(&meta, &first_seen, now);
+        let seen = first_seen.get(&meta.id).copied().unwrap_or(now);
+        meta.created_at_ms = crate::model::shown_created_ms(meta.created_at_ms, seen);
         let content = if meta.status == ItemStatus::Burned {
             None
         } else {
