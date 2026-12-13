@@ -22,6 +22,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -497,10 +498,49 @@ pub fn call_cancellable(
     prompts: &mut dyn ClientPrompts,
     cancel: &Cancel,
 ) -> Result<Response> {
+    call_inner(socket, request, prompts, cancel, None)
+}
+
+/// [`call`] for a request that needs no person, giving up when the daemon stays silent for
+/// `idle` (any one read or write waiting that long). The error then says scripd did not answer.
+/// Not for pairing, whose questions wait on a person.
+pub fn call_with_timeout(socket: &Path, request: &Request, idle: Duration) -> Result<Response> {
+    call_inner(
+        socket,
+        request,
+        &mut NoClientPrompts,
+        &Cancel::default(),
+        Some(idle),
+    )
+    .map_err(|e| match e {
+        CoreError::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            CoreError::Invalid(format!("{NO_ANSWER} within {} s", idle.as_secs().max(1)))
+        }
+        other => other,
+    })
+}
+
+/// How [`call_with_timeout`] reports a silent daemon (clients match on this prefix).
+pub const NO_ANSWER: &str = "scripd did not answer";
+
+fn call_inner(
+    socket: &Path,
+    request: &Request,
+    prompts: &mut dyn ClientPrompts,
+    cancel: &Cancel,
+    idle: Option<Duration>,
+) -> Result<Response> {
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
     let stream = connect(socket)?;
+    stream.set_read_timeout(idle)?;
+    stream.set_write_timeout(idle)?;
     cancel.track(&stream)?;
     let mut writer = stream.try_clone()?;
     let mut reader = BufReader::new(stream);
@@ -743,6 +783,31 @@ mod tests {
         early.cancel();
         let result = call_cancellable(&path, &Request::Status, &mut NoClientPrompts, &early);
         assert!(matches!(result, Err(CoreError::Invalid(m)) if m == "cancelled"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_silent_daemon_times_out_as_not_answering() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scrip.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path)?;
+        let server = std::thread::spawn(move || {
+            // Accepts and reads the request, then stays silent until the client gives up.
+            if let Ok((stream, _)) = listener.accept() {
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let _ = reader.read_line(&mut line);
+            }
+        });
+        let started = std::time::Instant::now();
+        let result = call_with_timeout(&path, &Request::Status, Duration::from_millis(200));
+        assert!(
+            matches!(&result, Err(CoreError::Invalid(m)) if m.starts_with(NO_ANSWER)),
+            "{result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let _ = server.join();
         Ok(())
     }
 
