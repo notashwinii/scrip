@@ -1,0 +1,7 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Base application theme. The window background shows behind the status and navigation
+         bars, so it matches the page's paper colour. -->
+    <style name="Theme.scrip_app" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/paper</item>
+    </style>
+</resources>

@@ -60,9 +60,19 @@ function pairingChannel(session: string, handlers: PairingHandlers): Channel<Pai
   return events;
 }
 
-/** The desktop implementation: every call is a command handled by the app's native side. */
-export function createTauriApi(): ScripApi {
+/** Whether the window is the Android app, where the service runs inside the app. */
+export function isAndroid(userAgent: string): boolean {
+  return /\bAndroid\b/.test(userAgent);
+}
+
+/**
+ * The app's implementation: every call is a command handled by the app's native side, which
+ * talks to `scripd` on the desktop and runs the service itself on Android (`embedded`). The
+ * commands are the same on both.
+ */
+export function createTauriApi(options: { readonly embedded?: boolean } = {}): ScripApi {
   return {
+    embedded: options.embedded === true,
     connect: () => call<Status>("connect"),
     status: () => call<Status>("status"),
     devices: () => call<Device[]>("devices"),

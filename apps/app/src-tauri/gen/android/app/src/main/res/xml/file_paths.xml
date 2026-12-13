@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only the web view's camera captures (getExternalFilesDir(DIRECTORY_PICTURES)) are ever
+     handed out through this provider; nothing else of the app's is reachable through it. -->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+  <external-files-path name="camera" path="Pictures/" />
+</paths>

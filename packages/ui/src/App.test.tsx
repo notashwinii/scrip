@@ -122,6 +122,20 @@ describe("ScripApp", () => {
     expect(await screen.findByText("Nothing here yet")).toBeInTheDocument();
   });
 
+  it("never mentions scripd when the service runs inside the app", async () => {
+    const user = userEvent.setup();
+    const api = { ...createMockApi({ unreachable: true }), embedded: true };
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    expect(screen.getByText("Starting Scrip…")).toBeInTheDocument();
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Scrip couldn’t open your clips");
+    expect(alert).not.toHaveTextContent("scripd keeps");
+    expect(alert).not.toHaveTextContent("systemctl");
+    api.setReachable(true);
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Nothing here yet")).toBeInTheDocument();
+  });
+
   it("drops to the error screen when scripd goes away mid-session", async () => {
     const user = userEvent.setup();
     const api = createMockApi({ seed: true });

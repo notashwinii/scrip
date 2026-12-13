@@ -1,7 +1,7 @@
 //! Everything the frontend can ask for, as plain async methods on [`Scrip`]. The Tauri command
-//! handlers in [`crate::desktop`] only unwrap their arguments and call these, so the same
-//! layer serves the desktop app, a future mobile build (with an in-process backend), and the
-//! tests (which drive it with no window at all).
+//! handlers in [`crate::handlers`] only unwrap their arguments and call these, so the same
+//! layer serves the desktop app, the mobile app (with an in-process backend), and the tests
+//! (which drive it with no window at all).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use scrip_core::service::{Request, Response};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, FileSource};
 use crate::error::{CommandError, CommandResult};
 use crate::pairing::{NativeConfirm, PairingSession, PairingSink, Role, check_session_id};
 use crate::view::{
@@ -111,6 +111,12 @@ impl Scrip {
         Ok(ItemView::from_item(&item, true))
     }
 
+    /// Adds a file item named `name` from an open source (e.g. a file shared from another app).
+    pub async fn add_stream(&self, name: &str, source: FileSource) -> CommandResult<ItemView> {
+        let item = self.backend.add_stream(name, source).await?;
+        Ok(ItemView::from_item(&item, true))
+    }
+
     pub async fn pin(&self, id: String, pinned: bool) -> CommandResult<()> {
         self.done(Request::Pin { id, pinned }).await
     }
@@ -152,6 +158,12 @@ impl Scrip {
     pub async fn save_file(&self, id: &str, target: &Path) -> CommandResult<PathBuf> {
         let (_, path) = self.backend.save_file(id, target).await?;
         Ok(path)
+    }
+
+    /// Writes file item `id` into `out`, a destination already open for writing (a document the
+    /// person created in the system's file picker). Returns the bytes written.
+    pub async fn write_file_into(&self, id: &str, out: std::fs::File) -> CommandResult<u64> {
+        self.backend.write_file_into(id, out).await
     }
 
     /// Invites another device as pairing session `session` (an id the window chose): `sink`
@@ -303,17 +315,8 @@ pub struct SpoolChoice {
 
 /// Whether `c` could hide or reorder what a confirmation shows: control characters (which URL
 /// parsing silently drops), direction marks and overrides, and invisible format characters.
-fn is_deceptive(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061C}'
-                | '\u{200B}'..='\u{200F}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2060}'..='\u{2064}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{FEFF}'
-        )
+pub(crate) fn is_deceptive(c: char) -> bool {
+    c.is_control() || scrip_core::files::is_format_char(c)
 }
 
 /// The spool URL the person typed, checked and made canonical before they are asked to
@@ -470,6 +473,10 @@ mod tests {
             "https://spool.example.com/\u{1b}[2J",
             "\u{FEFF}https://spool.example.com",
             "https://spool.example.com\u{061C}",
+            "https://spool.\u{00AD}example.com",
+            "https://spool.\u{180E}example.com",
+            "https://spool.example.com/\u{FFF9}live",
+            "https://spool.example.com/\u{E0041}live",
         ] {
             let refused = spool_choice(Some(sneaky));
             assert!(refused.is_err(), "{sneaky:?}");
@@ -491,7 +498,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, desktop))]
     #[tokio::test]
     async fn a_missing_daemon_is_reported_as_unreachable() -> Result<(), Box<dyn std::error::Error>>
     {
@@ -508,15 +515,11 @@ mod tests {
     }
 
     #[test]
-    fn answering_without_a_pairing_does_nothing() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let scrip = Scrip::new(Backend::socket(
-            dir.path().join("scrip.sock"),
-            crate::daemon::Launcher::default(),
-        ));
+    fn answering_without_a_pairing_does_nothing() {
+        let (handle, _starter) = crate::backend::ServiceHandle::starting();
+        let scrip = Scrip::new(Backend::InProcess(handle));
         assert!(!scrip.answer_pairing("s", true));
         scrip.cancel_pairing("s");
         scrip.cancel_current_pairing();
-        Ok(())
     }
 }

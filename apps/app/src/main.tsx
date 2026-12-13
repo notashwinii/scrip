@@ -2,7 +2,7 @@ import "@scrip/ui/styles.css";
 import { ErrorBoundary, type ScripApi, ScripApp, createMockApi } from "@scrip/ui";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { createTauriApi } from "./tauriApi.js";
+import { createTauriApi, isAndroid } from "./tauriApi.js";
 
 /**
  * Inside the app window the native side answers; in a plain browser during development (or
@@ -19,7 +19,7 @@ function chooseApi(): ScripApi | null {
       latencyMs: 120,
     });
   }
-  return native ? createTauriApi() : null;
+  return native ? createTauriApi({ embedded: isAndroid(navigator.userAgent) }) : null;
 }
 
 const root = document.getElementById("root");

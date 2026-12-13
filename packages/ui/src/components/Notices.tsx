@@ -46,7 +46,7 @@ export function NoticeStack({ notices }: { readonly notices: readonly Notice[] }
   return (
     <output
       aria-live="polite"
-      className="pointer-events-none fixed inset-x-0 bottom-3 z-50 flex flex-col items-center gap-2 px-3"
+      className="pointer-events-none fixed inset-x-0 bottom-[calc(0.75rem_+_var(--safe-bottom))] z-50 flex flex-col items-center gap-2 px-3"
     >
       {notices.map((n) => (
         <span

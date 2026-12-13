@@ -1,0 +1,493 @@
+//! The Android app's path end to end, on the host: a service owned by the app (started in the
+//! background while requests wait for it, as on a phone), "Share to Scrip" routing text, links
+//! and files into it, and the background sync loop syncing two such devices.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use scrip_app::backend::{Backend, FileSource, ServiceHandle};
+use scrip_app::commands::Scrip;
+use scrip_app::error::ErrorKind;
+use scrip_app::inprocess::{self, SyncTrigger};
+use scrip_app::pairing::PairingSink;
+use scrip_app::share::{self, OpenFuture, SharedEntry, StreamOpener};
+use scrip_app::view::PairingEvent;
+use scrip_core::ItemKind;
+use scrip_core::model::MAX_INLINE_TEXT;
+use scrip_core::service::{Service, ServiceConfig};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const OWN: &str = "com.ashwini.scrip";
+
+/// Content URIs backed by files in a temp directory, standing in for the content resolver.
+struct TempProvider(HashMap<String, PathBuf>);
+
+impl StreamOpener for TempProvider {
+    fn open<'a>(&'a self, uri: &'a str) -> OpenFuture<'a> {
+        Box::pin(async move {
+            let path = self
+                .0
+                .get(uri)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, uri.to_owned()))?;
+            Ok(FileSource::File(std::fs::File::open(path)?))
+        })
+    }
+}
+
+/// The phone's configuration, kept offline on loopback so the test needs no network.
+fn phone_config(app_data: &Path, name: &str) -> Result<ServiceConfig, Box<dyn std::error::Error>> {
+    let mut config = inprocess::service_config(app_data, name.into());
+    config.offline = true;
+    config.bind = "127.0.0.1:0".parse()?;
+    Ok(config)
+}
+
+/// An app whose service starts in the background; returns once it is up.
+async fn phone(
+    app_data: &Path,
+    name: &str,
+) -> Result<(Arc<Scrip>, Arc<Service>), Box<dyn std::error::Error>> {
+    let (handle, starter) = ServiceHandle::starting();
+    let scrip = Arc::new(Scrip::new(Backend::InProcess(handle.clone())));
+    // A request made while the service is starting waits for it.
+    let early = tokio::spawn({
+        let scrip = scrip.clone();
+        async move { scrip.connect().await }
+    });
+    let service = inprocess::start(phone_config(app_data, name)?, starter)
+        .await
+        .ok_or("the service did not start")?;
+    let status = early.await??;
+    assert_eq!(status.device_name, name);
+    assert!(handle.now().is_some());
+    Ok((scrip, service))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_text_links_and_files_arrive_as_items() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (scrip, _service) = phone(&dir.path().join("app"), "Pixel 8").await?;
+    assert!(dir.path().join("app").join(inprocess::DATA_SUBDIR).is_dir());
+
+    let photo: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let photo_path = dir.path().join("IMG_0001");
+    std::fs::write(&photo_path, &photo)?;
+    let long_text = "line of a long log\n".repeat(MAX_INLINE_TEXT / 10);
+    let provider = TempProvider(HashMap::from([(
+        "content://com.android.providers.media/images/1".to_owned(),
+        photo_path,
+    )]));
+
+    let entries = vec![
+        SharedEntry::Text {
+            text: "the wifi password is on the fridge".into(),
+        },
+        SharedEntry::Text {
+            text: "https://example.com/article?utm_source=share".into(),
+        },
+        SharedEntry::Text {
+            text: long_text.clone(),
+        },
+        SharedEntry::Stream {
+            uri: "content://com.android.providers.media/images/1".into(),
+            name: Some("IMG_0001".into()),
+            size: Some(photo.len() as u64),
+            mime: Some("image/jpeg".into()),
+        },
+        // Refused: the app's own provider, a file URI, and a stream too large to take.
+        SharedEntry::Stream {
+            uri: "content://com.ashwini.scrip.fileprovider/my_cache_images/x".into(),
+            name: Some("x".into()),
+            size: Some(1),
+            mime: None,
+        },
+        SharedEntry::Stream {
+            uri: "file:///etc/passwd".into(),
+            name: Some("passwd".into()),
+            size: None,
+            mime: None,
+        },
+        SharedEntry::Stream {
+            uri: "content://com.android.providers.media/videos/9".into(),
+            name: Some("film.mp4".into()),
+            size: Some(scrip_core::files::MAX_FILE_SIZE + 1),
+            mime: Some("video/mp4".into()),
+        },
+        // The provider lost it between share and read.
+        SharedEntry::Stream {
+            uri: "content://com.android.providers.media/images/404".into(),
+            name: Some("gone.png".into()),
+            size: Some(10),
+            mime: Some("image/png".into()),
+        },
+    ];
+    let report = share::route(&scrip, share::plan(entries, OWN), Arc::new(provider)).await;
+    assert_eq!(report.saved.len(), 4, "{:?}", report.failed);
+    assert_eq!(report.failed.len(), 4, "{:?}", report.failed);
+    assert!(report.failed[0].contains("its own files"));
+    assert!(report.failed[1].contains("only shared content"));
+    assert!(report.failed[2].contains("larger than"));
+    assert!(report.failed[3].contains("gone.png could not be read"));
+    assert_eq!(
+        report.summary().as_deref(),
+        Some("Saved 4 of 8 to Scrip. x: Scrip does not share its own files with itself")
+    );
+
+    let feed = scrip.feed(None, None).await?;
+    let text = feed
+        .iter()
+        .find(|i| i.kind == ItemKind::Text)
+        .ok_or("no text item")?;
+    assert_eq!(
+        text.text.as_deref(),
+        Some("the wifi password is on the fridge")
+    );
+    let link = feed
+        .iter()
+        .find(|i| i.kind == ItemKind::Link)
+        .and_then(|i| i.link.clone())
+        .ok_or("no link item")?;
+    assert_eq!(link.url, "https://example.com/article");
+    assert_eq!(link.raw_url, "https://example.com/article?utm_source=share");
+
+    let files: Vec<_> = feed.iter().filter(|i| i.kind == ItemKind::File).collect();
+    assert_eq!(files.len(), 2);
+    let photo_item = files
+        .iter()
+        .find(|i| i.file.as_ref().is_some_and(|f| f.name == "IMG_0001.jpg"))
+        .ok_or("no photo item")?;
+    let text_file = files
+        .iter()
+        .find(|i| {
+            i.file
+                .as_ref()
+                .is_some_and(|f| f.name == share::LONG_TEXT_NAME)
+        })
+        .ok_or("no long-text file")?;
+
+    // Saving into an open destination (what Android's "create document" hands over).
+    let out_path = dir.path().join("saved.jpg");
+    let written = scrip
+        .write_file_into(&photo_item.id, std::fs::File::create(&out_path)?)
+        .await?;
+    assert_eq!(written, photo.len() as u64);
+    assert_eq!(std::fs::read(&out_path)?, photo);
+    let saved = scrip
+        .save_file(&text_file.id, &dir.path().join("out").join("log.txt"))
+        .await;
+    // The folder does not exist: saving into it fails without creating anything.
+    assert!(saved.is_err());
+    std::fs::create_dir(dir.path().join("out"))?;
+    let saved = scrip
+        .save_file(&text_file.id, &dir.path().join("out").join("log.txt"))
+        .await?;
+    assert_eq!(std::fs::read_to_string(saved)?, long_text);
+    Ok(())
+}
+
+/// Counts every stream opened, so a test can show nothing was read.
+struct Counting(TempProvider, Arc<std::sync::atomic::AtomicUsize>);
+
+impl StreamOpener for Counting {
+    fn open<'a>(&'a self, uri: &'a str) -> OpenFuture<'a> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.0.open(uri)
+    }
+}
+
+fn shared_note_and_file(dir: &Path) -> std::io::Result<(Vec<SharedEntry>, TempProvider)> {
+    let path = dir.join("doc");
+    std::fs::write(&path, b"%PDF-1.7 not really")?;
+    let entries = vec![
+        SharedEntry::Text {
+            text: "a note from another app".into(),
+        },
+        SharedEntry::Stream {
+            uri: "content://com.example.files/doc/1".into(),
+            name: Some("report.pdf".into()),
+            size: Some(19),
+            mime: Some("application/pdf".into()),
+        },
+        SharedEntry::Stream {
+            uri: "file:///data/data/com.ashwini.scrip/files/scrip/meta".into(),
+            name: Some("meta".into()),
+            size: None,
+            mime: None,
+        },
+    ];
+    let provider = TempProvider(HashMap::from([(
+        "content://com.example.files/doc/1".to_owned(),
+        path,
+    )]));
+    Ok((entries, provider))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_share_reads_and_saves_nothing() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (scrip, _service) = phone(&dir.path().join("app"), "phone").await?;
+    let (entries, provider) = shared_note_and_file(dir.path())?;
+    let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked = Arc::new(std::sync::Mutex::new(None::<String>));
+    let report = share::confirm_and_route(
+        &scrip,
+        share::plan(entries, OWN),
+        Arc::new(Counting(provider, opened.clone())),
+        |question| {
+            let asked = asked.clone();
+            async move {
+                *asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(question);
+                false
+            }
+        },
+    )
+    .await;
+    assert!(report.is_none());
+    assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(scrip.feed(None, None).await?.is_empty());
+    let asked = asked.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let asked = asked.ok_or("the person was not asked")?;
+    assert!(asked.contains("a note from another app"), "{asked}");
+    assert!(asked.contains("report.pdf"), "{asked}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_share_saves_exactly_what_was_listed() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (scrip, _service) = phone(&dir.path().join("app"), "phone").await?;
+    let (entries, provider) = shared_note_and_file(dir.path())?;
+    let opened = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let report = share::confirm_and_route(
+        &scrip,
+        share::plan(entries, OWN),
+        Arc::new(Counting(provider, opened.clone())),
+        |question| async move {
+            assert!(question.contains("2 items"), "{question}");
+            assert!(
+                question.contains("1 other item(s) cannot be saved"),
+                "{question}"
+            );
+            true
+        },
+    )
+    .await
+    .ok_or("cancelled")?;
+    assert_eq!(report.saved.len(), 2);
+    assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+    // Only the listed file was read.
+    assert_eq!(opened.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let feed = scrip.feed(None, None).await?;
+    assert_eq!(feed.len(), 2);
+    assert!(
+        feed.iter()
+            .any(|i| i.text.as_deref() == Some("a note from another app"))
+    );
+    assert!(
+        feed.iter()
+            .any(|i| i.file.as_ref().is_some_and(|f| f.name == "report.pdf"))
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_that_cannot_start_reports_why() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    // The data directory's place is taken by a file.
+    let app_data = dir.path().join("app");
+    std::fs::create_dir(&app_data)?;
+    std::fs::write(app_data.join(inprocess::DATA_SUBDIR), b"not a directory")?;
+    let (handle, starter) = ServiceHandle::starting();
+    let scrip = Scrip::new(Backend::InProcess(handle));
+    assert!(
+        inprocess::start(phone_config(&app_data, "phone")?, starter)
+            .await
+            .is_none()
+    );
+    let err = scrip.status().await.err().ok_or("expected an error")?;
+    assert_eq!(err.kind, ErrorKind::Unreachable);
+    assert!(
+        err.message.starts_with("Scrip could not start"),
+        "{}",
+        err.message
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sync_loop_carries_shares_to_a_paired_device() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (phone_app, phone_service) = phone(&dir.path().join("phone"), "phone").await?;
+    let (laptop_app, laptop_service) = phone(&dir.path().join("laptop"), "laptop").await?;
+
+    // Pair them; the window answers the code here (no system dialog in a test).
+    let (ticket_tx, ticket_rx) = std::sync::mpsc::channel();
+    let inviting = tokio::spawn({
+        let app = laptop_app.clone();
+        let approver = laptop_app.clone();
+        let sink: Arc<dyn PairingSink> = Arc::new(move |event| match event {
+            PairingEvent::Ticket { ticket } => {
+                let _ = ticket_tx.send(ticket);
+            }
+            PairingEvent::Confirm { .. } => {
+                approver.answer_pairing("laptop-invite", true);
+            }
+            PairingEvent::Started { .. } => {}
+        });
+        async move { app.invite("laptop-invite", sink).await }
+    });
+    let ticket =
+        tokio::task::spawn_blocking(move || ticket_rx.recv_timeout(Duration::from_secs(30)))
+            .await??;
+    let approver = phone_app.clone();
+    let sink: Arc<dyn PairingSink> = Arc::new(move |event| {
+        if let PairingEvent::Confirm { .. } = event {
+            approver.answer_pairing("phone-join", true);
+        }
+    });
+    phone_app.join(&ticket, "phone-join", sink).await?;
+    inviting.await??;
+    assert_eq!(phone_app.devices().await?.len(), 2);
+
+    // The phone's sync loop, in the foreground, sends what was shared without being asked.
+    let trigger = Arc::new(SyncTrigger::new(true));
+    let syncing = tokio::spawn(inprocess::sync_loop(
+        phone_service.clone(),
+        trigger.clone(),
+        Duration::from_secs(3600),
+    ));
+    let report = share::route(
+        &phone_app,
+        share::plan(
+            vec![SharedEntry::Text {
+                text: "shared from the phone".into(),
+            }],
+            OWN,
+        ),
+        Arc::new(TempProvider(HashMap::new())),
+    )
+    .await;
+    assert_eq!(report.summary().as_deref(), Some("Saved to Scrip"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let feed = laptop_app.feed(None, None).await?;
+        if feed
+            .iter()
+            .any(|i| i.text.as_deref() == Some("shared from the phone"))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the share never arrived"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    syncing.abort();
+    drop(laptop_service);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn framed_socket_streams_import_and_reject_truncation() -> TestResult {
+    use tokio::io::AsyncWriteExt;
+
+    fn parse_token(hex: &str) -> Result<[u8; share::STREAM_TOKEN_LEN], &'static str> {
+        if hex.len() != share::STREAM_TOKEN_LEN * 2 {
+            return Err("unexpected token length");
+        }
+        let mut out = [0u8; share::STREAM_TOKEN_LEN];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| "bad hex")?;
+        }
+        Ok(out)
+    }
+
+    struct SocketOpener {
+        streams_dir: PathBuf,
+        payloads: HashMap<String, (Vec<u8>, bool)>,
+    }
+
+    impl StreamOpener for SocketOpener {
+        fn open<'a>(&'a self, uri: &'a str) -> OpenFuture<'a> {
+            Box::pin(async move {
+                let (bytes, complete) = self
+                    .payloads
+                    .get(uri)
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, uri))?
+                    .clone();
+                let listener = share::bind_stream_socket(&self.streams_dir)?;
+                let sock_path = listener.socket_path().to_owned();
+                let token = parse_token(&listener.token_hex()).map_err(std::io::Error::other)?;
+                tokio::spawn(async move {
+                    if let Ok(mut sock) = tokio::net::UnixStream::connect(&sock_path).await {
+                        let _ = sock.write_all(&token).await;
+                        for chunk in bytes.chunks(16 * 1024) {
+                            let len = u32::try_from(chunk.len()).unwrap_or(0);
+                            let _ = sock.write_all(&len.to_be_bytes()).await;
+                            let _ = sock.write_all(chunk).await;
+                        }
+                        if complete {
+                            let _ = sock.write_all(&0u32.to_be_bytes()).await;
+                        }
+                        let _ = sock.flush().await;
+                    }
+                });
+                let stream = listener.accept(Duration::from_secs(5)).await?;
+                Ok(FileSource::Stream(stream))
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let (scrip, _service) = phone(&dir.path().join("phone"), "phone").await?;
+    let payload: Vec<u8> = (0..100_000u32).map(|i| (i * 13 % 251) as u8).collect();
+    let opener = SocketOpener {
+        streams_dir: dir.path().join("streams"),
+        payloads: HashMap::from([
+            (
+                "content://com.android.providers.media/good.bin".to_owned(),
+                (payload.clone(), true),
+            ),
+            (
+                "content://com.android.providers.media/cut.bin".to_owned(),
+                (b"partial".to_vec(), false),
+            ),
+        ]),
+    };
+
+    let entries = vec![
+        SharedEntry::Stream {
+            uri: "content://com.android.providers.media/good.bin".into(),
+            name: Some("good.bin".into()),
+            size: Some(payload.len() as u64),
+            mime: None,
+        },
+        SharedEntry::Stream {
+            uri: "content://com.android.providers.media/cut.bin".into(),
+            name: Some("cut.bin".into()),
+            size: Some(7),
+            mime: None,
+        },
+    ];
+    let report = share::route(&scrip, share::plan(entries, OWN), Arc::new(opener)).await;
+    assert_eq!(report.saved.len(), 1, "{:?}", report.failed);
+    assert_eq!(report.failed.len(), 1);
+    assert!(report.failed[0].contains("cut.bin"), "{:?}", report.failed);
+
+    let feed = scrip.feed(None, None).await?;
+    assert_eq!(feed.len(), 1);
+    let saved_item = &feed[0];
+    assert_eq!(
+        saved_item.file.as_ref().map(|f| f.name.as_str()),
+        Some("good.bin")
+    );
+    let out_path = dir.path().join("roundtrip.bin");
+    let saved_path = scrip.save_file(&saved_item.id, &out_path).await?;
+    assert_eq!(std::fs::read(saved_path)?, payload);
+    Ok(())
+}

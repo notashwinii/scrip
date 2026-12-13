@@ -19,7 +19,7 @@ pub const MAX_FILE_SIZE: u64 = 1024 * 1024 * 1024;
 /// this budget) are fetched on demand, when the file is read or saved.
 pub const AUTO_FETCH_BUDGET: u64 = 64 * 1024 * 1024;
 // One set of naming rules for mesh files and guest rooms (see `scrip_proto::names`).
-pub use scrip_proto::names::{MAX_FILE_NAME, sanitize_file_name};
+pub use scrip_proto::names::{MAX_FILE_NAME, is_format_char, sanitize_file_name};
 
 /// A MIME type guessed from the file name's extension, for common types only.
 pub fn guess_mime(name: &str) -> Option<&'static str> {

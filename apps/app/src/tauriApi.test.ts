@@ -17,7 +17,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   Channel: FakeChannel,
 }));
 
-const { createTauriApi, dispatchPairing } = await import("./tauriApi.js");
+const { createTauriApi, dispatchPairing, isAndroid } = await import("./tauriApi.js");
 
 describe("createTauriApi", () => {
   beforeEach(() => {
@@ -49,6 +49,19 @@ describe("createTauriApi", () => {
     expect(invoke).toHaveBeenLastCalledWith("answer_pairing", { session: "s1", approve: false });
     await api.cancelPairing("s1");
     expect(invoke).toHaveBeenLastCalledWith("cancel_pairing", { session: "s1" });
+  });
+
+  it("says whether the service runs inside the app", () => {
+    expect(createTauriApi().embedded).toBe(false);
+    expect(createTauriApi({ embedded: true }).embedded).toBe(true);
+    expect(
+      isAndroid(
+        "Mozilla/5.0 (Linux; Android 15; Pixel 8 Build/AP3A; wv) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36",
+      ),
+    ).toBe(true);
+    expect(
+      isAndroid("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko)"),
+    ).toBe(false);
   });
 
   it("turns native errors into ApiErrors with their kind", async () => {

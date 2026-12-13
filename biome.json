@@ -5,6 +5,9 @@
     "clientKind": "git",
     "useIgnoreFile": true
   },
+  "files": {
+    "ignore": ["apps/app/src-tauri/gen/**"]
+  },
   "organizeImports": {
     "enabled": true
   },

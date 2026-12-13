@@ -9,24 +9,90 @@ use std::time::Duration;
 use scrip_core::files::{MAX_FILE_SIZE, OutputFile, format_size};
 use scrip_core::service::{NoPrompts, Request, Response, Service};
 use scrip_core::{CoreError, Item};
+use tokio::sync::watch;
 
+#[cfg(all(unix, desktop))]
 use crate::daemon::Launcher;
 use crate::error::{CommandError, CommandResult};
 use crate::pairing::{PairingSession, SessionPrompter};
 
 pub enum Backend {
     /// A `scripd` listening on `path`; `launcher` starts one when none answers.
-    #[cfg(unix)]
+    #[cfg(all(unix, desktop))]
     Socket {
         path: PathBuf,
         launcher: Arc<Launcher>,
     },
-    /// The service itself, owned by this process.
-    InProcess(Arc<Service>),
+    /// The service itself, owned by this process (possibly still starting).
+    InProcess(ServiceHandle),
+}
+
+/// A [`Service`] owned by this process that may still be starting: requests made meanwhile
+/// wait for it, and fail with the reason if it could not start.
+#[derive(Clone)]
+pub struct ServiceHandle(watch::Receiver<Option<Result<Arc<Service>, String>>>);
+
+/// Completes a [`ServiceHandle`] created by [`ServiceHandle::starting`].
+pub struct ServiceStarter(watch::Sender<Option<Result<Arc<Service>, String>>>);
+
+impl ServiceHandle {
+    /// A service that is already running.
+    pub fn ready(service: Arc<Service>) -> Self {
+        let (_, rx) = watch::channel(Some(Ok(service)));
+        Self(rx)
+    }
+
+    /// A service that is starting: [`ServiceStarter::finish`] hands it over (or why not).
+    pub fn starting() -> (Self, ServiceStarter) {
+        let (tx, rx) = watch::channel(None);
+        (Self(rx), ServiceStarter(tx))
+    }
+
+    /// The service, once it has started.
+    pub async fn get(&self) -> CommandResult<Arc<Service>> {
+        let mut rx = self.0.clone();
+        let started = rx
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| CommandError::unreachable("Scrip stopped before it finished starting"))?;
+        match started.as_ref() {
+            Some(Ok(service)) => Ok(service.clone()),
+            Some(Err(why)) => Err(CommandError::unreachable(format!(
+                "Scrip could not start: {why}"
+            ))),
+            None => Err(CommandError::unreachable("Scrip is still starting")),
+        }
+    }
+
+    /// The service if it is running now (never waits).
+    pub fn now(&self) -> Option<Arc<Service>> {
+        match self.0.borrow().as_ref() {
+            Some(Ok(service)) => Some(service.clone()),
+            _ => None,
+        }
+    }
+}
+
+impl ServiceStarter {
+    pub fn finish(self, started: Result<Arc<Service>, String>) {
+        // Nobody listening just means the app is closing.
+        let _ = self.0.send(Some(started));
+    }
+}
+
+/// Async stream of file bytes (e.g. from a background Android content-resolver pipe).
+pub type ByteStream =
+    std::pin::Pin<Box<dyn futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send>>;
+
+/// Bytes for a new file item: an open file (or descriptor), bytes in memory, or a byte stream.
+pub enum FileSource {
+    File(std::fs::File),
+    Bytes(Vec<u8>),
+    Stream(ByteStream),
 }
 
 impl Backend {
-    #[cfg(unix)]
+    #[cfg(all(unix, desktop))]
     pub fn socket(path: PathBuf, launcher: Launcher) -> Self {
         Self::Socket {
             path,
@@ -34,23 +100,31 @@ impl Backend {
         }
     }
 
+    /// A service already running in this process.
+    pub fn in_process(service: Arc<Service>) -> Self {
+        Self::InProcess(ServiceHandle::ready(service))
+    }
+
     /// Makes sure something will answer requests, starting `scripd` if needed. Returns whether
     /// a daemon was started.
     pub async fn connect(&self) -> CommandResult<bool> {
         match self {
-            #[cfg(unix)]
+            #[cfg(all(unix, desktop))]
             Self::Socket { path, launcher } => {
                 let (path, launcher) = (path.clone(), launcher.clone());
                 tokio::task::spawn_blocking(move || launcher.ensure(&path)).await?
             }
-            Self::InProcess(_) => Ok(false),
+            Self::InProcess(handle) => {
+                handle.get().await?;
+                Ok(false)
+            }
         }
     }
 
     /// One request that needs no person.
     pub async fn call(&self, request: Request) -> CommandResult<Response> {
         match self {
-            #[cfg(unix)]
+            #[cfg(all(unix, desktop))]
             Self::Socket { path, .. } => {
                 let path = path.clone();
                 let idle = answer_within(&request);
@@ -60,7 +134,9 @@ impl Backend {
                 .await??;
                 Ok(response)
             }
-            Self::InProcess(service) => Ok(service.handle(request, &mut NoPrompts).await?),
+            Self::InProcess(handle) => {
+                Ok(handle.get().await?.handle(request, &mut NoPrompts).await?)
+            }
         }
     }
 
@@ -72,7 +148,7 @@ impl Backend {
         session: Arc<PairingSession>,
     ) -> CommandResult<Response> {
         match self {
-            #[cfg(unix)]
+            #[cfg(all(unix, desktop))]
             Self::Socket { path, .. } => {
                 let path = path.clone();
                 let runtime = tokio::runtime::Handle::current();
@@ -91,7 +167,8 @@ impl Backend {
                 .await??;
                 Ok(response)
             }
-            Self::InProcess(service) => {
+            Self::InProcess(handle) => {
+                let service = handle.get().await?;
                 let token = session.cancelled().clone();
                 let mut prompter = SessionPrompter(session);
                 tokio::select! {
@@ -108,7 +185,7 @@ impl Backend {
     pub async fn save_file(&self, id: &str, target: &Path) -> CommandResult<(Item, PathBuf)> {
         let (dir, name) = split_target(target)?;
         match self {
-            #[cfg(unix)]
+            #[cfg(all(unix, desktop))]
             Self::Socket { path, .. } => {
                 let (path, id) = (path.clone(), id.to_owned());
                 let saved = tokio::task::spawn_blocking(move || {
@@ -126,7 +203,8 @@ impl Backend {
                 .await??;
                 Ok(saved)
             }
-            Self::InProcess(service) => {
+            Self::InProcess(handle) => {
+                let service = handle.get().await?;
                 let (item, blob, mut reader) = service.open_file(id).await?;
                 let mut output = OutputFile::create(&dir, &name)?;
                 let mut out = tokio::fs::File::from_std(output.file()?.try_clone()?);
@@ -142,6 +220,34 @@ impl Backend {
         }
     }
 
+    /// Writes file item `id` into `out`, an already open destination (a document the person
+    /// created through the system's file picker, which hands over a descriptor rather than a
+    /// path). Only the in-process service writes this way. Returns the bytes written.
+    pub async fn write_file_into(&self, id: &str, out: std::fs::File) -> CommandResult<u64> {
+        match self {
+            #[cfg(all(unix, desktop))]
+            Self::Socket { .. } => Err(CommandError::failed(
+                "saving into an open document needs the in-process service",
+            )),
+            Self::InProcess(handle) => {
+                let service = handle.get().await?;
+                let (_, blob, mut reader) = service.open_file(id).await?;
+                // A provider may hand over a pipe rather than a file, which cannot be synced.
+                let regular = out.metadata().is_ok_and(|m| m.is_file());
+                let mut out = tokio::fs::File::from_std(out);
+                let copied = tokio::io::copy(&mut reader, &mut out).await?;
+                tokio::io::AsyncWriteExt::flush(&mut out).await?;
+                if regular {
+                    out.sync_all().await?;
+                }
+                if copied != blob.size {
+                    return Err(CommandError::failed("the stored file is incomplete"));
+                }
+                Ok(copied)
+            }
+        }
+    }
+
     /// Adds the file at `source` (a regular file of at most [`MAX_FILE_SIZE`]).
     pub async fn add_file(&self, source: &Path) -> CommandResult<Item> {
         let shown = source.display().to_string();
@@ -153,22 +259,44 @@ impl Backend {
                 "{shown} is not a regular file"
             )));
         }
-        if meta.len() > MAX_FILE_SIZE {
-            return Err(CommandError::failed(format!(
-                "{shown} is larger than the {} limit",
-                format_size(MAX_FILE_SIZE)
-            )));
-        }
+        check_size(&shown, meta.len())?;
         let name = source
             .file_name()
             .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+        self.add_stream(&name, FileSource::File(file)).await
+    }
+
+    /// Adds a file item named `name` with the bytes of `source`, streamed (never read into
+    /// memory whole). A source of known size over [`MAX_FILE_SIZE`] is refused before any byte
+    /// moves; the service also enforces the limit while streaming, for sources such as pipes
+    /// whose size is not known.
+    pub async fn add_stream(&self, name: &str, source: FileSource) -> CommandResult<Item> {
+        if let FileSource::File(file) = &source
+            && let Ok(meta) = file.metadata()
+            && meta.is_file()
+        {
+            check_size(name, meta.len())?;
+        }
         match self {
-            #[cfg(unix)]
+            #[cfg(all(unix, desktop))]
             Self::Socket { path, .. } => {
-                let path = path.clone();
+                if matches!(source, FileSource::Stream(_)) {
+                    return Err(CommandError::failed(
+                        "streaming sources need the in-process service",
+                    ));
+                }
+                let (path, name) = (path.clone(), name.to_owned());
                 let response = tokio::task::spawn_blocking(move || {
-                    let mut file = file;
-                    scrip_core::service::ipc::send_file(&path, &name, &mut file)
+                    let mut reader: Box<dyn std::io::Read + Send> = match source {
+                        FileSource::File(file) => Box::new(file),
+                        FileSource::Bytes(bytes) => Box::new(std::io::Cursor::new(bytes)),
+                        FileSource::Stream(_) => {
+                            return Err(CoreError::Invalid(
+                                "streaming sources need the in-process service".into(),
+                            ));
+                        }
+                    };
+                    scrip_core::service::ipc::send_file(&path, &name, &mut reader)
                 })
                 .await??;
                 match response {
@@ -176,12 +304,36 @@ impl Backend {
                     _ => Err(CommandError::failed("unexpected reply from scripd")),
                 }
             }
-            Self::InProcess(service) => {
-                let stream = tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
-                Ok(service.add_file(&name, stream).await?)
+            Self::InProcess(handle) => {
+                let service = handle.get().await?;
+                let item = match source {
+                    FileSource::File(file) => {
+                        let stream =
+                            tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file));
+                        service.add_file(name, stream).await?
+                    }
+                    FileSource::Bytes(bytes) => {
+                        let chunk: std::io::Result<bytes::Bytes> = Ok(bytes.into());
+                        service
+                            .add_file(name, futures_util::stream::iter([chunk]))
+                            .await?
+                    }
+                    FileSource::Stream(stream) => service.add_file(name, stream).await?,
+                };
+                Ok(item)
             }
         }
     }
+}
+
+fn check_size(shown: &str, len: u64) -> CommandResult<()> {
+    if len > MAX_FILE_SIZE {
+        return Err(CommandError::failed(format!(
+            "{shown} is larger than the {} limit",
+            format_size(MAX_FILE_SIZE)
+        )));
+    }
+    Ok(())
 }
 
 /// How long scripd may stay silent on a request before the app treats it as gone. A sync
@@ -213,14 +365,14 @@ fn split_target(target: &Path) -> CommandResult<(PathBuf, String)> {
 }
 
 /// Receives a file from `scripd` into a temporary file beside the chosen target.
-#[cfg(unix)]
+#[cfg(all(unix, desktop))]
 struct TargetSink {
     dir: PathBuf,
     name: String,
     output: Option<OutputFile>,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, desktop))]
 impl scrip_core::service::ipc::FileSink for TargetSink {
     fn begin(&mut self, _item: &Item, _size: u64) -> scrip_core::Result<&mut dyn std::io::Write> {
         let output = self
@@ -248,5 +400,40 @@ mod tests {
         assert!(split_target(Path::new("/")).is_err());
         assert!(split_target(Path::new("report.pdf")).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn oversized_files_are_refused_by_name() {
+        assert!(check_size("a", MAX_FILE_SIZE).is_ok());
+        let err = check_size("big.iso", MAX_FILE_SIZE + 1).err();
+        assert!(err.is_some_and(|e| e.message.contains("big.iso")));
+    }
+
+    #[tokio::test]
+    async fn a_service_that_failed_to_start_is_reported_as_unreachable() {
+        let (handle, starter) = ServiceHandle::starting();
+        assert!(handle.now().is_none());
+        let waiting = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.get().await }
+        });
+        starter.finish(Err("disk full".into()));
+        let err = waiting.await.ok().and_then(Result::err);
+        let err = err.map(|e| (e.kind, e.message));
+        assert_eq!(
+            err,
+            Some((
+                crate::error::ErrorKind::Unreachable,
+                "Scrip could not start: disk full".into()
+            ))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_starter_dropped_unfinished_is_reported() {
+        let (handle, starter) = ServiceHandle::starting();
+        drop(starter);
+        let err = handle.get().await.err();
+        assert!(err.is_some_and(|e| e.kind == crate::error::ErrorKind::Unreachable));
     }
 }
