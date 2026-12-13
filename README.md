@@ -185,12 +185,15 @@ journalctl --user -u scripd -f    # follow its log
   or restart can then still find each other. The record is signed with the device's key and
   holds addresses only, never clip data.
 - **Files.** A file's bytes are stored by their BLAKE3 hash in a store inside the data
-  directory, and its name, size and hash travel like any other clip content. After a sync, a
-  device downloads missing files of up to 64 MiB in total by itself; it downloads larger files
-  when you `grab` or `get` them. Downloads are verified as they arrive, and only devices of your
-  mesh can download a file, and only while the file is still in the feed of the device serving
-  it. Names from other devices are cleaned before use, so a file is always saved inside the
-  directory you chose, under a plain name.
+  directory, and its name, size and hash travel like any other clip content. After each sync, a
+  device downloads missing files in the background (a sync never waits for them): up to 64 MiB
+  per sync, and only while files you have not pinned take less than 2 GiB on this device and at
+  least 512 MiB of disk stays free. Larger files, and files that failed to download three times,
+  are downloaded when you `grab` or `get` them; `scrip list` marks files that are not here yet.
+  Downloads are verified as they arrive and resume after a stall. Only devices of your mesh can
+  download a file, and only while the file is still in the feed of the device serving it. Names
+  from other devices are cleaned before use, so a file is always saved inside the directory you
+  chose, under a plain name.
 - **Burn.** Burning a clip deletes its content on every device and keeps it from coming back.
   For a file, that includes its bytes (removed from disk within seconds).
 - **Local data.** The data directory is private to your user (0700, database files 0600), and
