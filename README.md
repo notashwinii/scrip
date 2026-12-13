@@ -100,7 +100,7 @@ To add a third device, run `scrip invite` on any device that is already paired.
 | `scrip invite` | Invite another device, as described above. |
 | `scrip join INVITE` | Join another device's mesh. |
 | `scrip guest [-t TEXT]… [FILE]…` | Share with someone who has no Scrip: makes a [guest room](#share-with-someone-who-has-no-scrip-guest-rooms) and prints its link and QR code. |
-| `scrip guest list` / `pull [ROOM]` / `close ROOM` | Show your guest rooms, import what guests sent as clips, or delete a room. |
+| `scrip guest list` / `pull [ROOM]` / `close ROOM` | Show your guest rooms, import what guests sent as clips, or close a room. |
 
 `REF` is the 8-character reference that `scrip list` shows at the start of each line. Any unique
 ending of a clip's id of 4 characters or more works too.
@@ -181,7 +181,7 @@ gone by then. The spool keeps each drop for 48 hours and can never read it.
    | `SCRIP_SPOOL_TOTAL_MIB` / `SCRIP_SPOOL_TOTAL_ENTRIES` | `10240` / `200000` | Whole-spool limits |
    | `SCRIP_SPOOL_POW_BITS` | `20` | Proof of work for a mesh's first upload (rises as the spool fills) |
    | `SCRIP_SPOOL_UPLOAD_SLOTS` / `SCRIP_SPOOL_DOWNLOAD_SLOTS` | `32` / `256` | Concurrent transfers |
-   | `SCRIP_SPOOL_CORS_ORIGINS` | (empty: off) | Web page origins allowed to call the spool from a browser, comma-separated (`https://guest.example.com`), or `*`. Needed for [guest rooms](#share-with-someone-who-has-no-scrip-guest-rooms). |
+   | `SCRIP_SPOOL_CORS_ORIGINS` | (empty: off) | Web page origins allowed to call the spool from a browser, comma-separated (`https://guest.example.com`; plain `http` only for `localhost` and loopback addresses), or `*`. Needed for [guest rooms](#share-with-someone-who-has-no-scrip-guest-rooms). |
 
 2. On any paired device, set the spool for the whole mesh:
 
@@ -277,37 +277,60 @@ and files back.
 scrip guest -t "the slides are attached" talk.pdf     # prints a QR code and a link
 scrip guest --ttl 24h                                 # an empty room for them to send to you
 scrip guest pull                                      # import what they sent into your clips
-scrip guest close 3f9a01c2                            # delete the room now
+scrip guest close 3f9a01c2                            # close the room now
 ```
 
-- The room lives 1 hour by default (`--ttl 30m`, up to `24h`). The spool deletes everything in it
-  when it expires, and your device forgets the room then too. `scrip guest close` deletes it at
-  once.
-- Each item holds up to 25 MiB. A lone `http(s)` URL given with `-t` is shared as a link.
+- The room lives 1 hour by default (`--ttl 30m`, up to `24h`). Everything your device puts in
+  it expires with it.
+- Each item holds just under 25 MiB (25 MiB minus 512 bytes). A lone `http(s)` URL given with
+  `-t` is shared as a link.
 - The room uses the mesh's spool, or `--spool URL`. The spool must allow the guest page's origin
   in `SCRIP_SPOOL_CORS_ORIGINS` (browsers refuse to talk to it otherwise).
-- The link opens the guest page at `--web URL`, else `$SCRIP_GUEST_WEB`, else
-  `https://notashwinii.github.io/scrip/`. The page is `apps/guest-web`: build it with
-  `pnpm --filter @scrip/guest-web build` and serve `apps/guest-web/dist` from any static host.
-  Send `Content-Security-Policy: frame-ancestors 'none'` and `Referrer-Policy: no-referrer`
-  headers from that host.
 - `scrip guest pull` adds what guests sent to your feed like any clip, credited to
-  `guest room <ref>`, so it reaches your other devices. Nothing a guest sends is ever opened
-  automatically. File names are cleaned, and file types come from the cleaned name, not from
-  the guest.
+  `guest room <ref>`, so it reaches your other devices. Each envelope is imported at most once.
+  Nothing a guest sends is ever opened automatically. File names are cleaned, and file types
+  come from the cleaned name, not from the guest.
+- `scrip guest close` deletes everything in the room and leaves a "closed" note that the guest
+  page honours: it stops sending and says the room was closed. Closed and expired rooms are
+  never read again.
 
-How it stays private:
+### The guest page
+
+The link opens the guest page at `--web URL`, else `$SCRIP_GUEST_WEB`, else
+`https://notashwinii.github.io/scrip/`. The page is `apps/guest-web`: build it with
+`pnpm --filter @scrip/guest-web build` and serve `apps/guest-web/dist` from any static host.
+
+Prefer a dedicated origin (its own host name) for it. The default shares its origin with every
+other GitHub Pages site of that account, so any of them could read what the guest page stores
+in the browser (only which items the guest sent, never keys or content). GitHub Pages also
+cannot send response headers. On your own host, send:
+
+```text
+Content-Security-Policy: frame-ancestors 'none'
+Referrer-Policy: no-referrer
+```
+
+### What the link allows (trust model)
 
 - Each room has its own random key, unrelated to your mesh's secret, so a guest link never
-  exposes your own clips. Everything in the room is encrypted in your device or in the guest's
+  exposes your own clips. Everything in the room is encrypted on your device or in the guest's
   browser, and the spool stores only ciphertext.
+- **The link is the whole key.** Anyone who has it can read every item, add items, and also
+  **delete or replace** items, and can upload items that stay on the spool for up to 48 hours,
+  past the room's own lifetime. Items are not signed: the page cannot tell which ones you wrote,
+  so it labels them "Someone with the link". Share the link only with the people meant to have
+  it.
+- Closing and expiry bind only well-behaved clients. A link holder can keep writing to the
+  room's mailbox after you close it, or after it expires. Your device therefore keeps the room's
+  key after closing or expiry and deletes whatever appears there every ten minutes (whenever
+  `scripd` runs), until the room's expiry plus 48 hours. After that, anything uploaded before
+  the room expired is gone from the spool anyway, and the key is forgotten. Your device never
+  reads a closed or expired room again.
 - The key is in the link after the `#`. Browsers never send that part to any server, so neither
   the page's host nor the spool sees it in requests or logs. It stays in the address bar so a
-  reload works; "Forget this room on this device" (or expiry) removes it and the page's
-  memory of the room. The page keeps no content and no key in browser storage.
-- **Anyone who has the link can read everything in the room and add to it** until it expires.
-  It is a shared drop box, not a conversation with a verified person: share the link only with
-  the people meant to have it, and close the room when done.
+  reload works. "Leave this room on this page" (or expiry) removes it from the open page.
+  However, **the browser's history, and any history sync, still holds the link** until it is
+  cleared.
 - Whoever serves the guest page could change it to steal room keys. Host it yourself if you do
   not trust the default host.
 - The spool sees the room's mailbox id, sizes and times, and the IP addresses of whoever uses
@@ -371,8 +394,9 @@ journalctl --user -u scripd -f    # follow its log
   read and delete drops (see the limits there).
 - **Guest rooms.** A room key is 32 random bytes; the envelope key and the key that owns the
   room's spool mailbox are derived from it with BLAKE3 under contexts of their own. Each item is
-  one spool envelope (XChaCha20-Poly1305) holding a small card (text, link, or file name, type
-  and bytes), uploaded with a signed lifetime equal to the room's remaining time. The browser
+  one spool envelope (XChaCha20-Poly1305) holding a small card (text, link, file name, type and
+  bytes, or a "closed" note), uploaded with a signed lifetime equal to the room's remaining
+  time. The browser
   page implements the same format with audited JavaScript libraries (`@noble/*`), checked
   against test vectors generated by the Rust code.
 - **Burn.** Burning a clip deletes its content on every device and keeps it from coming back.
