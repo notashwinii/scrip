@@ -15,4 +15,7 @@ ignore = [
     # chrono: unmaintained, reachable only via the Windows-only `wmi` crate under iroh's netwatch;
     # not compiled for Linux, Android or iOS.
     "RUSTSEC-2026-0543",
+    # proc-macro-error: unmaintained, used only at compile time by genawaiter's proc macro
+    # (genawaiter <- bao-tree / iroh-blobs). No runtime code; no fixed release exists.
+    "RUSTSEC-2024-0370",
 ]
