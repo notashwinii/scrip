@@ -37,14 +37,14 @@ describe("ScripApp", () => {
     expect(screen.getByText("boarding-pass.pdf")).toBeInTheDocument();
     await user.clear(screen.getByRole("searchbox", { name: "Search clips" }));
     await user.type(screen.getByRole("searchbox", { name: "Search clips" }), "nothing like it");
-    expect(await screen.findByText("No clips match “nothing like it”.")).toBeInTheDocument();
+    expect(await screen.findByText("No clips match “nothing like it”")).toBeInTheDocument();
   });
 
   it("adds a clip with Enter", async () => {
     const user = userEvent.setup();
     const api = createMockApi();
     render(<ScripApp api={api} pollMs={NO_POLL} />);
-    expect(await screen.findByText("Nothing here yet")).toBeInTheDocument();
+    expect(await screen.findByText("No clips yet")).toBeInTheDocument();
     const box = screen.getByLabelText("New clip");
     await user.type(box, "https://example.com/?utm_source=x{Enter}");
     expect(await screen.findByRole("article", { name: "Link to example.com" })).toBeInTheDocument();
@@ -119,7 +119,7 @@ describe("ScripApp", () => {
     expect(screen.getByText("Not connected")).toBeInTheDocument();
     api.setReachable(true);
     await user.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByText("Nothing here yet")).toBeInTheDocument();
+    expect(await screen.findByText("No clips yet")).toBeInTheDocument();
   });
 
   it("never mentions scripd when the service runs inside the app", async () => {
@@ -133,7 +133,7 @@ describe("ScripApp", () => {
     expect(alert).not.toHaveTextContent("systemctl");
     api.setReachable(true);
     await user.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByText("Nothing here yet")).toBeInTheDocument();
+    expect(await screen.findByText("No clips yet")).toBeInTheDocument();
   });
 
   it("drops to the error screen when scripd goes away mid-session", async () => {
@@ -184,7 +184,7 @@ describe("ScripApp", () => {
     api.remotePad("changed on the phone");
     await user.type(pad, "!");
     await user.tab();
-    expect(await screen.findByText(/another device changed the scratchpad/i)).toBeInTheDocument();
+    expect(await screen.findByText(/changed on another device/i)).toBeInTheDocument();
     expect(await api.pad()).toBe("changed on the phone");
     expect(pad).toHaveValue("groceries: oat milk, lemons\nreturn library books before Fri!");
   });
@@ -203,7 +203,7 @@ describe("ScripApp", () => {
   it("picks up changes from other devices on the next refresh", async () => {
     const api = createMockApi();
     render(<ScripApp api={api} pollMs={50} />);
-    expect(await screen.findByText("Nothing here yet")).toBeInTheDocument();
+    expect(await screen.findByText("No clips yet")).toBeInTheDocument();
     api.arrive({
       id: "0190a1b2-0000-7000-8000-00000000f00d",
       kind: "text",
@@ -251,5 +251,16 @@ describe("ScripApp", () => {
     await user.click(within(dialog).getByRole("button", { name: "Save spool" }));
     expect(await screen.findByText("Spool set for every device")).toBeInTheDocument();
     expect((await api.status()).spoolUrl).toBe("https://spool.example");
+  });
+
+  it("adds files when the Add files button is activated", async () => {
+    const user = userEvent.setup();
+    const base = createMockApi();
+    const addFiles = vi.fn(async () => [await base.addText("dropped-from-picker")]);
+    render(<ScripApp api={{ ...base, addFiles }} pollMs={NO_POLL} />);
+    expect(await screen.findByText("No clips yet")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Add files" }));
+    expect(addFiles).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("File added")).toBeInTheDocument();
   });
 });

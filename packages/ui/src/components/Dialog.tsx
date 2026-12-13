@@ -66,7 +66,7 @@ export function Dialog({ title, onClose, children, role = "dialog", focusKey }: 
   }
 
   return (
-    <div className="safe-pad fixed inset-0 z-40 flex items-center justify-center bg-ink/35">
+    <div className="dialog-backdrop safe-pad fixed inset-0 z-40 flex items-center justify-center backdrop-blur-[2px]">
       <div
         ref={panel}
         role={role}
@@ -74,9 +74,9 @@ export function Dialog({ title, onClose, children, role = "dialog", focusKey }: 
         aria-labelledby={titleId}
         tabIndex={-1}
         onKeyDown={onKeyDown}
-        className="slip slip-enter max-h-[90vh] w-full max-w-md overflow-y-auto p-5 shadow-xl"
+        className="dialog-panel max-h-[90dvh] w-full max-w-[420px] overflow-y-auto rounded-2xl border border-line bg-surface p-5"
       >
-        <h2 id={titleId} className="mb-3 text-[15px] font-semibold">
+        <h2 id={titleId} className="mb-3.5 text-[15px] font-semibold tracking-[-0.01em] text-ink">
           {title}
         </h2>
         {children}

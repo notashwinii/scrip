@@ -90,7 +90,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
       }
       show({
         at: "done",
-        message: `${peerName || "The other device"} joined. It is syncing your clips now.`,
+        message: `${peerName || "The other device"} joined and is syncing now.`,
       });
       onPaired();
     } catch (error) {
@@ -118,7 +118,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
         at: "done",
         message: synced
           ? "This device joined and is up to date."
-          : "This device joined. The first sync is still finishing in the background.",
+          : "This device joined. Initial sync is finishing in the background.",
       });
       onPaired();
     } catch (error) {
@@ -148,7 +148,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
   }
 
   const cancelButton = (
-    <button type="button" className="btn btn-quiet ml-auto" onClick={close}>
+    <button type="button" className="btn btn-quiet ml-auto -mr-3" onClick={close}>
       Cancel
     </button>
   );
@@ -158,7 +158,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
       ? "Check the code"
       : step.at === "join-form" || step.at === "joining"
         ? "Join another device"
-        : "Add a device";
+        : "Add device";
 
   return (
     <Dialog
@@ -168,32 +168,24 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
       focusKey={step.at === "inviting" && step.ticket !== null ? "ticket" : step.at}
     >
       {step.at === "choose" && (
-        <div className="flex flex-col gap-3">
-          <p className="text-muted">
-            Show an invite here and open it on the new device, or paste an invite this device
-            received.
-          </p>
-          <button
-            type="button"
-            className="btn btn-primary justify-center"
-            onClick={invite}
-            data-autofocus
-          >
+        <div className="flex flex-col gap-2.5">
+          <button type="button" className="btn btn-primary w-full" onClick={invite} data-autofocus>
             Show an invite
           </button>
           {paired ? (
-            <p className="text-[12.5px] text-muted">
-              This device is already in a mesh, so it can only invite others.
+            <p className="pt-1 text-[12.5px] text-muted">
+              Already in a mesh; this device can only invite.
             </p>
           ) : (
             <button
               type="button"
-              className="btn justify-center"
+              className="btn w-full"
               onClick={() => show({ at: "join-form", error: null })}
             >
               Join with an invite
             </button>
           )}
+          <div className="flex pt-1">{cancelButton}</div>
         </div>
       )}
 
@@ -201,19 +193,17 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
         <div className="flex flex-col items-center gap-3">
           {step.ticket === null ? (
             <>
-              <p className="py-8 text-muted" aria-busy="true">
+              <p className="py-8 text-[13px] text-muted" aria-busy="true">
                 Creating an invite…
               </p>
               <div className="flex w-full">{cancelButton}</div>
             </>
           ) : (
             <>
-              <p className="self-start text-muted">
-                On the other device, scan this code or paste the invite. It works once, for 10
-                minutes, while this dialog is open.
-              </p>
-              <QrCode text={step.ticket} label="Invite as a QR code" />
-              <p className="w-full rounded-md bg-paper px-2.5 py-2 font-mono text-[11.5px] break-all select-all">
+              <div className="rounded-xl border border-line bg-white p-2.5">
+                <QrCode text={step.ticket} label="Invite as a QR code" />
+              </div>
+              <p className="w-full rounded-lg bg-surface-subtle px-3 py-2 font-mono text-[11.5px] break-all select-all text-ink">
                 {step.ticket}
               </p>
               <div className="flex w-full gap-2">
@@ -227,8 +217,8 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
                 </button>
                 {cancelButton}
               </div>
-              <p className="self-start text-[12.5px] text-muted" aria-live="polite">
-                Waiting for a device to use it…
+              <p className="self-start text-[12px] text-muted" aria-live="polite">
+                Scan or paste on the other device · single use, 10 min
               </p>
             </>
           )}
@@ -243,7 +233,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
             void join();
           }}
         >
-          <label htmlFor={inputId} className="font-medium">
+          <label htmlFor={inputId} className="text-[13px] font-medium text-ink">
             Invite from the other device
           </label>
           <textarea
@@ -263,14 +253,12 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
               {step.error}
             </p>
           )}
-          <p className="text-[12.5px] text-muted">
-            Only a device with no clips or notes yet can join a mesh.
-          </p>
+          <p className="text-[12px] text-muted">This device must have no clips yet.</p>
           <div className="flex gap-2">
             <button type="submit" className="btn btn-primary">
               Join
             </button>
-            <button type="button" className="btn btn-quiet ml-auto" onClick={close}>
+            <button type="button" className="btn btn-quiet ml-auto -mr-3" onClick={close}>
               Cancel
             </button>
           </div>
@@ -279,7 +267,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
 
       {step.at === "joining" && (
         <div className="flex flex-col gap-3">
-          <p className="py-8 text-center text-muted" aria-busy="true">
+          <p className="py-8 text-center text-[13px] text-muted" aria-busy="true">
             Reaching the inviting device…
           </p>
           <div className="flex">{cancelButton}</div>
@@ -288,22 +276,25 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
 
       {step.at === "confirm" && (
         <div className="flex flex-col gap-3">
-          <p>
+          <p className="text-[13.5px] text-muted">
             {step.role === "join"
-              ? "The inviting device will show a code too. Continue only if it shows exactly this one."
-              : `${step.code.peerName || "A device"} wants to join. Approve only if it shows exactly this code.`}
+              ? "Continue only if the inviting device shows this exact code."
+              : `${step.code.peerName || "A device"} wants to join. Approve only if it shows this exact code.`}
           </p>
-          <p
-            className="py-2 text-center font-mono text-[34px] font-semibold tracking-[0.12em]"
-            aria-label={`Code ${step.code.code.split("").join(" ")}`}
-          >
-            {step.code.code}
+          <p className="rounded-xl bg-surface-subtle py-3 text-center font-mono text-[32px] font-semibold tracking-[0.14em] tabular-nums text-ink">
+            <span aria-hidden="true">{step.code.code}</span>
+            <span className="sr-only">
+              Code{" "}
+              {step.code.code
+                .replace(/[^0-9]/g, "")
+                .split("")
+                .join(" ")}
+            </span>
           </p>
           {step.code.native === true ? (
             <>
-              <p className="rounded-lg bg-accent-soft px-3 py-2 text-[13px]">
-                Answer in the system dialog Scrip opened. Choose “They differ” there if the codes
-                are not the same, and nobody is added.
+              <p className="rounded-lg bg-pin-soft px-3 py-2 text-[12.5px] text-ink">
+                Answer in the system dialog Scrip opened. Choose “They differ” if they do not match.
               </p>
               <div className="flex">{cancelButton}</div>
             </>
@@ -322,9 +313,8 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
                   They differ
                 </button>
               </div>
-              <p className="text-[12.5px] text-muted">
-                A different code means someone else is using the invite. Choose “They differ” and
-                nobody is added.
+              <p className="text-[12px] text-muted">
+                A mismatch means someone else used the invite.
               </p>
             </>
           )}
@@ -333,7 +323,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
 
       {step.at === "finishing" && (
         <div className="flex flex-col gap-3">
-          <p className="py-8 text-center text-muted" aria-busy="true">
+          <p className="py-8 text-center text-[13px] text-muted" aria-busy="true">
             Finishing…
           </p>
           <div className="flex">{cancelButton}</div>
@@ -342,7 +332,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
 
       {step.at === "done" && (
         <div className="flex flex-col gap-3">
-          <p>{step.message}</p>
+          <p className="text-[13.5px] text-ink">{step.message}</p>
           <button
             type="button"
             className="btn btn-primary self-start"
@@ -356,14 +346,14 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
 
       {step.at === "failed" && (
         <div className="flex flex-col gap-3">
-          <p role="alert" className="text-burn">
+          <p role="alert" className="text-[13.5px] text-burn">
             Pairing stopped: {step.message}
           </p>
           <div className="flex gap-2">
             <button type="button" className="btn btn-primary" data-autofocus onClick={invite}>
               Try again
             </button>
-            <button type="button" className="btn btn-quiet ml-auto" onClick={onClose}>
+            <button type="button" className="btn btn-quiet ml-auto -mr-3" onClick={onClose}>
               Close
             </button>
           </div>

@@ -106,7 +106,7 @@ describe("Scratchpad", () => {
     expect(textarea().value).toBe("first");
     rerender(<Scratchpad remote="from the phone" onSave={vi.fn()} draftStore={store} />);
     expect(textarea().value).toBe("from the phone");
-    expect(screen.queryByText(/another device changed/i)).toBeNull();
+    expect(screen.queryByText(/changed on another device/i)).toBeNull();
   });
 
   it("never replaces unsaved edits with a remote change, and lets the person choose", async () => {
@@ -120,12 +120,12 @@ describe("Scratchpad", () => {
       <Scratchpad remote="base + theirs" onSave={onSave} delayMs={500} draftStore={store} />,
     );
     expect(textarea().value).toBe("base + mine");
-    expect(screen.getByText(/another device changed the scratchpad/i)).toBeInTheDocument();
+    expect(screen.getByText(/changed on another device/i)).toBeInTheDocument();
     // Keeping mine saves it over their version, deliberately.
     fireEvent.click(screen.getByRole("button", { name: "Keep mine" }));
     await settle();
     expect(onSave).toHaveBeenLastCalledWith("base + mine", "base + theirs");
-    expect(screen.queryByText(/another device changed/i)).toBeNull();
+    expect(screen.queryByText(/changed on another device/i)).toBeNull();
   });
 
   it("shows a refused save as a conflict and does not retry it by itself", async () => {
@@ -140,7 +140,7 @@ describe("Scratchpad", () => {
     act(() => vi.advanceTimersByTime(100));
     await settle();
     expect(screen.getByText("Not saved")).toBeInTheDocument();
-    expect(screen.getByText(/another device changed the scratchpad/i)).toBeInTheDocument();
+    expect(screen.getByText(/changed on another device/i)).toBeInTheDocument();
     fireEvent.change(textarea(), { target: { value: "mine!" } });
     act(() => vi.advanceTimersByTime(1000));
     await settle();
@@ -148,7 +148,7 @@ describe("Scratchpad", () => {
     expect(textarea().value).toBe("mine!");
     // Their text arrives; the person takes it.
     rerender(<Scratchpad remote="theirs" onSave={onSave} delayMs={100} draftStore={store} />);
-    fireEvent.click(screen.getByRole("button", { name: "Use their version" }));
+    fireEvent.click(screen.getByRole("button", { name: "Use theirs" }));
     expect(textarea().value).toBe("theirs");
     expect(store.value).toBeNull();
   });
@@ -161,7 +161,7 @@ describe("Scratchpad", () => {
     );
     fireEvent.change(textarea(), { target: { value: "mine" } });
     rerender(<Scratchpad remote="theirs" onSave={onSave} delayMs={500} draftStore={store} />);
-    fireEvent.click(screen.getByRole("button", { name: "Use their version" }));
+    fireEvent.click(screen.getByRole("button", { name: "Use theirs" }));
     expect(textarea().value).toBe("theirs");
     act(() => vi.advanceTimersByTime(1000));
     expect(onSave).not.toHaveBeenCalled();

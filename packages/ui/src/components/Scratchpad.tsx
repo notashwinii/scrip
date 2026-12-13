@@ -274,7 +274,7 @@ export function Scratchpad({
       : state === "saved"
         ? "Saved"
         : state === "error"
-          ? "Not saved yet. It is kept here and saved when scripd answers."
+          ? "Not saved yet. Kept locally."
           : state === "conflict"
             ? "Not saved"
             : "";
@@ -282,27 +282,37 @@ export function Scratchpad({
   const changedElsewhere = incoming !== null || state === "conflict";
 
   return (
-    <section aria-labelledby={`${id}-title`} className="slip">
-      <div className="flex items-center gap-2 px-3.5 py-2">
-        <h2 id={`${id}-title`} className="m-0 text-[13px] font-semibold">
+    <section aria-labelledby={`${id}-title`} className="card">
+      <div className="flex items-center gap-2 px-3.5 py-2.5">
+        <h2 id={`${id}-title`} className="m-0 text-[13px] font-medium">
           <button
             type="button"
             aria-expanded={open}
             aria-controls={`${id}-body`}
             onClick={() => setOpen(!open)}
-            className="flex items-center gap-1.5 rounded"
+            className="flex items-center gap-1.5 rounded text-muted transition-colors duration-150 hover:text-ink"
           >
-            <span
+            <svg
               aria-hidden="true"
-              className={`inline-block text-muted transition-transform duration-150 motion-reduce:transition-none ${open ? "rotate-90" : ""}`}
+              viewBox="0 0 16 16"
+              fill="none"
+              className={`size-3.5 text-faint transition-transform duration-150 ease-[var(--ease-out)] motion-reduce:transition-none ${
+                open ? "rotate-90" : ""
+              }`}
             >
-              ›
-            </span>
+              <path
+                d="M6 3.75L10.25 8 6 12.25"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
             Scratchpad
           </button>
         </h2>
         <span
-          className={`ml-auto text-right text-[12px] ${
+          className={`ml-auto text-right text-[12px] tabular-nums ${
             state === "error" || state === "conflict" ? "text-burn" : "text-muted"
           }`}
           aria-live="polite"
@@ -312,10 +322,9 @@ export function Scratchpad({
       </div>
       <div id={`${id}-body`} hidden={!open} className="px-3.5 pb-3">
         {changedElsewhere && (
-          <div className="mb-2 flex flex-wrap items-center gap-2 rounded-lg bg-accent-soft px-3 py-2 text-[12.5px]">
+          <div className="mb-2.5 flex flex-wrap items-center gap-2 rounded-lg bg-pin-soft px-3 py-2 text-[12.5px] text-ink">
             <span className="flex-1">
-              Another device changed the scratchpad while you were editing. Your text is kept here
-              until you choose.
+              Changed on another device. Your edits are kept until you choose.
             </span>
             <span className="flex gap-1.5">
               <button
@@ -324,7 +333,7 @@ export function Scratchpad({
                 disabled={incoming === null && latest.current === null}
                 onClick={takeTheirs}
               >
-                Use their version
+                Use theirs
               </button>
               <button type="button" className="btn" onClick={keepMine}>
                 Keep mine
@@ -339,12 +348,12 @@ export function Scratchpad({
           id={`${id}-text`}
           value={text}
           disabled={remote === null && !loaded.current && initial === null}
-          placeholder={remote === null ? "Loading…" : "Notes shared live with your devices"}
+          placeholder={remote === null ? "Loading…" : "Notes…"}
           onChange={(e) => onChange(e.target.value)}
           onBlur={() => void flush()}
-          rows={5}
+          rows={4}
           spellCheck={false}
-          className="field min-h-[6.5rem] resize-y font-mono text-[12.5px] leading-[1.55]"
+          className="w-full min-h-[5.5rem] resize-y rounded-lg border border-transparent bg-surface-subtle/70 px-3 py-2 font-mono text-[13px] leading-[1.6] text-ink placeholder:text-faint transition-[background-color,border-color,box-shadow] duration-150 focus:border-link focus:bg-surface focus:shadow-[0_0_0_3px_var(--link-soft)] focus:outline-none"
         />
       </div>
     </section>

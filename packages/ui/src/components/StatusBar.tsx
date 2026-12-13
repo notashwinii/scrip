@@ -27,7 +27,7 @@ export function meshLabel(status: Status | null, offline = false): string {
   return others === 1 ? "1 other device" : `${others} other devices`;
 }
 
-/** Device name, mesh state (click to sync now), search, and the device actions. */
+/** Device name, real-state sync indicator, search, and device actions on one compact bar. */
 export function StatusBar({
   status,
   query,
@@ -40,30 +40,27 @@ export function StatusBar({
 }: StatusBarProps) {
   const searchId = useId();
   const spoolError = status?.spoolLast?.error;
-  const dot =
-    status === null || !status.paired ? "bg-muted" : spoolError !== undefined ? "bg-pin" : "bg-ok";
-  const pill = (
-    <>
-      <span
-        aria-hidden="true"
-        className={`size-1.5 shrink-0 rounded-full ${dot} ${syncing ? "animate-pulse" : ""}`}
-      />
-      <span className="truncate">{syncing ? "Syncing…" : meshLabel(status, offline)}</span>
-    </>
-  );
-  const pillClass =
-    "inline-flex min-w-0 items-center gap-1.5 rounded-full border border-line bg-slip px-2.5 py-0.5 text-[12px] text-muted";
+  const others = status === null ? 0 : Math.max(0, status.devices - 1);
+  const dotColor = spoolError !== undefined ? "bg-pin" : "bg-ok";
+
   return (
-    <header className="sticky top-[var(--safe-top)] z-30 border-b border-line bg-paper/92 backdrop-blur-md">
-      <div className="mx-auto flex max-w-2xl flex-col gap-2 px-4 pt-3 pb-2.5">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <h1 className="min-w-0 truncate font-mono text-[13px] font-semibold tracking-tight">
+    <header className="sticky top-[var(--safe-top)] z-30 border-b border-line bg-canvas/90 backdrop-blur-md">
+      <div className="mx-auto flex max-w-[640px] items-center gap-2 px-4 py-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <h1 className="min-w-0 truncate text-[14px] font-semibold tracking-[-0.01em] text-ink">
             {status?.deviceName || "Scrip"}
           </h1>
-          {status?.paired === true ? (
+          {offline ? (
+            <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] text-muted">
+              <span aria-hidden="true" className="size-1.5 rounded-full bg-burn" />
+              Not connected
+            </span>
+          ) : status === null ? (
+            <span className="shrink-0 text-[12px] text-muted">Connecting…</span>
+          ) : status.paired ? (
             <button
               type="button"
-              className={`${pillClass} cursor-pointer hover:border-muted hover:text-ink`}
+              className="btn-action shrink-0 gap-1.5 px-2 tabular-nums"
               onClick={onSync}
               disabled={syncing}
               aria-label={`${meshLabel(status)}${
@@ -71,49 +68,92 @@ export function StatusBar({
               }. Sync now`}
               title={spoolError === undefined ? "Sync now" : `Spool: ${spoolError}`}
             >
-              {pill}
+              <span
+                aria-hidden="true"
+                className={`size-1.5 shrink-0 rounded-full ${dotColor} ${syncing ? "animate-pulse" : ""}`}
+              />
+              {syncing ? (
+                <span>Syncing…</span>
+              ) : (
+                <>
+                  <span className="hidden sm:inline">
+                    {others === 1 ? "1 other" : `${others} others`}
+                  </span>
+                  <span className="sm:hidden" aria-hidden="true">
+                    {spoolError === undefined ? others : `${others}!`}
+                  </span>
+                </>
+              )}
             </button>
           ) : (
-            <span className={pillClass}>{pill}</span>
+            <span className="shrink-0 text-[12px] text-muted">{meshLabel(status)}</span>
           )}
         </div>
-        <div className="flex items-center gap-1.5">
-          <label htmlFor={searchId} className="sr-only">
-            Search clips
-          </label>
-          <input
-            id={searchId}
-            type="search"
-            className="field min-w-0 flex-1 py-1.5"
-            placeholder="Search clips"
-            value={query}
-            onChange={(e) => onQuery(e.target.value)}
-          />
+
+        <div className="-mr-2 flex shrink-0 items-center gap-1">
+          <div className="relative w-24 sm:w-52">
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 16 16"
+              fill="none"
+              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint"
+            >
+              <circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.4" />
+              <path
+                d="M10.5 10.5L13.5 13.5"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+              />
+            </svg>
+            <label htmlFor={searchId} className="sr-only">
+              Search clips
+            </label>
+            <input
+              id={searchId}
+              type="search"
+              className="field-search w-full rounded-lg border border-transparent bg-surface-subtle py-1.5 pr-2.5 pl-8 text-[13px] text-ink placeholder:text-faint transition-[background-color,border-color,box-shadow] duration-150 focus:border-link focus:bg-surface focus:shadow-[0_0_0_3px_var(--link-soft)] focus:outline-none"
+              placeholder="Search"
+              value={query}
+              onChange={(e) => onQuery(e.target.value)}
+            />
+          </div>
+
           <button
             type="button"
-            className="btn btn-quiet px-2"
+            className="btn btn-quiet btn-icon shrink-0"
+            onClick={onPair}
+            disabled={status === null}
+            aria-label="Add device"
+            title="Add device"
+          >
+            <svg aria-hidden="true" viewBox="0 0 16 16" className="size-4" fill="none">
+              <path
+                d="M8 3.25v9.5M3.25 8h9.5"
+                stroke="currentColor"
+                strokeWidth="1.6"
+                strokeLinecap="round"
+              />
+            </svg>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-quiet btn-icon shrink-0"
             onClick={onSettings}
             disabled={status === null}
             aria-label="Settings"
             title="Settings"
           >
-            <svg aria-hidden="true" viewBox="0 0 20 20" className="size-4.5" fill="none">
+            <svg aria-hidden="true" viewBox="0 0 20 20" className="size-4" fill="none">
               <path
                 d="M8.6 2.5h2.8l.4 2.1 1.5.9 2-.7 1.4 2.4-1.6 1.4v1.8l1.6 1.4-1.4 2.4-2-.7-1.5.9-.4 2.1H8.6l-.4-2.1-1.5-.9-2 .7-1.4-2.4 1.6-1.4V9.1L3.3 7.7l1.4-2.4 2 .7 1.5-.9z"
                 stroke="currentColor"
-                strokeWidth="1.4"
+                strokeWidth="1.45"
                 strokeLinejoin="round"
               />
-              <circle cx="10" cy="10" r="2.3" stroke="currentColor" strokeWidth="1.4" />
+              <circle cx="10" cy="10" r="2.3" stroke="currentColor" strokeWidth="1.45" />
             </svg>
-          </button>
-          <button
-            type="button"
-            className="btn shrink-0"
-            onClick={onPair}
-            disabled={status === null}
-          >
-            + Add device
           </button>
         </div>
       </div>

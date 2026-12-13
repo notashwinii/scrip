@@ -24,6 +24,14 @@ export interface CardView {
   readonly preview: string | null;
 }
 
+export function linkHost(raw: string): string {
+  try {
+    return new URL(raw).hostname.replace(/^www\./, "");
+  } catch {
+    return "";
+  }
+}
+
 export function safeHref(url: string): string | null {
   try {
     const parsed = new URL(url);
