@@ -133,3 +133,35 @@ fn outsider_cannot_write_or_read_mesh_mailbox() -> Result<()> {
     );
     Ok(())
 }
+
+/// A device signs its body, seals it under the epoch's envelope key, and a member opens it,
+/// learning which device signed it. A payload signed by anyone else (e.g. an ex-member still
+/// holding the mesh secret) opens too, but names that signer, so membership decides.
+#[test]
+fn signed_spool_payload_through_an_epoch_envelope() -> Result<()> {
+    use scrip_proto::spool_payload::{SpoolBody, open_payload, sign_payload};
+
+    let mesh = MeshSecret::generate()?;
+    let keys = mesh.spool_keys(0);
+    let device = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]);
+    let body = SpoolBody {
+        updates: vec![9; 100],
+        burned: vec!["0190a1b2-0000-7000-8000-00000000aaaa".into()],
+        ..SpoolBody::default()
+    };
+    let payload = sign_payload(&device, &keys.mailbox_id, 0, NOW, &body.encode()?)?;
+    let envelope = seal(&keys.envelope_key, &keys.mailbox_id, &payload)?;
+
+    let opened = open(&keys.envelope_key, &keys.mailbox_id, &envelope)?;
+    let signed = open_payload(&keys.mailbox_id, 0, &opened)?;
+    assert_eq!(signed.sender, device.verifying_key().to_bytes());
+    assert_eq!(SpoolBody::decode(signed.body)?, body);
+
+    // Another epoch's keys cannot open it.
+    let next = mesh.spool_keys(1);
+    assert_eq!(
+        open(&next.envelope_key, &next.mailbox_id, &envelope),
+        Err(ProtoError::Decrypt)
+    );
+    Ok(())
+}

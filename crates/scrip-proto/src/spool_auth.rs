@@ -14,6 +14,12 @@ use crate::{ProtoError, Result};
 pub const HEADER_PUBKEY: &str = "x-scrip-pubkey";
 pub const HEADER_TIMESTAMP: &str = "x-scrip-timestamp";
 pub const HEADER_SIGNATURE: &str = "x-scrip-sig";
+/// Hex `BLAKE3(body)` of a `PUT`, declared up front so the signature is checked before upload.
+pub const HEADER_BODY_HASH: &str = "x-scrip-body-hash";
+/// First-contact proof-of-work nonce (decimal) on a `PUT`.
+pub const HEADER_POW: &str = "x-scrip-pow";
+/// Requested envelope lifetime in seconds on a `PUT`.
+pub const HEADER_TTL: &str = "x-scrip-ttl";
 pub const REPLAY_WINDOW_SECS: u64 = 120;
 
 const SIGNING_DOMAIN: &[u8] = b"scrip-spool-auth-v1";

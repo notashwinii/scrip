@@ -40,10 +40,7 @@ use tower_http::timeout::RequestBodyDeadlineLayer;
 
 use crate::store::{EnvelopeMeta, Store, StoreError};
 
-pub const HEADER_POW: &str = "x-scrip-pow";
-pub const HEADER_TTL: &str = "x-scrip-ttl";
-/// Hex BLAKE3 of the body, declared up front so the signature is verified before upload.
-pub const HEADER_BODY_HASH: &str = "x-scrip-body-hash";
+pub use scrip_proto::spool_auth::{HEADER_BODY_HASH, HEADER_POW, HEADER_TTL};
 pub const MIN_TTL_SECS: u64 = 60;
 pub const MAX_TTL_SECS: u64 = 48 * 60 * 60;
 

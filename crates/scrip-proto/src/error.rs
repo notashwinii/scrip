@@ -24,6 +24,8 @@ pub enum ProtoError {
     BadSignature,
     #[error("proof of work does not meet the required difficulty")]
     InsufficientWork,
+    #[error("payload is for key epoch {found}, expected {expected}")]
+    WrongEpoch { expected: u64, found: u64 },
     #[error("frame encoding failed: {0}")]
     Encode(String),
     #[error("frame decoding failed: {0}")]

@@ -11,6 +11,7 @@ const ENVELOPE_KEY_CONTEXT: &str = "scrip-envelope-key-v1 2026-12-12";
 const MAILBOX_AUTH_CONTEXT: &str = "scrip-mailbox-auth-v1 2026-12-12";
 const MAILBOX_ID_CONTEXT: &str = "scrip-mailbox-id-v1 2026-12-12";
 const SYNC_AUTH_CONTEXT: &str = "scrip-sync-auth-v1 2026-12-13";
+const SPOOL_EPOCH_CONTEXT: &str = "scrip-spool-epoch-v1 2026-12-13";
 const SYNC_PROOF_DOMAIN: &[u8] = b"scrip-sync-proof-v1";
 
 /// Fills a fixed-size array from the operating system CSPRNG.
@@ -65,9 +66,51 @@ impl MeshSecret {
         blake3::derive_key(SYNC_AUTH_CONTEXT, &self.0)
     }
 
-    /// The mailbox this mesh reads and writes on the Blind Spool.
+    /// The mailbox derived directly from this secret (guest rooms and protocol tests). A
+    /// personal mesh's spool traffic uses [`MeshSecret::spool_keys`] instead.
     pub fn mailbox_id(&self) -> MailboxId {
         MailboxId::from_pubkey(&self.mailbox_signing_key().verifying_key().to_bytes())
+    }
+
+    /// Keys for this mesh's Blind Spool traffic in key epoch `epoch`.
+    ///
+    /// `epoch_root = BLAKE3_derive_key("scrip-spool-epoch-v1 …", secret || epoch_be64)`, then the
+    /// envelope key and mailbox signing key come from `epoch_root` with the usual
+    /// `scrip-envelope-key-v1` / `scrip-mailbox-auth-v1` contexts. Every epoch therefore has its
+    /// own envelope key and its own mailbox (and the mailbox id is in each envelope's AAD), so an
+    /// envelope sealed in one epoch never opens in another.
+    pub fn spool_keys(&self, epoch: u64) -> SpoolKeys {
+        let mut input = zeroize::Zeroizing::new([0u8; 40]);
+        input[..32].copy_from_slice(&self.0);
+        input[32..].copy_from_slice(&epoch.to_be_bytes());
+        let root = zeroize::Zeroizing::new(blake3::derive_key(SPOOL_EPOCH_CONTEXT, &input[..]));
+        let seed = zeroize::Zeroizing::new(blake3::derive_key(MAILBOX_AUTH_CONTEXT, &root[..]));
+        let signing_key = SigningKey::from_bytes(&seed);
+        let mailbox_id = MailboxId::from_pubkey(&signing_key.verifying_key().to_bytes());
+        SpoolKeys {
+            epoch,
+            envelope_key: EnvelopeKey(blake3::derive_key(ENVELOPE_KEY_CONTEXT, &root[..])),
+            signing_key,
+            mailbox_id,
+        }
+    }
+}
+
+/// One key epoch's spool keys for a personal mesh (see [`MeshSecret::spool_keys`]).
+pub struct SpoolKeys {
+    pub epoch: u64,
+    pub envelope_key: EnvelopeKey,
+    /// Proves ownership of [`SpoolKeys::mailbox_id`] to the spool (never a device identity).
+    pub signing_key: SigningKey,
+    pub mailbox_id: MailboxId,
+}
+
+impl std::fmt::Debug for SpoolKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpoolKeys")
+            .field("epoch", &self.epoch)
+            .field("mailbox_id", &self.mailbox_id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -253,6 +296,41 @@ mod tests {
             assert!(!verify_sync_proof(&p, &other));
         }
     }
+
+    #[test]
+    fn spool_keys_are_per_epoch_and_distinct_from_the_plain_derivation() {
+        let secret = MeshSecret::from_bytes([9; 32]);
+        let (e0, e0_again, e1) = (
+            secret.spool_keys(0),
+            secret.spool_keys(0),
+            secret.spool_keys(1),
+        );
+        assert_eq!(e0.envelope_key, e0_again.envelope_key);
+        assert_eq!(e0.mailbox_id, e0_again.mailbox_id);
+        assert_ne!(e0.envelope_key, e1.envelope_key);
+        assert_ne!(e0.mailbox_id, e1.mailbox_id);
+        assert_ne!(e0.envelope_key, secret.envelope_key());
+        assert_ne!(e0.mailbox_id, secret.mailbox_id());
+        assert_ne!(
+            e0.mailbox_id,
+            MeshSecret::from_bytes([8; 32]).spool_keys(0).mailbox_id
+        );
+        assert_eq!(
+            MailboxId::from_pubkey(&e0.signing_key.verifying_key().to_bytes()),
+            e0.mailbox_id
+        );
+        assert!(!format!("{e0:?}").contains("envelope_key"));
+    }
+
+    #[test]
+    fn spool_keys_known_answer() {
+        // Pins the epoch derivation for other implementations.
+        let keys = MeshSecret::from_bytes([0; 32]).spool_keys(0);
+        assert_eq!(keys.mailbox_id.to_hex(), SPOOL_MAILBOX_KAT);
+    }
+
+    const SPOOL_MAILBOX_KAT: &str =
+        "012a19b9437d9a3deee91d6ae7dae6e82b8972660e17beb196275562ee0f7ebf";
 
     #[test]
     fn generated_secrets_differ() -> Result<()> {

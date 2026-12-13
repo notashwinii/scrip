@@ -110,7 +110,7 @@ impl std::fmt::Debug for SyncFrame {
 }
 
 /// Deserializes a sequence, refusing more than `N` elements as they are read.
-mod bounded_vec {
+pub(crate) mod bounded_vec {
     use std::marker::PhantomData;
 
     use serde::de::{Deserialize, Deserializer, Error, SeqAccess, Visitor};
