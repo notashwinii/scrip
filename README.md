@@ -14,7 +14,8 @@ their data in a local database.
 | Blind spool (`scrip-spool-server`) and offline delivery through it | Usable |
 | Desktop app (Linux) | Usable; needs `scripd` (starts it if it can) |
 | Guest rooms (`scrip guest`) and the browser guest page (`apps/guest-web`) | Usable |
-| Android, iOS | Not built yet |
+| Android app | Debug builds; syncs only while open ([limits](#android-app)) |
+| iOS | Not built yet |
 | Files and images (`scrip drop`, `scrip grab`) | Usable (up to 1 GiB per file) |
 
 The CLI targets Linux. macOS should work but is not tested.
@@ -336,6 +337,80 @@ Referrer-Policy: no-referrer
 - The spool sees the room's mailbox id, sizes and times, and the IP addresses of whoever uses
   it, like any other drop.
 
+## Android app
+
+The same window runs on Android (10 and later). A phone has no `scripd`: the app runs Scrip's
+service itself and keeps its data in the app's private storage, so uninstalling the app (or
+clearing its storage) deletes this device's clips. Other devices see it under the name you gave
+the phone in its settings, or its maker and model.
+
+### Build and install
+
+You need the Android SDK (platform 36, build-tools 36, an NDK, command-line tools), JDK 21 and
+the Rust targets `aarch64-linux-android` (phones) and `x86_64-linux-android` (emulators).
+
+```sh
+export ANDROID_HOME=~/Android/Sdk
+export NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358
+export JAVA_HOME=/usr/lib/jvm/java-21-openjdk   # newer JDKs are too new for Gradle's Android plugin
+rustup target add aarch64-linux-android x86_64-linux-android
+pnpm install
+pnpm --filter @scrip/app tauri android build --apk --debug --target aarch64 x86_64
+adb install -r apps/app/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+```
+
+`pnpm --filter @scrip/app tauri android dev` runs it on a connected phone or emulator with live
+reload. The Android project is `apps/app/src-tauri/gen/android`; the CI workflow
+`.github/workflows/android.yml` builds the same debug APK on `main`.
+
+**Release builds** are not set up. `tauri android build --apk` (without `--debug`) gives an
+unsigned `app-universal-release-unsigned.apk`; sign it with your own key before installing:
+
+```sh
+keytool -genkeypair -keystore ~/scrip-release.jks -alias scrip -keyalg EC -validity 10000
+zipalign -p 4 app-universal-release-unsigned.apk scrip-aligned.apk
+apksigner sign --ks ~/scrip-release.jks --out scrip.apk scrip-aligned.apk
+```
+
+Keep the keystore out of the repository (`*.jks`, `*.keystore` and `keystore.properties` are
+ignored). An update must be signed with the same key as the installed app.
+
+### What works
+
+- Everything the desktop window does: feed, scratchpad, search, pairing (the six-digit code is
+  confirmed in a system dialog), the spool, copying, opening links in the browser.
+- **Share to Scrip.** Scrip appears in the share sheet for text, links and files, one or many at
+  a time. Text becomes a clip (a lone `http(s)` link becomes a link), text longer than 32 KiB a
+  file named `shared.txt`, and each file a file clip under its name. A toast says what was saved
+  ("Saved to Scrip", or why something was not). Files are read straight from the sharing app,
+  up to 1 GiB each and 100 items per share. Scrip accepts only content handed over by another
+  app: a share pointing at a file path, or at Scrip's own files, is refused.
+- **Add files** opens the system file picker. **Save** opens the system's "create document"
+  dialog, so a file can go to Downloads or any folder or document provider; nothing needs a
+  storage permission.
+- **Sync** runs while the app is open: at once when it starts or comes back to the foreground,
+  shortly after each change, and every minute. Downloads and the spool round work as on the
+  desktop.
+- The window respects the status bar, navigation bar, display cutouts and the keyboard, which
+  never covers the text field you are typing in.
+
+Permissions: network access and network/Wi-Fi state only.
+
+### Limits
+
+- **No sync while the app is closed or in the background.** Android pauses the app soon after
+  you leave it. Use a spool so changes reach the phone (and leave it) the next time the app is
+  opened. A periodic background job (WorkManager) is planned.
+- **Large transfers stop when you leave the app.** A file download or upload in progress is
+  resumed the next time the app is open (transfers resume where they stopped).
+- **Sharing opens Scrip.** The share is saved in the background, but the app comes to the
+  front; you can go straight back.
+- **A shared link with a title** (some apps send "Title https://…") is kept as a text clip.
+- **Spool certificates** are checked against the Mozilla root certificates built into Scrip,
+  not the phone's certificate store: a spool behind a certificate from a private CA you
+  installed on the phone is refused. Public certificates (e.g. Let's Encrypt) work.
+- If Scrip's data cannot be opened, the window says why; restart the app after fixing it.
+
 ## Run scripd on login
 
 With systemd, save this as `~/.config/systemd/user/scripd.service`:
@@ -440,7 +515,7 @@ pnpm --filter @scrip/guest-web dev   # the guest page on http://localhost:5173
 | `crates/scrip-core` | Engine: storage, CRDT, mesh networking, the local service |
 | `crates/scrip-spool-server` | Blind spool: stores sealed envelopes for offline delivery (the client is in `scrip-core`) |
 | `apps/cli` | `scrip` and `scripd` |
-| `apps/app` | Desktop app: Vite + React window (`src`) and its Tauri shell (`src-tauri`) |
+| `apps/app` | Desktop and Android app: Vite + React window (`src`) and its Tauri shell (`src-tauri`; the Android project is `src-tauri/gen/android`) |
 | `packages/ui` | The app's interface as shared React components, written against a small `ScripApi` interface |
 | `apps/guest-web` | Browser guest page for guest rooms (static Vite + TypeScript) |
 
