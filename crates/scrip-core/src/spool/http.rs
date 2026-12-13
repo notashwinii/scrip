@@ -3,7 +3,8 @@
 //! caller, which caches it). Works for any mailbox the caller holds the key of: a personal
 //! mesh's ([`scrip_proto::SpoolKeys`]) or a guest room's ([`scrip_proto::GuestRoomKeys`]).
 //!
-//! TLS uses rustls with the `ring` provider and the platform's certificate verifier; plain
+//! TLS uses rustls with the `ring` provider and the platform's certificate verifier (the
+//! compiled-in Mozilla roots on Android); plain
 //! HTTP is only ever spoken to loopback hosts (see [`SpoolUrl`]). Redirects are not followed.
 
 use std::sync::Arc;
@@ -115,21 +116,44 @@ fn request_error(e: &reqwest::Error) -> CoreError {
 }
 
 /// A TLS configuration using `ring` (the workspace's pinned provider) and the platform's
-/// certificate verifier.
+/// certificate verifier (on Android, compiled-in roots: see the Android [`server_verifier`]).
 fn tls_config() -> Result<rustls::ClientConfig> {
     // `ring`'s provider is deprecated only for lacking post-quantum key exchange; envelopes are
     // end-to-end encrypted, so TLS here protects only metadata.
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let verifier = rustls_platform_verifier::Verifier::new(provider.clone()).map_err(net)?;
+    let verifier = server_verifier(provider.clone())?;
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(net)?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
+}
+
+/// The operating system's certificate verifier.
+#[cfg(not(target_os = "android"))]
+fn server_verifier(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>> {
+    Ok(Arc::new(
+        rustls_platform_verifier::Verifier::new(provider).map_err(net)?,
+    ))
+}
+
+/// On Android the platform verifier needs a JVM handle and a Java component that an app running
+/// the core in-process does not set up (it would panic on first use), so the spool is verified
+/// against the Mozilla root certificates compiled in, the same roots iroh uses for its relays.
+/// A certificate from a private CA installed on the phone is therefore not trusted.
+#[cfg(target_os = "android")]
+fn server_verifier(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+) -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>> {
+    iroh::tls::CaTlsConfig::embedded()
+        .server_cert_verifier(provider)
+        .map_err(net)
 }
 
 pub(crate) fn now_secs() -> u64 {
