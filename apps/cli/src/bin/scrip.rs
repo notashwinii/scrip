@@ -114,7 +114,7 @@ struct GuestArgs {
     /// Do not print the QR code.
     #[arg(long)]
     no_qr: bool,
-    /// Files to share (each at most 25 MiB). Name a file called like a subcommand `./list`.
+    /// Files to share (each just under 25 MiB at most). Name a file called like a subcommand `./list`.
     files: Vec<PathBuf>,
 }
 
@@ -124,7 +124,8 @@ enum GuestAction {
     List,
     /// Import what guests put in a room (every open room by default) into your clips.
     Pull { room: Option<String> },
-    /// Delete a room's items from the spool and forget its key.
+    /// Close a room: delete its items, tell guest pages it is closed, and keep deleting what
+    /// link holders add until the room's items could no longer exist on the spool.
     Close { room: String },
 }
 
@@ -599,15 +600,25 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
             }
             let now = u64::try_from(now_ms() / 1000).unwrap_or(0);
             for r in rooms {
-                writeln!(
-                    out,
-                    "{}  expires in {}  sent {}  received {}  {}",
-                    r.room,
-                    scrip_cli::remaining(now, r.expires_at),
-                    r.sent,
-                    r.received,
-                    terminal_safe(&r.url, false)
-                )?;
+                if r.state == scrip_core::guest::RoomState::Open {
+                    writeln!(
+                        out,
+                        "{}  open, expires in {}  sent {}  received {}  {}",
+                        r.room,
+                        scrip_cli::remaining(now, r.expires_at),
+                        r.sent,
+                        r.received,
+                        terminal_safe(&r.url, false)
+                    )?;
+                } else {
+                    // The link is not shown again: the room is over.
+                    writeln!(
+                        out,
+                        "{}  {} (still deleting anything added to it)",
+                        r.room,
+                        r.state.as_str()
+                    )?;
+                }
             }
         }
         (_, Response::GuestPulled { report }) => {
@@ -629,10 +640,21 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
                 eprintln!("{}", terminal_safe(e, false));
             }
         }
-        (_, Response::GuestClosed { room, deleted }) => {
+        (
+            _,
+            Response::GuestClosed {
+                room,
+                deleted,
+                forget_at,
+            },
+        ) => {
+            let now = u64::try_from(now_ms() / 1000).unwrap_or(0);
             writeln!(
                 out,
-                "closed room {room}; deleted {deleted} item(s) from the spool"
+                "closed room {room}; deleted {deleted} item(s) from the spool. Anyone with the \
+                 link can still write to it, so this device keeps deleting what appears there \
+                 for {} more.",
+                scrip_cli::remaining(now, forget_at)
             )?;
         }
         (_, Response::Done) => {}

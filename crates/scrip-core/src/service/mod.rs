@@ -122,7 +122,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room: Option<String>,
     },
-    /// Deletes a guest room's items from the spool and forgets its key.
+    /// Closes a guest room: deletes its items, leaves a closing marker, and keeps deleting
+    /// what link holders add until the key is forgotten.
     GuestClose { room: String },
 }
 
@@ -177,6 +178,8 @@ pub enum Response {
         room: String,
         /// Envelopes deleted from the spool.
         deleted: usize,
+        /// Until when (unix seconds) this device keeps deleting what link holders add.
+        forget_at: u64,
     },
     Done,
 }
@@ -610,9 +613,9 @@ impl Service {
     pub async fn maintain(&self) -> Result<()> {
         with_engine(&self.engine, |e| e.collect_garbage(now_ms())).await?;
         self.node.reconcile_blobs().await?;
-        // Best effort: guest operations prune too, and a bad room list must not stop the rest.
-        if let Err(e) = self.prune_guest_rooms().await {
-            tracing::warn!(error = %e, "forgetting expired guest rooms failed");
+        // Best effort: a bad room list or an unreachable spool must not stop the rest.
+        if let Err(e) = self.sweep_guest_rooms().await {
+            tracing::warn!(error = %e, "guest room housekeeping failed");
         }
         Ok(())
     }

@@ -19,10 +19,14 @@
 //! key travels only in the fragment, which browsers never send to a server (not in requests and
 //! not in `Referer`); nothing secret is ever in the path or query.
 //!
-//! **Trust model.** Anyone holding the link can read every item in the room and add items, and
-//! a card's claimed creation time is just a claim: the AEAD proves only that the writer held the
-//! link. A room is a shared drop box, not an identity-checked conversation, so receivers treat
-//! every card as untrusted input (sanitized names, validated kinds, size caps).
+//! **Trust model.** The link carries the whole room key, including the mailbox signing key.
+//! Anyone holding it can read every item, add items, delete or replace items, and upload
+//! envelopes that live up to the spool's maximum (48 h) whatever the room's lifetime. Nothing
+//! says which items the room's creator wrote, and a card's claimed creation time is just a
+//! claim: the AEAD proves only that the writer held the link. A [`CardBody::Closed`] card is
+//! honoured by cooperating clients only. A room is a shared drop box, not an identity-checked
+//! conversation, so receivers treat every card as untrusted input (sanitized names, validated
+//! kinds, size caps).
 //!
 //! **Card layout** (inside the envelope's padded plaintext; integers big-endian):
 //!
@@ -31,9 +35,9 @@
 //!   || name_len (u16) || name (UTF-8) || mime_len (u8) || mime (ASCII) || body
 //! ```
 //!
-//! Text and link cards have empty names and MIME types; their body is the UTF-8 text (1 to
-//! [`MAX_CARD_TEXT`] bytes) or an `http(s)` URL of printable ASCII (at most
-//! [`MAX_CARD_LINK`] bytes). A file card has a 1 to [`MAX_CARD_NAME`] byte name, an optional
+//! Text, link and closing cards have empty names and MIME types. A text or link body is the
+//! UTF-8 text (1 to [`MAX_CARD_TEXT`] bytes) or an `http(s)` URL of printable ASCII (at most
+//! [`MAX_CARD_LINK`] bytes); a closing card (kind 4) has an empty body. A file card has a 1 to [`MAX_CARD_NAME`] byte name, an optional
 //! lowercase `type/subtype` MIME type, and up to [`MAX_CARD_FILE`] bytes of content.
 
 use base64::Engine;
@@ -55,6 +59,9 @@ pub const MIN_ROOM_TTL_SECS: u64 = 60;
 pub const DEFAULT_ROOM_TTL_SECS: u64 = 60 * 60;
 /// Longest room lifetime: one day.
 pub const MAX_ROOM_TTL_SECS: u64 = 24 * 60 * 60;
+/// Latest expiry a link may carry: 2^53 - 1, the largest integer JavaScript holds exactly, so
+/// the guest page and this parser accept the same links.
+pub const MAX_LINK_EXPIRY: u64 = (1 << 53) - 1;
 /// Longest spool URL a link may carry.
 pub const MAX_LINK_SPOOL_LEN: usize = 2048;
 
@@ -261,7 +268,11 @@ impl GuestLink {
         {
             return Err(bad("has a bad expiry"));
         }
-        let expires_at = expires.parse().map_err(|_| bad("has a bad expiry"))?;
+        let expires_at = expires
+            .parse::<u64>()
+            .ok()
+            .filter(|&e| e <= MAX_LINK_EXPIRY)
+            .ok_or_else(|| bad("has a bad expiry"))?;
         let spool = decode_form_component(spool.ok_or_else(|| bad("has no spool"))?)?;
         if !plausible_spool(&spool) {
             return Err(bad("has a bad spool URL"));
@@ -289,6 +300,7 @@ const FIXED_HEADER: usize = 1 + 1 + 8 + 2 + 1;
 const KIND_TEXT: u8 = 1;
 const KIND_LINK: u8 = 2;
 const KIND_FILE: u8 = 3;
+const KIND_CLOSED: u8 = 4;
 
 /// What a card carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -302,6 +314,9 @@ pub enum CardBody {
         mime: String,
         bytes: Vec<u8>,
     },
+    /// The room's creator closed it: pages stop sending into it. Empty name, type and body.
+    /// Like every card it is only as trustworthy as the link (anyone with it can write one).
+    Closed,
 }
 
 /// One item in a guest room.
@@ -389,6 +404,7 @@ impl GuestCard {
             CardBody::Text(t) => (KIND_TEXT, "", "", t.as_bytes()),
             CardBody::Link(l) => (KIND_LINK, "", "", l.as_bytes()),
             CardBody::File { name, mime, bytes } => (KIND_FILE, name, mime, bytes),
+            CardBody::Closed => (KIND_CLOSED, "", "", &[]),
         };
         let name_len = u16::try_from(name.len()).map_err(|_| card_err("file name is too long"))?;
         let mime_len = u8::try_from(mime.len()).map_err(|_| card_err("has a bad MIME type"))?;
@@ -429,9 +445,11 @@ impl GuestCard {
                 .map_err(|_| card_err("is not UTF-8"))
         };
         let card_body = match kind {
-            KIND_TEXT | KIND_LINK if !name.is_empty() || !mime.is_empty() => {
-                return Err(card_err("has a name on a text or link"));
+            KIND_TEXT | KIND_LINK | KIND_CLOSED if !name.is_empty() || !mime.is_empty() => {
+                return Err(card_err("has a name on a text, link or closing card"));
             }
+            KIND_CLOSED if !body.is_empty() => return Err(card_err("closing card has a body")),
+            KIND_CLOSED => CardBody::Closed,
             KIND_TEXT => CardBody::Text(utf8(body)?),
             KIND_LINK => CardBody::Link(utf8(body)?),
             KIND_FILE => CardBody::File {
@@ -590,6 +608,33 @@ mod tests {
         ] {
             assert!(GuestLink::parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn link_expiry_is_bounded_like_javascript_numbers() {
+        let k = seq_key().to_base64url();
+        let parse = |e: &str| GuestLink::parse(&format!("k={k}&e={e}&s=https%3A%2F%2Fa"));
+        assert_eq!(
+            parse(&MAX_LINK_EXPIRY.to_string()).map(|l| l.expires_at),
+            Ok(MAX_LINK_EXPIRY)
+        );
+        assert!(parse(&(MAX_LINK_EXPIRY + 1).to_string()).is_err());
+        assert!(parse(&u64::MAX.to_string()).is_err());
+    }
+
+    #[test]
+    fn closing_cards_round_trip_and_carry_nothing() -> Result<()> {
+        let closed = GuestCard {
+            created_ms: 5,
+            body: CardBody::Closed,
+        };
+        let bytes = closed.encode()?;
+        assert_eq!(bytes.len(), FIXED_HEADER);
+        assert_eq!(GuestCard::decode(&bytes)?, closed);
+        let mut with_body = bytes.clone();
+        with_body.push(b'x');
+        assert!(GuestCard::decode(&with_body).is_err());
+        Ok(())
     }
 
     #[test]
@@ -816,6 +861,13 @@ mod tests {
                 },
             ),
             ("file", file_card()),
+            (
+                "closed",
+                GuestCard {
+                    created_ms: 1_800_000_000_003,
+                    body: CardBody::Closed,
+                },
+            ),
         ];
         let mut card_vectors = Vec::new();
         for (name, card) in &cards {
@@ -828,6 +880,7 @@ mod tests {
                     v["mime"] = json!(mime);
                     v["bytes"] = json!(hx(bytes));
                 }
+                CardBody::Closed => v["closed"] = json!(true),
             }
             card_vectors.push(v);
         }
@@ -910,6 +963,13 @@ mod tests {
                 "spool": l.spool,
                 "expires_at": l.expires_at,
                 "url": l.to_url("https://guest.example/app/"),
+                // Expiries around the 2^53 bound: [value, accepted].
+                "expiry_bounds": [
+                    [MAX_LINK_EXPIRY.to_string(), true],
+                    [(MAX_LINK_EXPIRY + 1).to_string(), false],
+                    [u64::MAX.to_string(), false],
+                    ["0".to_owned(), true],
+                ],
             },
             "cards": card_vectors,
             "envelope": {

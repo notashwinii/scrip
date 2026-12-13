@@ -275,7 +275,7 @@ pub(super) async fn add_file<S>(
     engine: &SharedEngine,
     blobs: &BlobStore,
     name: &str,
-    author: Option<String>,
+    author: Option<(String, Option<String>)>,
     data: S,
 ) -> Result<Item>
 where
@@ -289,7 +289,8 @@ where
     blobs.tag_pending(hash).await?;
     let new = NewItem::File { name, mime, blob };
     let item = match with_engine(engine, move |e| match author {
-        Some(author) => e.add_as(new, &author, now_ms()),
+        Some((author, None)) => e.add_as(new, &author, now_ms()),
+        Some((author, Some(id))) => e.add_with_id(new, &author, &id, now_ms()),
         None => e.add(new, now_ms()),
     })
     .await

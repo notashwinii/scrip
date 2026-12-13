@@ -101,7 +101,14 @@ export function base64urlDecode(text: string): Uint8Array | null {
   }
 }
 
-/** A copy backed by its own `ArrayBuffer` (what `Blob`, `fetch` and transfers want). */
+/** The same bytes typed for `Blob` and `fetch`: no copy unless they live in shared memory. */
+export function viewForBlob(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  return bytes.buffer instanceof ArrayBuffer
+    ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    : ownedCopy(bytes);
+}
+
+/** A copy backed by its own `ArrayBuffer`. */
 export function ownedCopy(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(new ArrayBuffer(bytes.length));
   out.set(bytes);

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use scrip_core::files::sanitize_file_name;
-use scrip_core::guest::GuestRoom;
+use scrip_core::guest::{GuestRoom, RoomState};
 use scrip_core::service::{NoPrompts, Request, Response, Service, ServiceConfig};
 use scrip_core::spool::{Listed, PutOutcome, SpoolHttp, SpoolUrl};
 use scrip_core::{CoreError, ItemKind, Result, now_ms};
@@ -235,14 +235,39 @@ async fn a_guest_reads_the_room_replies_and_the_owner_imports_and_closes() -> Re
     };
     assert!(report.imported.is_empty() && report.rejected == 0);
 
+    // Even if the record of what was handled is lost after importing, nothing is imported twice:
+    // an envelope's item id is derived from the room and the envelope.
+    owner.guest_forget_seen_for_test(&view.room).await?;
+    let Response::GuestPulled { report } = ask(&owner, Request::GuestPull { room: None }).await?
+    else {
+        return Err(err("expected a pull report"));
+    };
+    assert!(report.imported.is_empty(), "{report:?}");
+    let Response::Items { items, .. } = ask(
+        &owner,
+        Request::List {
+            limit: 50,
+            query: None,
+            kinds: None,
+        },
+    )
+    .await?
+    else {
+        return Err(err("expected items"));
+    };
+    assert_eq!(items.len(), 3);
+
     let Response::GuestRooms { rooms } = ask(&owner, Request::GuestRooms).await? else {
         return Err(err("expected rooms"));
     };
     assert_eq!(rooms.len(), 1);
     assert_eq!((rooms[0].sent, rooms[0].received), (3, 5));
+    assert_eq!(rooms[0].state, RoomState::Open);
 
-    // Closing deletes every envelope from the spool and forgets the key.
-    let Response::GuestClosed { deleted, .. } = ask(
+    // Closing deletes every envelope and leaves only a closing marker for guest pages.
+    let Response::GuestClosed {
+        deleted, forget_at, ..
+    } = ask(
         &owner,
         Request::GuestClose {
             room: view.room.clone(),
@@ -253,21 +278,47 @@ async fn a_guest_reads_the_room_replies_and_the_owner_imports_and_closes() -> Re
         return Err(err("expected closed"));
     };
     assert_eq!(deleted, 8);
-    assert!(guest.list().await?.is_empty());
+    assert!(forget_at >= link.expires_at + 48 * 3600);
+    let left = cards(&guest).await?;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].body, CardBody::Closed);
+
+    // A link holder can still write to the mailbox: the device keeps the key to delete it
+    // again (housekeeping does this every few minutes; closing again does it now), sparing
+    // its own marker, and never reads the room again.
+    guest.post(&GuestCard::text("after closing", 9)).await?;
+    assert_eq!(guest.list().await?.len(), 2);
+    let Response::GuestClosed { deleted, .. } = ask(
+        &owner,
+        Request::GuestClose {
+            room: view.room.clone(),
+        },
+    )
+    .await?
+    else {
+        return Err(err("expected closed"));
+    };
+    assert_eq!(deleted, 1);
+    assert_eq!(cards(&guest).await?.len(), 1);
     let Response::GuestRooms { rooms } = ask(&owner, Request::GuestRooms).await? else {
         return Err(err("expected rooms"));
     };
-    assert!(rooms.is_empty());
+    assert_eq!(rooms[0].state, RoomState::Closed);
+    let pull_closed = Request::GuestPull {
+        room: Some(view.room.clone()),
+    };
+    assert!(ask(&owner, pull_closed).await.is_err());
     assert!(
-        ask(
-            &owner,
-            Request::GuestPull {
-                room: Some(view.room)
-            }
-        )
-        .await
-        .is_err()
+        owner
+            .guest_add_file(&view.room, "x", vec![1])
+            .await
+            .is_err()
     );
+    let Response::GuestPulled { report } = ask(&owner, Request::GuestPull { room: None }).await?
+    else {
+        return Err(err("expected a pull report"));
+    };
+    assert_eq!(report.rooms, 0);
     owner.shutdown().await
 }
 

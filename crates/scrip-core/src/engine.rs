@@ -347,10 +347,34 @@ impl Engine {
     /// [`Engine::add`] credited to `author` instead of this device (guest-room imports say
     /// which room they came from).
     pub fn add_as(&mut self, new: NewItem, author: &str, now_ms: i64) -> Result<Item> {
+        self.add_inner(new, author, uuid::Uuid::now_v7().to_string(), now_ms)
+    }
+
+    /// Whether this device has ever known item `id` (live, burned or purged).
+    pub fn knows_item(&self, id: &str) -> bool {
+        self.burned.contains(id) || self.purged.contains(id) || self.item(id).is_ok()
+    }
+
+    /// [`Engine::add_as`] under a caller-chosen id (a lowercase hyphenated UUID), refusing an
+    /// id this device has ever known: guest imports derive the id from the envelope, so
+    /// importing the same envelope twice can never create a second item.
+    pub fn add_with_id(
+        &mut self,
+        new: NewItem,
+        author: &str,
+        id: &str,
+        now_ms: i64,
+    ) -> Result<Item> {
+        if self.knows_item(id) {
+            return Err(CoreError::Invalid(format!("item {id} already exists")));
+        }
+        self.add_inner(new, author, id.to_owned(), now_ms)
+    }
+
+    fn add_inner(&mut self, new: NewItem, author: &str, id: String, now_ms: i64) -> Result<Item> {
         let (kind, content) = build_content(new)?;
         validate_content(kind, &content).map_err(CoreError::Invalid)?;
         let record = ContentRecord::seal(content)?;
-        let id = uuid::Uuid::now_v7().to_string();
         let commit = record
             .commitment(&id)
             .ok_or_else(|| CoreError::Invalid("bad salt".into()))?;
@@ -740,9 +764,15 @@ impl Engine {
         self.db.meta_get(GUEST_ROOMS_KEY)
     }
 
-    /// Replaces this device's stored guest rooms (never synced to other devices).
-    pub fn set_guest_rooms(&mut self, rooms: &[u8]) -> Result<()> {
-        self.db.meta_put(GUEST_ROOMS_KEY, rooms)
+    /// Replaces this device's stored guest rooms (never synced to other devices). With
+    /// `scrub`, the write-ahead log is checkpointed afterwards so a forgotten room key does not
+    /// linger there (freed database pages are already overwritten by `secure_delete`).
+    pub fn set_guest_rooms(&mut self, rooms: &[u8], scrub: bool) -> Result<()> {
+        self.db.meta_put(GUEST_ROOMS_KEY, rooms)?;
+        if scrub {
+            self.db.scrub()?;
+        }
+        Ok(())
     }
 
     /// Sets (validated) or clears the spool URL for the whole mesh, remembering that this

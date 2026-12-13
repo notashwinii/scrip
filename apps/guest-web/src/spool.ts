@@ -1,16 +1,17 @@
 /**
  * The Blind Spool's HTTP API from the browser (like `scrip_core::spool::http`): signed LIST,
- * GET, PUT and DELETE on one room's mailbox, with bounded replies, proof of work on a room's
- * first upload, and progress for large transfers. Requests carry no cookies or credentials.
+ * GET, PUT and DELETE on one room's mailbox, with capped replies, deadlines, proof of work on a
+ * room's first upload, cancellation, and progress for large transfers. Requests carry no
+ * cookies or credentials and never follow redirects.
  */
 
 import { type RequestScope, type SpoolMethod, signRequest } from "./auth.js";
-import { fromHex, ownedCopy } from "./bytes.js";
+import { fromHex, viewForBlob } from "./bytes.js";
 import type { CryptoOps } from "./crypto.js";
 import { isWellFormedLen, maxSealedLen } from "./envelope.js";
 import type { RoomKeys } from "./keys.js";
 import type { SpoolUrl } from "./link.js";
-import { MAX_CLIENT_DIFFICULTY, epochOf } from "./pow.js";
+import { MAX_CLIENT_DIFFICULTY, POW_TIMEOUT_MS, epochOf } from "./pow.js";
 
 export interface Listed {
   /** Hex BLAKE3 of the envelope. */
@@ -42,36 +43,88 @@ export type PutTransport = (
   url: string,
   headers: Record<string, string>,
   body: Uint8Array,
-  onProgress?: Progress,
+  options: { readonly onProgress?: Progress; readonly signal: AbortSignal },
 ) => Promise<HttpReply>;
 
 const MAX_SMALL_REPLY = 64 * 1024;
 const MAX_LIST_REPLY = 1024 * 1024;
 const MAX_LISTED = 1000;
 const ZERO = new Uint8Array(32);
+const lossy = new TextDecoder();
 
 /** Time allowed for a request moving `bytes`: 30 s plus 32 KiB/s (like the Rust client). */
 export function transferTimeoutMs(bytes: number): number {
   return 30_000 + Math.ceil(bytes / 32);
 }
 
-/** PUT through `fetch` (no upload progress in browsers: it reports only completion). */
-export const fetchPut: PutTransport = async (url, headers, body, onProgress) => {
+/** `signal` (if any) combined with a deadline for moving `bytes`. */
+function deadline(bytes: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(transferTimeoutMs(bytes));
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+function cancelled(signal?: AbortSignal): boolean {
+  return (
+    signal?.aborted === true &&
+    !(signal.reason instanceof DOMException && signal.reason.name === "TimeoutError")
+  );
+}
+
+/** Reads at most `cap` bytes of a response body; a longer body is an error. */
+export async function readCapped(resp: Response, cap: number): Promise<Uint8Array> {
+  if (Number(resp.headers.get("content-length") ?? 0) > cap) {
+    await resp.body?.cancel();
+    throw new SpoolError("The spool's reply is too large.", resp.status, "");
+  }
+  const reader = resp.body?.getReader();
+  if (!reader) return new Uint8Array(0);
+  const parts: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    let chunk: ReadableStreamReadResult<Uint8Array>;
+    try {
+      chunk = await reader.read();
+    } catch {
+      throw new SpoolError("The spool's reply was cut off.", resp.status, "network");
+    }
+    if (chunk.done) break;
+    total += chunk.value.length;
+    if (total > cap) {
+      await reader.cancel();
+      throw new SpoolError("The spool's reply is too large.", resp.status, "");
+    }
+    parts.push(chunk.value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const part of parts) {
+    out.set(part, at);
+    at += part.length;
+  }
+  return out;
+}
+
+async function readText(resp: Response, cap: number): Promise<string> {
+  return lossy.decode(await readCapped(resp, cap));
+}
+
+export const fetchPut: PutTransport = async (url, headers, body, { onProgress, signal }) => {
   const resp = await fetch(url, {
     method: "PUT",
     headers,
-    body: ownedCopy(body),
+    body: viewForBlob(body),
     credentials: "omit",
     redirect: "error",
     referrerPolicy: "no-referrer",
-    signal: AbortSignal.timeout(transferTimeoutMs(body.length)),
+    signal: deadline(body.length, signal),
   });
+  // `fetch` reports no upload progress: only completion.
   onProgress?.(body.length, body.length);
-  return { status: resp.status, text: (await resp.text()).slice(0, MAX_SMALL_REPLY) };
+  return { status: resp.status, text: await readText(resp, MAX_SMALL_REPLY) };
 };
 
 /** PUT through XMLHttpRequest, the one browser API that reports upload progress. */
-export const xhrPut: PutTransport = (url, headers, body, onProgress) =>
+export const xhrPut: PutTransport = (url, headers, body, { onProgress, signal }) =>
   new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url);
@@ -81,16 +134,27 @@ export const xhrPut: PutTransport = (url, headers, body, onProgress) =>
     xhr.upload.addEventListener("progress", (e) => {
       if (onProgress && e.lengthComputable) onProgress(e.loaded, e.total);
     });
-    xhr.addEventListener("load", () =>
-      resolve({ status: xhr.status, text: String(xhr.responseText).slice(0, MAX_SMALL_REPLY) }),
-    );
+    xhr.addEventListener("load", () => {
+      // XMLHttpRequest follows redirects silently: refuse any reply from elsewhere.
+      if (xhr.responseURL !== "" && xhr.responseURL !== url) {
+        reject(new SpoolError("The spool redirected the upload; refused.", xhr.status, "redirect"));
+        return;
+      }
+      resolve({ status: xhr.status, text: String(xhr.responseText).slice(0, MAX_SMALL_REPLY) });
+    });
     xhr.addEventListener("error", () =>
-      reject(new SpoolError("cannot reach the spool", 0, "network")),
+      reject(new SpoolError("Cannot reach the spool.", 0, "network")),
     );
     xhr.addEventListener("timeout", () =>
-      reject(new SpoolError("the upload timed out", 0, "timeout")),
+      reject(new SpoolError("The upload timed out.", 0, "timeout")),
     );
-    xhr.send(new Blob([ownedCopy(body)]));
+    xhr.addEventListener("abort", () => reject(new SpoolError("Cancelled.", 0, "cancelled")));
+    signal.addEventListener("abort", () => xhr.abort(), { once: true });
+    if (signal.aborted) {
+      reject(new SpoolError("Cancelled.", 0, "cancelled"));
+      return;
+    }
+    xhr.send(new Blob([viewForBlob(body)]));
   });
 
 function errorCode(text: string): { code: string; pow: number | null } {
@@ -131,11 +195,31 @@ export function refusalMessage(status: number, code: string): string {
   }
 }
 
+/** What an upload is doing, for the page to show. */
+export type UploadStage = "proof-of-work" | "uploading";
+
+export interface UploadOptions {
+  readonly onProgress?: Progress;
+  readonly onStage?: (stage: UploadStage) => void;
+  readonly signal?: AbortSignal;
+}
+
 export interface SpoolClientOptions {
   readonly crypto: CryptoOps;
   /** Unix seconds now (tests inject a clock). */
   readonly now?: () => number;
   readonly put?: PutTransport;
+  /** Longest proof of work tried before giving up (ms). */
+  readonly powTimeoutMs?: number;
+}
+
+function networkError(e: unknown, signal?: AbortSignal): SpoolError {
+  if (e instanceof SpoolError) return e;
+  if (cancelled(signal)) return new SpoolError("Cancelled.", 0, "cancelled");
+  if (e instanceof DOMException && (e.name === "TimeoutError" || e.name === "AbortError")) {
+    return new SpoolError("The spool did not answer in time.", 0, "timeout");
+  }
+  return new SpoolError("Cannot reach the spool.", 0, "network");
 }
 
 export class SpoolClient {
@@ -161,46 +245,50 @@ export class SpoolClient {
     return { ...signRequest(this.keys.seed, scope, timestamp) };
   }
 
-  private async get(
+  private async request(
     url: string,
-    headers: Record<string, string>,
+    init: { method: "GET" | "DELETE"; headers: Record<string, string> },
     bytes: number,
+    signal?: AbortSignal,
   ): Promise<Response> {
     try {
       return await fetch(url, {
-        headers,
+        ...init,
         credentials: "omit",
         redirect: "error",
         referrerPolicy: "no-referrer",
         cache: "no-store",
         // Covers reading the body too, so a stalled spool cannot hang the page's polling.
-        signal: AbortSignal.timeout(transferTimeoutMs(bytes)),
+        signal: deadline(bytes, signal),
       });
-    } catch {
-      throw new SpoolError("Cannot reach the spool.", 0, "network");
+    } catch (e) {
+      throw networkError(e, signal);
     }
   }
 
   private async refusal(resp: Response): Promise<SpoolError> {
-    const { code } = errorCode((await resp.text()).slice(0, MAX_SMALL_REPLY));
+    let text = "";
+    try {
+      text = await readText(resp, MAX_SMALL_REPLY);
+    } catch {
+      // The status alone is enough to explain.
+    }
+    const { code } = errorCode(text);
     return new SpoolError(refusalMessage(resp.status, code), resp.status, code);
   }
 
   /** The room's live envelopes. */
-  async list(): Promise<Listed[]> {
-    const resp = await this.get(
-      this.url(),
-      this.headers("list", ZERO, 0, this.now()),
-      MAX_LIST_REPLY,
-    );
+  async list(signal?: AbortSignal): Promise<Listed[]> {
+    const headers = this.headers("list", ZERO, 0, this.now());
+    const resp = await this.request(this.url(), { method: "GET", headers }, MAX_LIST_REPLY, signal);
     if (!resp.ok) throw await this.refusal(resp);
-    if (Number(resp.headers.get("content-length") ?? 0) > MAX_LIST_REPLY) {
-      throw new SpoolError("The spool's reply is too large.", 200, "");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await readText(resp, MAX_LIST_REPLY));
+    } catch (e) {
+      if (e instanceof SpoolError) throw e;
+      throw new SpoolError("The spool's reply is malformed.", resp.status, "");
     }
-    const text = await resp.text();
-    if (text.length > MAX_LIST_REPLY)
-      throw new SpoolError("The spool's reply is too large.", 200, "");
-    const parsed: unknown = JSON.parse(text);
     if (!Array.isArray(parsed)) throw new SpoolError("The spool's reply is malformed.", 200, "");
     const out: Listed[] = [];
     for (const entry of parsed.slice(0, MAX_LISTED)) {
@@ -226,14 +314,20 @@ export class SpoolClient {
    * Downloads one envelope of exactly its listed size (the caller checks its hash), or `null`
    * when it is gone.
    */
-  async download(listed: Listed, onProgress?: Progress): Promise<Uint8Array | null> {
+  async download(
+    listed: Listed,
+    onProgress?: Progress,
+    signal?: AbortSignal,
+  ): Promise<Uint8Array | null> {
     if (!isWellFormedLen(listed.size)) {
       throw new SpoolError("The spool listed an item of an impossible size.", 200, "");
     }
-    const resp = await this.get(
+    const headers = this.headers("get", fromHex(listed.id), 0, this.now());
+    const resp = await this.request(
       this.url(listed.id),
-      this.headers("get", fromHex(listed.id), 0, this.now()),
+      { method: "GET", headers },
       listed.size,
+      signal,
     );
     if (resp.status === 404 || resp.status === 410) return null;
     if (!resp.ok) throw await this.refusal(resp);
@@ -245,11 +339,11 @@ export class SpoolClient {
       let chunk: ReadableStreamReadResult<Uint8Array>;
       try {
         chunk = await reader.read();
-      } catch {
-        throw new SpoolError("The download stalled or was cut off.", resp.status, "network");
+      } catch (e) {
+        throw networkError(e, signal);
       }
-      const { done: finished, value } = chunk;
-      if (finished) break;
+      if (chunk.done) break;
+      const value = chunk.value;
       if (done + value.length > out.length) {
         await reader.cancel();
         throw new SpoolError("The spool sent more than it listed.", resp.status, "");
@@ -264,18 +358,21 @@ export class SpoolClient {
 
   /**
    * Uploads a sealed envelope (`id` = its hex BLAKE3) to live `ttlSecs`, solving the spool's
-   * proof of work if it asks (a room's first upload).
+   * proof of work if it asks (a room's first upload), within a time budget.
    */
   async upload(
     sealed: Uint8Array,
     id: string,
     ttlSecs: number,
-    onProgress?: Progress,
+    { onProgress, onStage, signal }: UploadOptions = {},
   ): Promise<void> {
-    if (sealed.length > maxSealedLen())
+    if (sealed.length > maxSealedLen()) {
       throw new SpoolError("That item is too large.", 0, "too_large");
+    }
+    const abort = signal ?? new AbortController().signal;
     let nonce: { epoch: number; value: number } | null = null;
     for (let attempt = 0; attempt < 3; attempt++) {
+      if (abort.aborted) throw new SpoolError("Cancelled.", 0, "cancelled");
       const now = this.now();
       const headers: Record<string, string> = {
         ...this.headers("put", fromHex(id), ttlSecs, now),
@@ -284,12 +381,15 @@ export class SpoolClient {
         "content-type": "application/octet-stream",
       };
       if (nonce && nonce.epoch === epochOf(now)) headers["x-scrip-pow"] = String(nonce.value);
+      onStage?.("uploading");
       let reply: HttpReply;
       try {
-        reply = await this.put(this.url(), headers, sealed, onProgress);
+        reply = await this.put(this.url(), headers, sealed, {
+          ...(onProgress ? { onProgress } : {}),
+          signal: abort,
+        });
       } catch (e) {
-        if (e instanceof SpoolError) throw e;
-        throw new SpoolError("Cannot reach the spool.", 0, "network");
+        throw networkError(e, abort);
       }
       if (reply.status === 201) return;
       const { code, pow } = errorCode(reply.text);
@@ -297,9 +397,19 @@ export class SpoolClient {
         if (pow > MAX_CLIENT_DIFFICULTY) {
           throw new SpoolError("The spool asks for too much proof of work.", 428, code);
         }
+        onStage?.("proof-of-work");
         const epoch = epochOf(this.now());
-        const value = await this.options.crypto.solvePow(this.keys.mailboxId, epoch, pow);
-        if (value === null) throw new SpoolError("The proof of work failed.", 428, code);
+        const value = await this.options.crypto.solvePow(this.keys.mailboxId, epoch, pow, {
+          budgetMs: this.options.powTimeoutMs ?? POW_TIMEOUT_MS,
+          signal: abort,
+        });
+        if (value === null) {
+          throw new SpoolError(
+            "The one-time proof of work took too long on this device.",
+            428,
+            "pow_timeout",
+          );
+        }
         nonce = { epoch, value };
         continue;
       }
@@ -310,20 +420,9 @@ export class SpoolClient {
   }
 
   /** Deletes one envelope; `false` if it was already gone. */
-  async remove(id: string): Promise<boolean> {
-    let resp: Response;
-    try {
-      resp = await fetch(this.url(id), {
-        method: "DELETE",
-        headers: this.headers("delete", fromHex(id), 0, this.now()),
-        credentials: "omit",
-        redirect: "error",
-        referrerPolicy: "no-referrer",
-        signal: AbortSignal.timeout(transferTimeoutMs(0)),
-      });
-    } catch {
-      throw new SpoolError("Cannot reach the spool.", 0, "network");
-    }
+  async remove(id: string, signal?: AbortSignal): Promise<boolean> {
+    const headers = this.headers("delete", fromHex(id), 0, this.now());
+    const resp = await this.request(this.url(id), { method: "DELETE", headers }, 0, signal);
     if (resp.status === 204 || resp.status === 200) return true;
     if (resp.status === 404 || resp.status === 410) return false;
     throw await this.refusal(resp);

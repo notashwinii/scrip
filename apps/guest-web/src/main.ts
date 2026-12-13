@@ -1,42 +1,46 @@
 /**
  * The guest page. It reads the room key from the URL fragment (never sent to any server), shows
  * the room's items with a live countdown, polls for new ones every few seconds while visible, and
- * sends text and files back, all sealed in the browser. The fragment stays in the address bar so
- * a reload or a re-shared link keeps working; "Forget this room" removes it, and so does expiry.
+ * sends text and files back, all sealed in the browser.
+ *
+ * The fragment stays in the address bar so a reload or a re-shared link keeps working. "Leave
+ * this room" (and expiry) drops it from the current page, but the browser's history (and any
+ * history sync) still holds the link until the person clears it; the page says so.
  */
 
 import "./styles.css";
-import { ownedCopy } from "./bytes.js";
+import { viewForBlob } from "./bytes.js";
 import { type GuestCard, MAX_CARD_FILE, MAX_CARD_TEXT, isValidMime, textCard } from "./card.js";
-import { type CryptoOps, inlineCrypto, workerCrypto } from "./crypto.js";
+import { CancelledError, type CryptoOps, inlineCrypto, workerCrypto } from "./crypto.js";
 import { describeCard } from "./describe.js";
 import { byId, h } from "./dom.js";
 import { describeRemaining, formatCountdown, formatSize } from "./format.js";
 import { LinkError, parseLink } from "./link.js";
 import { sanitizeFileName } from "./names.js";
 import { Room, type RoomItem } from "./room.js";
-import { SpoolError, xhrPut } from "./spool.js";
+import { SpoolError, type UploadStage, xhrPut } from "./spool.js";
 import { browserStorage, wipeExpired } from "./storage.js";
 
 const POLL_MS = 5000;
+/** How the page states the size cap (25 MiB minus a little room for the item's header). */
+const CAP_TEXT = "just under 25 MiB";
 
 function nowSecs(): number {
   return Math.floor(Date.now() / 1000);
 }
 
 function errorText(e: unknown): string {
-  if (e instanceof SpoolError || e instanceof LinkError) return e.message;
+  if (e instanceof SpoolError || e instanceof LinkError || e instanceof CancelledError) {
+    return e.message;
+  }
   return e instanceof Error ? e.message : "Something went wrong.";
 }
 
 function makeCrypto(): CryptoOps {
-  try {
-    return workerCrypto(
-      new Worker(new URL("./crypto.worker.ts", import.meta.url), { type: "module" }),
-    );
-  } catch {
-    return inlineCrypto;
-  }
+  if (typeof Worker === "undefined") return inlineCrypto;
+  return workerCrypto(
+    () => new Worker(new URL("./crypto.worker.ts", import.meta.url), { type: "module" }),
+  );
 }
 
 const status = byId<HTMLParagraphElement>("status");
@@ -44,8 +48,9 @@ function say(text: string): void {
   status.textContent = text;
 }
 
-function showOnly(id: "room" | "nolink" | "expired"): void {
-  for (const panel of ["room", "nolink", "expired"]) {
+type Panel = "room" | "nolink" | "expired" | "closed";
+function showOnly(id: Panel): void {
+  for (const panel of ["room", "nolink", "expired", "closed"]) {
     byId(panel).hidden = panel !== id;
   }
 }
@@ -62,6 +67,18 @@ function start(): void {
     showOnly("nolink");
     return;
   }
+  const list = byId<HTMLUListElement>("items");
+  const empty = byId<HTMLParagraphElement>("empty");
+  const uploads = byId<HTMLUListElement>("uploads");
+  const timer = byId<HTMLSpanElement>("timer");
+  const timerText = byId<HTMLSpanElement>("timer-text");
+  const timers: ReturnType<typeof setInterval>[] = [];
+  /** Picture previews, created once per item on request and revoked when it goes. */
+  const previews = new Map<string, string>();
+  let stopped = false;
+  let lastRender = "";
+  let refreshing = false;
+
   let room: Room;
   try {
     room = new Room(parseLink(location.hash), {
@@ -69,6 +86,12 @@ function start(): void {
       storage,
       put: xhrPut,
       onChange: () => render(),
+      onProgress: (id, fraction) => {
+        const bar = list.querySelector<HTMLProgressElement>(
+          `progress[data-item="${CSS.escape(id)}"]`,
+        );
+        if (bar) bar.value = Math.round(fraction * 100);
+      },
     });
   } catch (e) {
     showOnly("nolink");
@@ -78,24 +101,81 @@ function start(): void {
   showOnly("room");
   byId("spool").textContent = room.spool.audience;
 
-  const list = byId<HTMLUListElement>("items");
-  const empty = byId<HTMLParagraphElement>("empty");
-  const uploads = byId<HTMLUListElement>("uploads");
-  const timer = byId<HTMLSpanElement>("timer");
-  const timerText = byId<HTMLSpanElement>("timer-text");
-  let lastRender = "";
-  let refreshing = false;
-  const timers: ReturnType<typeof setInterval>[] = [];
-  // Set once the room is forgotten or expired: nothing may touch it again.
-  let stopped = false;
-  const stopTimers = () => {
+  function stop(): void {
     stopped = true;
     for (const t of timers.splice(0)) clearInterval(t);
-  };
+    for (const url of previews.values()) URL.revokeObjectURL(url);
+    previews.clear();
+  }
+
+  function leave(panel: Panel, reason?: string): void {
+    stop();
+    room.leave();
+    dropFragment();
+    showOnly(panel);
+    if (reason) byId("nolink-reason").textContent = reason;
+  }
+
+  function actions(children: HTMLElement[]): HTMLDivElement {
+    return h("div", { className: "actions" }, children);
+  }
+
+  function copyButton(text: string, label: string, id: string): HTMLButtonElement {
+    return h("button", {
+      text: label,
+      attrs: { type: "button", "data-focus": `copy-${label}-${id}` },
+      onClick: () => {
+        navigator.clipboard.writeText(text).then(
+          () => say("Copied."),
+          () => say("Copying is not allowed here; select the text instead."),
+        );
+      },
+    });
+  }
+
+  function download(bytes: Uint8Array, name: string): void {
+    // Always as an opaque download, whatever type the sender claimed: never opened in the page.
+    const url = URL.createObjectURL(
+      new Blob([viewForBlob(bytes)], { type: "application/octet-stream" }),
+    );
+    const a = h("a", { attrs: { href: url, download: sanitizeFileName(name) } });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
+
+  function previewNode(
+    item: RoomItem,
+    bytes: Uint8Array,
+    mime: string,
+    title: string,
+  ): HTMLElement {
+    const url = previews.get(item.id);
+    if (url) {
+      const img = h("img", {
+        className: "preview",
+        attrs: { src: url, alt: `Preview of ${title}` },
+      });
+      img.addEventListener("error", () => img.remove(), { once: true });
+      return img;
+    }
+    // Pictures are decoded only on request, so a hostile file cannot exhaust memory unasked.
+    return h("button", {
+      text: "Show preview",
+      className: "secondary",
+      attrs: { type: "button", "data-focus": `preview-${item.id}` },
+      onClick: () => {
+        previews.set(item.id, URL.createObjectURL(new Blob([viewForBlob(bytes)], { type: mime })));
+        lastRender = "";
+        render();
+      },
+    });
+  }
 
   function itemNode(item: RoomItem): HTMLLIElement {
     const li = h("li", { className: `item${item.mine ? " mine" : ""}` });
-    const who = item.mine ? "You" : "Shared";
+    const who = item.mine ? "You" : "Someone with the link";
     if (item.state === "ready" && item.card) {
       const view = describeCard(item.card);
       const when = new Date(item.card.createdMs).toLocaleTimeString([], {
@@ -130,33 +210,18 @@ function start(): void {
           );
         }
         li.append(actions(buttons));
-      } else {
+      } else if (body.kind === "file") {
         li.append(h("p", { className: "file-name", text: view.title }));
         li.append(h("p", { className: "detail", text: view.detail }));
-        if (view.preview) {
-          const url = URL.createObjectURL(
-            new Blob([ownedCopy(body.bytes)], { type: view.preview }),
-          );
-          const img = h("img", {
-            className: "preview",
-            attrs: { src: url, alt: `Preview of ${view.title}` },
-          });
-          img.addEventListener("load", () => URL.revokeObjectURL(url), { once: true });
-          img.addEventListener("error", () => {
-            URL.revokeObjectURL(url);
-            img.remove();
-          });
-          li.append(img);
-        }
-        li.append(
-          actions([
-            h("button", {
-              text: "Download",
-              attrs: { type: "button", "data-focus": `dl-${item.id}` },
-              onClick: () => download(body.bytes, view.fileName ?? "file"),
-            }),
-          ]),
-        );
+        const buttons: HTMLElement[] = [
+          h("button", {
+            text: "Download",
+            attrs: { type: "button", "data-focus": `dl-${item.id}` },
+            onClick: () => download(body.bytes, view.fileName ?? "file"),
+          }),
+        ];
+        if (view.preview) buttons.push(previewNode(item, body.bytes, view.preview, view.title));
+        li.append(actions(buttons));
       }
       return li;
     }
@@ -176,11 +241,11 @@ function start(): void {
         ]),
       );
     } else if (item.state === "loading") {
-      const pct = Math.round((item.progress ?? 0) * 100);
       li.append(h("p", { text: `Loading ${formatSize(item.size)}…` }));
+      // Updated in place by `onProgress`, without re-rendering the list.
       li.append(
         h("progress", {
-          attrs: { max: "100", value: String(pct), "aria-label": `Loading, ${pct}%` },
+          attrs: { max: "100", value: "0", "data-item": item.id, "aria-label": "Loading" },
         }),
       );
     } else if (item.state === "refused") {
@@ -189,40 +254,24 @@ function start(): void {
     return li;
   }
 
-  function actions(children: HTMLElement[]): HTMLDivElement {
-    return h("div", { className: "actions" }, children);
-  }
-
-  function copyButton(text: string, label: string, id: string): HTMLButtonElement {
-    return h("button", {
-      text: label,
-      attrs: { type: "button", "data-focus": `copy-${label}-${id}` },
-      onClick: () => {
-        navigator.clipboard.writeText(text).then(
-          () => say("Copied."),
-          () => say("Copying is not allowed here; select the text instead."),
-        );
-      },
-    });
-  }
-
-  function download(bytes: Uint8Array, name: string): void {
-    // Always as an opaque download, whatever type the sender claimed: never opened in the page.
-    const url = URL.createObjectURL(
-      new Blob([ownedCopy(bytes)], { type: "application/octet-stream" }),
-    );
-    const a = h("a", { attrs: { href: url, download: sanitizeFileName(name) } });
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
-  }
-
   function render(): void {
+    if (stopped) return;
+    if (room.isClosed()) {
+      leave("closed");
+      return;
+    }
     const items = room.list();
-    const signature = JSON.stringify(
-      items.map((i) => [i.id, i.state, i.progress, i.error, i.mine]),
-    );
+    for (const [id, url] of [...previews]) {
+      const item = items.find((i) => i.id === id);
+      if (!item || item.state !== "ready") {
+        URL.revokeObjectURL(url);
+        previews.delete(id);
+      }
+    }
+    const signature = JSON.stringify([
+      items.map((i) => [i.id, i.state, i.error, i.mine]),
+      [...previews.keys()],
+    ]);
     if (signature === lastRender) return;
     lastRender = signature;
     const focused = document.activeElement?.getAttribute("data-focus") ?? null;
@@ -239,27 +288,25 @@ function start(): void {
     refreshing = true;
     try {
       await room.refresh();
-      if (status.dataset.kind === "net") say("");
+      if (status.dataset.kind === "net") {
+        say("");
+        delete status.dataset.kind;
+      }
     } catch (e) {
-      say(`${errorText(e)} Retrying…`);
-      status.dataset.kind = "net";
+      if (!stopped) {
+        say(`${errorText(e)} Retrying…`);
+        status.dataset.kind = "net";
+      }
     } finally {
       refreshing = false;
       render();
     }
   }
 
-  function expire(): void {
-    stopTimers();
-    room.forget();
-    dropFragment();
-    showOnly("expired");
-  }
-
   function updateTimer(): void {
     const left = room.secondsLeft();
     if (left <= 0) {
-      expire();
+      leave("expired");
       return;
     }
     timer.textContent = formatCountdown(left);
@@ -267,20 +314,42 @@ function start(): void {
     timer.classList.toggle("soon", left < 5 * 60);
   }
 
+  const STAGES: Record<UploadStage, string> = {
+    "proof-of-work": "Preparing the room (a one-time check that can take a minute on slow phones)…",
+    uploading: "Sending…",
+  };
+
   async function send(card: GuestCard, label: string): Promise<void> {
-    const row = h("li", { text: label });
+    const cancel = new AbortController();
+    const stage = h("span", { className: "stage", text: "Encrypting…" });
     const bar = h("progress", {
       attrs: { max: "100", value: "0", "aria-label": `Sending ${label}` },
     });
-    row.append(bar);
+    const row = h("li", {}, [
+      h("span", { text: label }),
+      stage,
+      bar,
+      h("button", {
+        text: "Cancel",
+        className: "secondary",
+        attrs: { type: "button" },
+        onClick: () => cancel.abort(),
+      }),
+    ]);
     uploads.append(row);
     try {
-      await room.send(card, (done, total) => {
-        bar.value = total > 0 ? Math.round((done / total) * 100) : 0;
+      await room.send(card, {
+        signal: cancel.signal,
+        onStage: (s) => {
+          stage.textContent = STAGES[s];
+        },
+        onProgress: (done, total) => {
+          bar.value = total > 0 ? Math.round((done / total) * 100) : 0;
+        },
       });
       say(`Sent ${label}.`);
     } catch (e) {
-      say(`Could not send ${label}: ${errorText(e)}`);
+      if (!stopped) say(`Could not send ${label}: ${errorText(e)}`);
     } finally {
       row.remove();
       render();
@@ -297,19 +366,12 @@ function start(): void {
       return;
     }
     const createdMs = Date.now();
+    const bytes = new TextEncoder().encode(value);
     let card: GuestCard;
     try {
       card =
-        new TextEncoder().encode(value).length > MAX_CARD_TEXT
-          ? {
-              createdMs,
-              body: {
-                kind: "file",
-                name: "text.txt",
-                mime: "text/plain",
-                bytes: new TextEncoder().encode(value),
-              },
-            }
+        bytes.length > MAX_CARD_TEXT
+          ? { createdMs, body: { kind: "file", name: "text.txt", mime: "text/plain", bytes } }
           : textCard(value, createdMs);
     } catch (e) {
       say(errorText(e));
@@ -319,11 +381,12 @@ function start(): void {
     void send(card, card.body.kind === "link" ? "link" : "text");
   });
 
-  async function sendFiles(files: FileList | readonly File[]): Promise<void> {
-    for (const file of Array.from(files)) {
+  async function sendFiles(files: readonly File[]): Promise<void> {
+    for (const file of files) {
+      if (stopped) return;
       const name = sanitizeFileName(file.name);
       if (file.size > MAX_CARD_FILE) {
-        say(`${name} is larger than ${formatSize(MAX_CARD_FILE)}, the most one item holds.`);
+        say(`${name} is too large: one item holds ${CAP_TEXT} (${MAX_CARD_FILE} bytes).`);
         continue;
       }
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -347,16 +410,16 @@ function start(): void {
   dropZone.addEventListener("drop", (event) => {
     event.preventDefault();
     dropZone.classList.remove("dragging");
-    if (event.dataTransfer?.files) void sendFiles(event.dataTransfer.files);
+    if (event.dataTransfer?.files) void sendFiles(Array.from(event.dataTransfer.files));
   });
 
-  byId("forget").addEventListener("click", () => {
-    stopTimers();
-    room.forget();
-    dropFragment();
-    showOnly("nolink");
-    byId("nolink-reason").textContent =
-      "This device no longer has the room's link. The room itself stays until it expires.";
+  byId("leave").addEventListener("click", () => {
+    leave(
+      "nolink",
+      "You left the room on this page. Your browser's history may still hold its link (and with " +
+        "it the key): clear it to remove the room from this device. The room itself stays on " +
+        "the spool until it expires.",
+    );
   });
 
   document.addEventListener("visibilitychange", () => {
@@ -365,7 +428,7 @@ function start(): void {
   window.addEventListener("hashchange", () => location.reload());
 
   updateTimer();
-  if (room.isExpired()) return;
+  if (stopped) return;
   timers.push(
     setInterval(updateTimer, 1000),
     setInterval(() => void refresh(), POLL_MS),

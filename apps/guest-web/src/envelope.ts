@@ -66,8 +66,12 @@ export function sealWithNonce(
   const padded = new Uint8Array(bucketSize(LEN_PREFIX + payload.length));
   new DataView(padded.buffer).setUint32(0, payload.length, true);
   padded.set(payload, LEN_PREFIX);
-  const ciphertext = xchacha20poly1305(key, nonce, aad(mailbox)).encrypt(padded);
-  return concat(Uint8Array.of(ENVELOPE_VERSION), nonce, ciphertext);
+  // Encrypt straight into the envelope, after its header: no extra copy of up to 26 MiB.
+  const out = new Uint8Array(HEADER_LEN + padded.length + TAG_LEN);
+  out[0] = ENVELOPE_VERSION;
+  out.set(nonce, 1);
+  xchacha20poly1305(key, nonce, aad(mailbox)).encrypt(padded, out.subarray(HEADER_LEN));
+  return out;
 }
 
 export function seal(key: Uint8Array, mailbox: Uint8Array, payload: Uint8Array): Uint8Array {
@@ -93,5 +97,6 @@ export function open(key: Uint8Array, mailbox: Uint8Array, envelope: Uint8Array)
       throw new Error("malformed envelope");
     }
   }
-  return padded.slice(LEN_PREFIX, LEN_PREFIX + len);
+  // A view, not a copy: the card decoder copies out what it keeps.
+  return padded.subarray(LEN_PREFIX, LEN_PREFIX + len);
 }

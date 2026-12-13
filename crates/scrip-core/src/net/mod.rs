@@ -495,19 +495,20 @@ impl MeshNode {
         blobs::add_file(&self.engine, &self.blobs, name, None, data).await
     }
 
-    /// [`MeshNode::add_file`] credited to `author` instead of this device.
-    pub async fn add_file_as<S>(&self, name: &str, author: &str, data: S) -> Result<Item>
+    /// [`MeshNode::add_file`] credited to `author` instead of this device, optionally under a
+    /// caller-chosen item id (see [`crate::Engine::add_with_id`]).
+    pub async fn add_file_as<S>(
+        &self,
+        name: &str,
+        author: &str,
+        id: Option<&str>,
+        data: S,
+    ) -> Result<Item>
     where
         S: futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static,
     {
-        blobs::add_file(
-            &self.engine,
-            &self.blobs,
-            name,
-            Some(author.to_owned()),
-            data,
-        )
-        .await
+        let author = Some((author.to_owned(), id.map(str::to_owned)));
+        blobs::add_file(&self.engine, &self.blobs, name, author, data).await
     }
 
     /// Makes stored file bytes match the items this device retains: bytes of burned or expired

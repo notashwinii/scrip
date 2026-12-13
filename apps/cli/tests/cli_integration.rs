@@ -692,10 +692,20 @@ fn a_guest_room_round_trip_through_the_cli() -> TestResult {
     let closed = scrip(&laptop, &["guest", "close", &room])?;
     assert!(closed.contains("deleted 4 item(s)"), "{closed}");
     runtime.block_on(async {
-        assert!(GuestRoom::from_link(&url)?.list().await?.is_empty());
+        // Only the closing marker is left, for guest pages to see.
+        assert_eq!(GuestRoom::from_link(&url)?.list().await?.len(), 1);
         Ok::<_, Box<dyn std::error::Error>>(())
     })?;
-    assert_eq!(scrip(&laptop, &["guest", "list"])?.lines().count(), 1);
+    let rooms = scrip(&laptop, &["guest", "list"])?;
+    assert_eq!(rooms.lines().count(), 2, "{rooms}");
+    let closed_line = rooms
+        .lines()
+        .find(|l| l.starts_with(&room))
+        .ok_or("closed room")?;
+    assert!(
+        closed_line.contains("closed") && !closed_line.contains("#k="),
+        "{closed_line}"
+    );
     assert!(
         !scrip_with_input(&laptop, &["guest", "pull", &room], "")?
             .status

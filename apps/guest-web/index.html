@@ -31,8 +31,8 @@
             </div>
           </form>
           <p class="hint">
-            Drop files here, up to 25 MiB each. Everyone with this room's link can see what you
-            send and add to it.
+            Drop files here, each just under 25 MiB at most. Everyone with this room's link can
+            see what you send, and can also add, remove or replace items.
           </p>
           <ul id="uploads" class="uploads" aria-label="Sending"></ul>
         </section>
@@ -40,16 +40,21 @@
         <section class="panel" aria-labelledby="items-title">
           <h2 id="items-title">In this room</h2>
           <p id="empty" class="hint">Nothing here yet. New items appear on their own.</p>
+          <p class="hint">
+            Items are not signed: "Someone with the link" can be the person who shared it with
+            you or anyone else they gave the link to.
+          </p>
           <ul id="items" class="items"></ul>
         </section>
 
         <footer class="foot">
           <p class="hint">
             End-to-end encrypted in this browser and kept by <span id="spool"></span> only until
-            the room expires. The key stays in this page's address after the #, which is never
-            sent to any server.
+            the room expires. The key is in this page's address after the #, which is never sent
+            to any server, but your browser's history keeps the address: clear it when you are
+            done if others use this device.
           </p>
-          <button id="forget" type="button" class="secondary">Forget this room on this device</button>
+          <button id="leave" type="button" class="secondary">Leave this room on this page</button>
         </footer>
       </div>
 
@@ -61,9 +66,20 @@
         </p>
       </section>
 
+      <section id="closed" class="panel" hidden>
+        <h2>This room was closed</h2>
+        <p>
+          The person who shared it closed it, so nothing more can be sent here. Your browser's
+          history may still hold the link; clear it if others use this device.
+        </p>
+      </section>
+
       <section id="expired" class="panel" hidden>
         <h2>This room has expired</h2>
-        <p>Its items are gone, and this page forgot the room.</p>
+        <p>
+          Its items are gone, and this page forgot the room. Your browser's history may still
+          hold the link; clear it if others use this device.
+        </p>
       </section>
 
       <p id="status" class="status" role="status" aria-live="polite"></p>

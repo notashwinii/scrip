@@ -22,6 +22,7 @@ const roomKey = fromHex(vectors.room_key);
 function vectorCard(v: (typeof vectors.cards)[number]): GuestCard {
   if ("text" in v) return { createdMs: v.created_ms, body: { kind: "text", text: String(v.text) } };
   if ("link" in v) return { createdMs: v.created_ms, body: { kind: "link", url: String(v.link) } };
+  if ("closed" in v) return { createdMs: v.created_ms, body: { kind: "closed" } };
   if ("file_name" in v && "mime" in v && "bytes" in v) {
     return {
       createdMs: v.created_ms,
@@ -66,6 +67,16 @@ describe("links", () => {
     expect(parsed.expiresAt).toBe(vectors.link.expires_at);
     expect(parsed.spool).toBe(vectors.link.spool);
   });
+});
+
+describe("link expiry bounds", () => {
+  for (const [value, accepted] of vectors.link.expiry_bounds) {
+    it(`${accepted ? "accepts" : "refuses"} e=${value}`, () => {
+      const fragment = `k=${vectors.room_key_base64url}&e=${value}&s=https%3A%2F%2Fa`;
+      if (accepted) expect(parseLink(fragment).expiresAt).toBe(Number(value));
+      else expect(() => parseLink(fragment)).toThrow();
+    });
+  }
 });
 
 describe("cards", () => {

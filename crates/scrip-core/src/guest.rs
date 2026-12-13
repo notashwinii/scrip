@@ -2,25 +2,34 @@
 //! what guests put back, and close it.
 //!
 //! A room is a random [`GuestRoomKey`] (never derived from or turned into the mesh secret) whose
-//! envelopes live in its own spool mailbox, one [`GuestCard`] per envelope. Whoever holds the
-//! link can read and add items: it is a shared drop box, not an authenticated conversation, so
-//! everything read from a room is untrusted (cards are validated by [`GuestCard::decode`], names
-//! sanitized, sizes capped, and nothing is ever opened automatically).
+//! envelopes live in its own spool mailbox, one [`GuestCard`] per envelope.
 //!
-//! **Lifetime.** A room lives `ttl` seconds (default 1 h, at most 24 h). Every envelope is
-//! uploaded with a signed `X-Scrip-TTL` of the room's remaining time (the spool's minimum is
-//! 60 s, so an item added in the last minute may outlive the room by less than a minute), so the
-//! spool forgets the whole room when it expires. The device that created a room keeps its secret
-//! (in its local database, never synced) only until then: expired rooms are forgotten by the
-//! next guest operation or housekeeping pass. Closing a room deletes its envelopes from the spool
-//! and forgets the secret at once.
+//! **Trust model.** The link carries the whole room key, including the key that owns the
+//! mailbox on the spool. Anyone holding the link can therefore read every item, add items,
+//! **delete or replace** items, and upload envelopes that live up to the spool's maximum (48 h)
+//! regardless of the room's lifetime. Nothing marks which items the room's creator wrote. It is
+//! a shared drop box, not an authenticated conversation, so everything read from a room is
+//! untrusted (cards are validated by [`GuestCard::decode`], names sanitized, sizes capped, and
+//! nothing is ever opened automatically). Closing and expiry are honoured by cooperating clients
+//! only; this device enforces them on the spool as far as it can by deleting again (below).
 //!
-//! **Reading replies.** Pulling a room downloads the envelopes this device did not upload and
-//! has not seen, bounded per pull, and imports each valid card as an ordinary
-//! item in the mesh feed credited to `guest room <ref>`, so it reaches the other devices like any
-//! clip. Undecryptable or malformed envelopes are skipped and remembered.
+//! **Lifetime.** A room lives `ttl` seconds (default 1 h, at most 24 h). This device uploads
+//! every envelope with a signed `X-Scrip-TTL` of the room's remaining time (the spool's minimum
+//! is 60 s), so its own items vanish with the room. Closing a room deletes everything in its
+//! mailbox and leaves a [`CardBody::Closed`] marker that the guest page honours (it stops
+//! sending). A closed or expired room is never read again, but its key is kept (in the local
+//! database, never synced) so housekeeping can delete whatever a link holder puts in the
+//! mailbox afterwards, every [`SWEEP_EVERY_SECS`], until [`RoomRecord::forget_at`]: the room's
+//! expiry plus the spool's longest lifetime, after which anything uploaded before expiry is gone
+//! anyway. Then the key is forgotten.
+//!
+//! **Reading replies.** Pulling an open room downloads the envelopes this device did not upload
+//! and has not seen, one at a time (bounded per pull), and imports each valid card as an
+//! ordinary item in the mesh feed credited to `guest room <ref>`, so it reaches the other
+//! devices like any clip. The item's id is derived from the room and the envelope, so a pull
+//! interrupted after an import never imports that envelope twice. Undecryptable or malformed
+//! envelopes are skipped and remembered.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -42,6 +51,12 @@ use crate::spool::{Fetched, Listed, PutOutcome, Refusal, SpoolHttp, SpoolUrl};
 pub const DEFAULT_GUEST_WEB: &str = "https://notashwinii.github.io/scrip/";
 /// Largest file one guest room item holds.
 pub const MAX_GUEST_FILE: usize = scrip_proto::guest::MAX_CARD_FILE;
+/// The spool's longest envelope lifetime: a link holder can make an envelope live this long.
+pub const SPOOL_MAX_TTL_SECS: u64 = 48 * 60 * 60;
+/// Margin for clock differences before a closed or expired room's key is forgotten.
+pub const SWEEP_SLACK_SECS: u64 = 10 * 60;
+/// How often housekeeping deletes stray envelopes from a closed or expired room.
+pub const SWEEP_EVERY_SECS: u64 = 10 * 60;
 /// Most envelopes one pull downloads per room.
 pub const MAX_PULL_ENVELOPES: usize = 64;
 /// Most envelope bytes one pull downloads per room.
@@ -142,6 +157,15 @@ pub struct RoomRecord {
     /// Envelopes already imported or refused (hex ids).
     #[serde(default)]
     pub seen: Vec<String>,
+    /// When this device closed the room (unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<u64>,
+    /// The closing marker this device left (hex id), spared by sweeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
+    /// When housekeeping last deleted stray envelopes (unix seconds).
+    #[serde(default)]
+    pub swept_at: u64,
 }
 
 impl Drop for RoomRecord {
@@ -169,6 +193,9 @@ impl RoomRecord {
             expires_at: now.saturating_add(ttl),
             own: Vec::new(),
             seen: Vec::new(),
+            closed_at: None,
+            marker: None,
+            swept_at: 0,
         }
     }
 
@@ -194,8 +221,37 @@ impl RoomRecord {
         now >= self.expires_at
     }
 
+    /// Open: neither closed nor expired. Only open rooms are written to or read.
+    pub fn is_open(&self, now: u64) -> bool {
+        self.closed_at.is_none() && !self.is_expired(now)
+    }
+
+    /// When the key is forgotten: after anything a link holder could have uploaded before the
+    /// room's expiry has expired on the spool.
+    pub fn forget_at(&self) -> u64 {
+        self.expires_at
+            .saturating_add(SPOOL_MAX_TTL_SECS)
+            .saturating_add(SWEEP_SLACK_SECS)
+    }
+
+    /// Whether housekeeping should delete stray envelopes now.
+    pub fn sweep_due(&self, now: u64) -> bool {
+        !self.is_open(now)
+            && now < self.forget_at()
+            && now >= self.swept_at.saturating_add(SWEEP_EVERY_SECS)
+    }
+
+    pub fn state(&self, now: u64) -> RoomState {
+        match (self.closed_at, self.is_expired(now)) {
+            (Some(_), _) => RoomState::Closed,
+            (None, true) => RoomState::Expired,
+            (None, false) => RoomState::Open,
+        }
+    }
+
     pub fn view(&self) -> Result<GuestRoomView> {
         Ok(GuestRoomView {
+            state: self.state(now_secs()),
             room: self.mailbox_hex()?.chars().take(8).collect(),
             url: self.link()?,
             spool: self.spool.clone(),
@@ -212,13 +268,35 @@ impl RoomRecord {
     }
 }
 
+/// Where a room is in its life.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomState {
+    Open,
+    /// Closed by this device; strays are deleted until the key is forgotten.
+    Closed,
+    /// Past its lifetime; strays are deleted until the key is forgotten.
+    Expired,
+}
+
+impl RoomState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Closed => "closed",
+            Self::Expired => "expired",
+        }
+    }
+}
+
 /// What a person sees of a room.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestRoomView {
     /// Short reference (the start of the mailbox id).
     pub room: String,
-    /// The link to give the guest. It contains the room key: anyone holding it can read and
-    /// add items until the room expires.
+    pub state: RoomState,
+    /// The link to give the guest. It contains the whole room key: anyone holding it can read,
+    /// add, delete and replace items.
     pub url: String,
     pub spool: String,
     pub created_at: u64,
@@ -248,10 +326,10 @@ impl GuestRooms {
         serde_json::to_vec(self).map_err(|e| invalid(e.to_string()))
     }
 
-    /// Forgets expired rooms (their keys with them). Returns how many.
+    /// Forgets rooms past [`RoomRecord::forget_at`] (their keys with them). Returns how many.
     pub fn prune(&mut self, now: u64) -> usize {
         let before = self.rooms.len();
-        self.rooms.retain(|r| !r.is_expired(now));
+        self.rooms.retain(|r| now < r.forget_at());
         before - self.rooms.len()
     }
 
@@ -398,48 +476,13 @@ impl GuestRoom {
         Ok(Some(entry))
     }
 
-    /// Reads up to [`MAX_PULL_ENVELOPES`] / [`MAX_PULL_BYTES`] of the envelopes not in `skip`,
-    /// ordered by the cards' claimed creation times. Returns them with their hex ids, how many failed to download, and whether
-    /// more remain.
-    pub async fn read_new(
-        &self,
-        skip: &HashSet<String>,
-    ) -> Result<(Vec<(String, RoomEntry)>, usize, bool)> {
-        let mut out = Vec::new();
-        let (mut bytes, mut failed, mut more) = (0u64, 0, false);
-        for listed in self.list().await? {
-            let id = hex::encode(listed.id);
-            if skip.contains(&id) {
-                continue;
-            }
-            if out.len() >= MAX_PULL_ENVELOPES || bytes.saturating_add(listed.size) > MAX_PULL_BYTES
-            {
-                more = true;
-                break;
-            }
-            bytes = bytes.saturating_add(listed.size);
-            match self.read(&listed).await {
-                Ok(Some(entry)) => out.push((id, entry)),
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::debug!(error = %e, "reading a guest room envelope failed");
-                    failed += 1;
-                }
-            }
-        }
-        // A room's envelopes all expire together, so the spool's order says little: hand them
-        // over in the order their writers claim (a claim, but harmless for ordering).
-        out.sort_by_key(|(_, entry)| match entry {
-            RoomEntry::Card(card) => card.created_ms,
-            RoomEntry::Refused(_) => 0,
-        });
-        Ok((out, failed, more))
-    }
-
-    /// Deletes every envelope in the room. Returns how many were deleted.
-    pub async fn delete_all(&self) -> Result<usize> {
+    /// Deletes every envelope in the room except `keep`. Returns how many were deleted.
+    pub async fn delete_all(&self, keep: Option<&str>) -> Result<usize> {
         let mut deleted = 0;
         for listed in self.http.list(&self.keys).await? {
+            if keep == Some(hex::encode(listed.id).as_str()) {
+                continue;
+            }
             if self.http.delete(&self.keys, &listed.id).await? {
                 deleted += 1;
             }
@@ -471,6 +514,30 @@ mod tests {
         ] {
             assert!(parse_ttl(bad).is_err(), "{bad}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn closed_rooms_are_swept_on_a_schedule_until_forgotten() -> Result<()> {
+        let spool = SpoolUrl::parse("https://spool.example.com")?;
+        let mut room = RoomRecord::new(
+            &GuestRoomKey::from_bytes([3; 32]),
+            &spool,
+            "https://g/",
+            1000,
+            3600,
+        );
+        assert!(room.is_open(1000) && !room.sweep_due(1000));
+        room.closed_at = Some(1100);
+        room.swept_at = 1100;
+        assert_eq!(room.state(1100), RoomState::Closed);
+        assert!(!room.sweep_due(1100 + SWEEP_EVERY_SECS - 1));
+        assert!(room.sweep_due(1100 + SWEEP_EVERY_SECS));
+        assert_eq!(
+            room.forget_at(),
+            4600 + SPOOL_MAX_TTL_SECS + SWEEP_SLACK_SECS
+        );
+        assert!(!room.sweep_due(room.forget_at()));
         Ok(())
     }
 
@@ -534,8 +601,13 @@ mod tests {
         assert_eq!(rooms.find(&a_hex[..4].to_ascii_uppercase())?, 0);
         assert!(rooms.find("abc").is_err());
         assert!(rooms.find("zzzz").is_err());
-        assert_eq!(rooms.prune(159), 0);
-        assert_eq!(rooms.prune(160), 1);
+        // Expired rooms are kept (to sweep strays) until expiry plus the spool's longest life.
+        let b_forget = 160 + SPOOL_MAX_TTL_SECS + SWEEP_SLACK_SECS;
+        assert!(rooms.rooms[1].sweep_due(SWEEP_EVERY_SECS));
+        assert!(!rooms.rooms[1].is_open(160) && rooms.rooms[0].is_open(160));
+        assert_eq!(rooms.rooms[1].state(160), RoomState::Expired);
+        assert_eq!(rooms.prune(b_forget - 1), 0);
+        assert_eq!(rooms.prune(b_forget), 1);
         assert_eq!(rooms.rooms.len(), 1);
         assert!(rooms.find(&b.keys().mailbox_id.to_hex()[..8]).is_err());
 

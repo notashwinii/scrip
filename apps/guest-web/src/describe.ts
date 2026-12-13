@@ -11,7 +11,7 @@ import { sanitizeFileName } from "./names.js";
 const PREVIEWABLE = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"]);
 
 export interface CardView {
-  readonly kind: "Text" | "Link" | "File";
+  readonly kind: "Text" | "Link" | "File" | "Closed";
   /** One-line title for the item. */
   readonly title: string;
   /** Size and type, for files. */
@@ -51,6 +51,15 @@ export function describeCard(card: GuestCard): CardView {
         title: oneLine(body.url, 120),
         detail: "",
         href: safeHref(body.url),
+        fileName: null,
+        preview: null,
+      };
+    case "closed":
+      return {
+        kind: "Closed",
+        title: "The room was closed",
+        detail: "",
+        href: null,
         fileName: null,
         preview: null,
       };

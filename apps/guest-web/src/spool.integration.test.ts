@@ -110,7 +110,11 @@ describe.skipIf(!built)("guest room against a real spool", () => {
     const key = crypto.getRandomValues(new Uint8Array(32));
     const expiresAt = Math.floor(Date.now() / 1000) + 600;
     const link = { key, expiresAt, spool };
-    const alice = new Room(link, { crypto: inlineCrypto, storage: new MapStore() });
+    const alice = new Room(link, {
+      crypto: inlineCrypto,
+      storage: new MapStore(),
+      autoLoadBudget: 1_000_000,
+    });
     const bob = new Room(link, { crypto: inlineCrypto, storage: new MapStore() });
 
     // The room is new to the spool: the first upload pays the proof of work.
@@ -124,8 +128,10 @@ describe.skipIf(!built)("guest room against a real spool", () => {
     let progress = 0;
     await bob.send(
       { createdMs: 3, body: { kind: "file", name: "big.bin", mime: "", bytes: big } },
-      (done, total) => {
-        progress = done / total;
+      {
+        onProgress: (done, total) => {
+          progress = done / total;
+        },
       },
     );
     expect(alice.list().every((i) => i.mine)).toBe(true);
@@ -171,6 +177,25 @@ describe.skipIf(!built)("guest room against a real spool", () => {
       expect(Math.abs(l.expiresAt - expiresAt)).toBeLessThanOrEqual(5);
     }
   }, 60_000);
+
+  it("honours a closing card: the page stops sending", async () => {
+    const link = {
+      key: crypto.getRandomValues(new Uint8Array(32)),
+      expiresAt: Math.floor(Date.now() / 1000) + 600,
+      spool,
+    };
+    const owner = new Room(link, { crypto: inlineCrypto, storage: null });
+    await owner.send({ createdMs: 1, body: { kind: "text", text: "before closing" } });
+    const client = new SpoolClient(parseSpoolUrl(spool), owner.keys, { crypto: inlineCrypto });
+    const marker = sealCardSync({ createdMs: 2, body: { kind: "closed" } }, owner.keys);
+    await client.upload(marker.sealed, marker.id, 600);
+    const guest = new Room(link, { crypto: inlineCrypto, storage: null });
+    await guest.refresh();
+    expect(guest.isClosed()).toBe(true);
+    await expect(
+      guest.send({ createdMs: 3, body: { kind: "text", text: "after" } }),
+    ).rejects.toThrow(/closed/);
+  });
 
   it("refuses to send into an expired room", async () => {
     const room = new Room(

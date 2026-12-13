@@ -22,6 +22,7 @@ const FIXED_HEADER = 1 + 1 + 8 + 2 + 1;
 const KIND_TEXT = 1;
 const KIND_LINK = 2;
 const KIND_FILE = 3;
+const KIND_CLOSED = 4;
 
 export type CardBody =
   | { readonly kind: "text"; readonly text: string }
@@ -32,7 +33,9 @@ export type CardBody =
       readonly name: string;
       readonly mime: string;
       readonly bytes: Uint8Array;
-    };
+    }
+  /** The room's creator closed it (anyone with the link could write this too). */
+  | { readonly kind: "closed" };
 
 export interface GuestCard {
   /** The writer's claimed creation time (ms); display only. */
@@ -87,6 +90,8 @@ export function validateCard(card: GuestCard): void {
     case "link":
       if (!isValidLink(body.url)) throw new CardError("link is not an http(s) URL");
       return;
+    case "closed":
+      return;
     case "file": {
       const nameLen = utf8(body.name).length;
       if (nameLen === 0 || nameLen > MAX_CARD_NAME) throw new CardError("bad file name");
@@ -105,7 +110,9 @@ export function encodeCard(card: GuestCard): Uint8Array {
       ? [KIND_TEXT, "", "", utf8(body.text)]
       : body.kind === "link"
         ? [KIND_LINK, "", "", utf8(body.url)]
-        : [KIND_FILE, body.name, body.mime, body.bytes];
+        : body.kind === "closed"
+          ? [KIND_CLOSED, "", "", new Uint8Array(0)]
+          : [KIND_FILE, body.name, body.mime, body.bytes];
   const nameBytes = utf8(name);
   const mimeBytes = utf8(mime);
   const nameLen = new Uint8Array(2);
@@ -151,13 +158,19 @@ export function decodeCard(bytes: Uint8Array): GuestCard {
     created > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : created,
   );
   let body: CardBody;
-  if ((kind === KIND_TEXT || kind === KIND_LINK) && (nameLen > 0 || mimeLen > 0)) {
-    throw new CardError("a name on a text or link");
+  if (
+    (kind === KIND_TEXT || kind === KIND_LINK || kind === KIND_CLOSED) &&
+    (nameLen > 0 || mimeLen > 0)
+  ) {
+    throw new CardError("a name on a text, link or closing card");
   }
   if (kind === KIND_TEXT) {
     body = { kind: "text", text: text(content) };
   } else if (kind === KIND_LINK) {
     body = { kind: "link", url: text(content) };
+  } else if (kind === KIND_CLOSED) {
+    if (content.length > 0) throw new CardError("closing card has a body");
+    body = { kind: "closed" };
   } else if (kind === KIND_FILE) {
     body = { kind: "file", name: text(name), mime: text(mime), bytes: content.slice() };
   } else {
