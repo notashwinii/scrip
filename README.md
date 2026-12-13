@@ -58,9 +58,9 @@ Do this on **each** device.
    scrip join 'scrip://pair/…'
    ```
 
-4. Both devices now show a six-digit code such as `614-126`. Check that the two codes are the
-   same, then answer `y` on **both** devices. If the codes differ, answer `n`: someone else is
-   using your invite.
+4. The joining device shows a six-digit code such as `614-126`. Answer `y` to continue. The
+   inviting device then shows its code. Answer `y` there only if it is exactly the same code. If
+   the codes differ, answer `n`: someone else is using your invite.
 
 5. That's it. Add a clip on one device:
 
@@ -110,23 +110,26 @@ scrip paste | xclip -selection c     # ...or the X11 clipboard
 scrip get 7314b62e > notes.txt       # save a clip to a file
 ```
 
-When the output is piped, `scrip get`, `scrip paste` and `scrip pad` write the content exactly,
-with no newline added.
+Piped input is stored exactly as given, and when the output is piped, `scrip get`,
+`scrip paste` and `scrip pad` write it back byte for byte. On a terminal, they add a missing final
+newline, and they replace control characters that could rewrite the screen with `?` (clips
+come from other devices). `scrip list` always shows one cleaned-up line per clip.
 
 ## Configuration
 
 | Setting | Flag | Environment | Default |
 | --- | --- | --- | --- |
 | Data directory | `scripd --data-dir` | `SCRIP_DATA_DIR` | `$XDG_DATA_HOME/scrip` (usually `~/.local/share/scrip`) |
-| Socket | `--socket` (both programs) | `SCRIP_SOCKET` | `$XDG_RUNTIME_DIR/scrip.sock` |
+| Socket | `--socket` (both programs) | `SCRIP_SOCKET` | `$XDG_RUNTIME_DIR/scrip.sock`, or `scripd.sock` in the data directory if that is unset |
 | Device name | `scripd --name` | | the host name |
 | Background sync interval | `scripd --sync-interval SECS` | | `60` (plus a sync shortly after every change) |
 | Network listen address | `scripd --bind` | | `0.0.0.0:0` (any free port) |
 | Local network only | `scripd --offline` | | off |
 
 `--offline` turns off the public relays and address lookup. Devices then reach each other only
-by direct address, which works on one network but not across the internet. It is mainly for
-testing.
+by direct address, which works on one network but not across the internet. Offline devices also
+forget each other's addresses when `scripd` restarts, so they reconnect only when one of them
+reaches the other first. It is mainly for testing.
 
 Set `RUST_LOG=scripd=debug` to see each background sync in the daemon's output.
 
@@ -159,7 +162,8 @@ journalctl --user -u scripd -f    # follow its log
 - **Pairing.** An invite carries a random single-use token and the inviter's address. Both
   devices derive the same six-digit code from the token and both device ids, and a person must
   confirm it on both screens. A leaked invite is therefore useless unless someone also approves
-  the stranger. The inviting device approves joiners only while `scrip invite` is running.
+  the stranger. The inviting device approves joiners only while `scrip invite` is running, and
+  each new invite withdraws all earlier ones.
 - **Membership.** Each device has its own key. Devices in a mesh share a mesh secret, and every
   sync starts with both sides proving they hold it.
 - **Sync.** Clip metadata is a CRDT, so edits made offline merge cleanly when devices meet
