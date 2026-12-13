@@ -1,30 +1,21 @@
-//! The Tauri shell: window, tray, and the command handlers the frontend invokes.
-//!
-//! Handlers unwrap their arguments and call [`Scrip`]. Native pieces stay on this side: the
-//! save and open dialogs run here (the frontend never hands over a path), links open only if
-//! they are http(s), and the clipboard is written here. Pairing codes and spool changes are
-//! confirmed in system dialogs, which script in the window cannot answer. None of the plugins is exposed to the
-//! frontend directly (see `capabilities/default.json`).
+//! The desktop shell: the window, the tray, and the desktop halves of the native pieces (file
+//! dialogs that hand over paths, links opened in the default browser). The app talks to the
+//! local `scripd` over its socket, starting it if needed.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tauri::ipc::Channel;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WindowEvent};
-use tauri_plugin_clipboard_manager::ClipboardExt;
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri::{AppHandle, Manager, WindowEvent};
+use tauri_plugin_dialog::DialogExt;
 
 use crate::backend::Backend;
 use crate::commands::Scrip;
 use crate::daemon::Launcher;
 use crate::error::{CommandError, CommandResult};
-use crate::pairing::{ConfirmFuture, NativeConfirm, Role};
-use crate::view::{
-    DeviceInfo, InviteResult, ItemView, JoinResult, PairingEvent, StatusView, SyncView,
-};
+use crate::handlers::native_confirm;
+use crate::view::ItemView;
 
 /// Whether a tray icon exists, so closing the window may hide it instead of quitting.
 #[derive(Default)]
@@ -56,27 +47,7 @@ pub fn run() -> tauri::Result<()> {
                 hide_window(window.app_handle());
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            connect,
-            status,
-            devices,
-            feed,
-            add_text,
-            add_files,
-            pin,
-            burn,
-            pad,
-            set_pad,
-            sync,
-            set_spool,
-            save_file,
-            invite,
-            join,
-            answer_pairing,
-            cancel_pairing,
-            copy_text,
-            open_link,
-        ])
+        .invoke_handler(crate::handlers::invoke_handler())
         .run(tauri::generate_context!())
 }
 
@@ -129,50 +100,6 @@ fn hide_window(app: &AppHandle) {
     }
 }
 
-/// Asks a yes/no question in a system dialog, outside the web view.
-fn ask_native(app: &AppHandle, title: &str, text: String, yes: &str, no: &str) -> ConfirmFuture {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .message(text)
-        .title(title)
-        .kind(MessageDialogKind::Warning)
-        .buttons(MessageDialogButtons::OkCancelCustom(yes.into(), no.into()))
-        .show(move |ok| {
-            let _ = tx.send(ok);
-        });
-    Box::pin(async move { rx.await.unwrap_or(false) })
-}
-
-/// Pairing codes are confirmed in a system dialog, so script running in the window can never
-/// approve a device on the person's behalf.
-fn native_confirm(app: AppHandle) -> NativeConfirm {
-    Arc::new(move |role: Role, peer_name: &str, code: &str| {
-        let name = if peer_name.is_empty() {
-            "A device"
-        } else {
-            peer_name
-        };
-        let (text, yes) = match role {
-            Role::Inviter => (
-                format!(
-                    "{name} wants to join your devices.\n\nDoes it show this code?\n\n    {code}\n\n\
-                     Approve only if it is exactly the same. A different code means someone \
-                     else is using your invite."
-                ),
-                "Codes match, approve",
-            ),
-            Role::Joiner => (
-                format!(
-                    "Does the inviting device show this code?\n\n    {code}\n\n\
-                     Continue only if it is exactly the same."
-                ),
-                "Codes match",
-            ),
-        };
-        ask_native(&app, "Check the pairing code", text, yes, "They differ")
-    })
-}
-
 fn toggle_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         if window.is_visible().unwrap_or(false) {
@@ -183,38 +110,8 @@ fn toggle_window(app: &AppHandle) {
     }
 }
 
-#[tauri::command]
-async fn connect(scrip: State<'_, Scrip>) -> CommandResult<StatusView> {
-    scrip.connect().await
-}
-
-#[tauri::command]
-async fn status(scrip: State<'_, Scrip>) -> CommandResult<StatusView> {
-    scrip.status().await
-}
-
-#[tauri::command]
-async fn devices(scrip: State<'_, Scrip>) -> CommandResult<Vec<DeviceInfo>> {
-    scrip.devices().await
-}
-
-#[tauri::command]
-async fn feed(
-    scrip: State<'_, Scrip>,
-    query: Option<String>,
-    limit: Option<u32>,
-) -> CommandResult<Vec<ItemView>> {
-    scrip.feed(query, limit).await
-}
-
-#[tauri::command]
-async fn add_text(scrip: State<'_, Scrip>, text: String) -> CommandResult<ItemView> {
-    scrip.add_text(text).await
-}
-
 /// Asks for files in the system dialog and adds each; stops at the first that fails.
-#[tauri::command]
-async fn add_files(app: AppHandle, scrip: State<'_, Scrip>) -> CommandResult<Vec<ItemView>> {
+pub(crate) async fn add_files(app: &AppHandle, scrip: &Scrip) -> CommandResult<Vec<ItemView>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -233,67 +130,14 @@ async fn add_files(app: AppHandle, scrip: State<'_, Scrip>) -> CommandResult<Vec
     Ok(added)
 }
 
-#[tauri::command]
-async fn pin(scrip: State<'_, Scrip>, id: String, pinned: bool) -> CommandResult<()> {
-    scrip.pin(id, pinned).await
-}
-
-#[tauri::command]
-async fn burn(scrip: State<'_, Scrip>, id: String) -> CommandResult<()> {
-    scrip.burn(id).await
-}
-
-#[tauri::command]
-async fn pad(scrip: State<'_, Scrip>) -> CommandResult<String> {
-    scrip.pad().await
-}
-
-#[tauri::command]
-async fn set_pad(scrip: State<'_, Scrip>, text: String, base: Option<String>) -> CommandResult<()> {
-    scrip.set_pad(text, base).await
-}
-
-#[tauri::command]
-async fn sync(scrip: State<'_, Scrip>) -> CommandResult<SyncView> {
-    scrip.sync().await
-}
-
-#[tauri::command]
-async fn set_spool(
-    app: AppHandle,
-    scrip: State<'_, Scrip>,
-    url: Option<String>,
-) -> CommandResult<()> {
-    // The spool receives every device's changes (encrypted), so changing it is confirmed
-    // outside the window, showing exactly the canonical URL that will be stored.
-    let choice = crate::commands::spool_choice(url.as_deref())?;
-    let text = match &choice {
-        Some(choice) => format!(
-            "Send this mesh's changes for offline devices through this spool?\n\n\
-             Host:\n    {}\n\nURL:\n    {}\n\nThis applies to every device in the mesh.",
-            choice.host, choice.url
-        ),
-        None => "Turn the spool off for every device in the mesh?".to_owned(),
-    };
-    if !ask_native(&app, "Change the spool", text, "Change spool", "Cancel").await {
-        return Err(CommandError::cancelled());
-    }
-    scrip.set_spool(choice.map(|c| c.url)).await
-}
-
-/// Asks where to save file item `id` (suggesting its name) and saves it there. `None` when
-/// the person closed the dialog.
-#[tauri::command]
-async fn save_file(
-    app: AppHandle,
-    scrip: State<'_, Scrip>,
-    id: String,
+/// Asks where to save file item `item` (suggesting `name`) and saves it there. `None` when the
+/// person closed the dialog.
+pub(crate) async fn save_file(
+    app: &AppHandle,
+    scrip: &Scrip,
+    item: &ItemView,
+    name: String,
 ) -> CommandResult<Option<String>> {
-    let item = scrip.item(&id).await?;
-    let name = item
-        .file
-        .map(|f| f.name)
-        .ok_or_else(|| CommandError::failed("this file's details have not arrived yet"))?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -312,56 +156,9 @@ async fn save_file(
     Ok(Some(saved.display().to_string()))
 }
 
-#[tauri::command]
-async fn invite(
-    scrip: State<'_, Scrip>,
-    session: String,
-    events: Channel<PairingEvent>,
-) -> CommandResult<InviteResult> {
-    scrip.invite(&session, channel_sink(events)).await
-}
-
-#[tauri::command]
-async fn join(
-    scrip: State<'_, Scrip>,
-    ticket: String,
-    session: String,
-    events: Channel<PairingEvent>,
-) -> CommandResult<JoinResult> {
-    scrip.join(&ticket, &session, channel_sink(events)).await
-}
-
-/// Answers pairing session `session` from the window (only where codes are not confirmed in a
-/// system dialog; on the desktop this always returns `false`).
-#[tauri::command]
-fn answer_pairing(scrip: State<'_, Scrip>, session: String, approve: bool) -> bool {
-    scrip.answer_pairing(&session, approve)
-}
-
-#[tauri::command]
-fn cancel_pairing(scrip: State<'_, Scrip>, session: String) {
-    scrip.cancel_pairing(&session);
-}
-
-#[tauri::command]
-fn copy_text(app: AppHandle, text: String) -> CommandResult<()> {
-    app.clipboard()
-        .write_text(text)
-        .map_err(|e| CommandError::failed(format!("copying failed: {e}")))
-}
-
-/// Opens an http(s) link in the default browser; anything else is refused.
-#[tauri::command]
-fn open_link(url: String) -> CommandResult<()> {
-    let url = crate::commands::web_link(&url)?;
+/// Opens an http(s) link (already checked) in the default browser. (Async to match the Android
+/// version, which waits for the system.)
+pub(crate) async fn open_link(_app: &AppHandle, url: &url::Url) -> CommandResult<()> {
     open::that_detached(url.as_str())
         .map_err(|e| CommandError::failed(format!("opening the link failed: {e}")))
-}
-
-fn channel_sink(events: Channel<PairingEvent>) -> Arc<dyn crate::pairing::PairingSink> {
-    Arc::new(move |event: PairingEvent| {
-        if let Err(e) = events.send(event) {
-            tracing::warn!(error = %e, "the window stopped listening to pairing");
-        }
-    })
 }

@@ -258,7 +258,7 @@ async fn two_devices_pair_through_the_app_and_share_a_clip() -> TestResult {
     // The joining device runs its service in process, as the mobile app will.
     let b_dir = tempfile::tempdir()?;
     let b_service = start_service(b_dir.path(), "phone").await?;
-    let b = Arc::new(Scrip::new(Backend::InProcess(b_service.clone())));
+    let b = Arc::new(Scrip::new(Backend::in_process(b_service.clone())));
 
     let (a_seen, b_seen) = (Arc::default(), Arc::default());
     let a_sink = approver(a.scrip.clone(), "laptop-invite", Arc::clone(&a_seen));
@@ -339,7 +339,7 @@ async fn cancelling_an_invite_withdraws_it() -> TestResult {
     // The cancelled invite admits nobody: a device trying it is refused.
     let b_dir = tempfile::tempdir()?;
     let b_service = start_service(b_dir.path(), "phone").await?;
-    let b = Arc::new(Scrip::new(Backend::InProcess(b_service.clone())));
+    let b = Arc::new(Scrip::new(Backend::in_process(b_service.clone())));
     // The person on the joining device approves the code it shows; the inviter is gone.
     let b_sink = approver(b.clone(), "join-1", Arc::default());
     let joined =
