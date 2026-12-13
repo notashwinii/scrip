@@ -61,8 +61,12 @@ impl Service {
     }
 
     /// Forgets guest rooms that have expired (housekeeping).
+    /// Skipped while a guest operation runs (it prunes on its own), so housekeeping never waits
+    /// behind a slow upload.
     pub async fn prune_guest_rooms(&self) -> Result<()> {
-        let _guard = self.guest.lock().await;
+        let Ok(_guard) = self.guest.try_lock() else {
+            return Ok(());
+        };
         self.load_rooms().await.map(drop)
     }
 

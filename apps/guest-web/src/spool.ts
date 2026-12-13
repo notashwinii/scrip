@@ -50,6 +50,11 @@ const MAX_LIST_REPLY = 1024 * 1024;
 const MAX_LISTED = 1000;
 const ZERO = new Uint8Array(32);
 
+/** Time allowed for a request moving `bytes`: 30 s plus 32 KiB/s (like the Rust client). */
+export function transferTimeoutMs(bytes: number): number {
+  return 30_000 + Math.ceil(bytes / 32);
+}
+
 /** PUT through `fetch` (no upload progress in browsers: it reports only completion). */
 export const fetchPut: PutTransport = async (url, headers, body, onProgress) => {
   const resp = await fetch(url, {
@@ -59,6 +64,7 @@ export const fetchPut: PutTransport = async (url, headers, body, onProgress) => 
     credentials: "omit",
     redirect: "error",
     referrerPolicy: "no-referrer",
+    signal: AbortSignal.timeout(transferTimeoutMs(body.length)),
   });
   onProgress?.(body.length, body.length);
   return { status: resp.status, text: (await resp.text()).slice(0, MAX_SMALL_REPLY) };
@@ -70,6 +76,7 @@ export const xhrPut: PutTransport = (url, headers, body, onProgress) =>
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url);
     xhr.withCredentials = false;
+    xhr.timeout = transferTimeoutMs(body.length);
     for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
     xhr.upload.addEventListener("progress", (e) => {
       if (onProgress && e.lengthComputable) onProgress(e.loaded, e.total);
@@ -154,7 +161,11 @@ export class SpoolClient {
     return { ...signRequest(this.keys.seed, scope, timestamp) };
   }
 
-  private async get(url: string, headers: Record<string, string>): Promise<Response> {
+  private async get(
+    url: string,
+    headers: Record<string, string>,
+    bytes: number,
+  ): Promise<Response> {
     try {
       return await fetch(url, {
         headers,
@@ -162,6 +173,8 @@ export class SpoolClient {
         redirect: "error",
         referrerPolicy: "no-referrer",
         cache: "no-store",
+        // Covers reading the body too, so a stalled spool cannot hang the page's polling.
+        signal: AbortSignal.timeout(transferTimeoutMs(bytes)),
       });
     } catch {
       throw new SpoolError("Cannot reach the spool.", 0, "network");
@@ -175,8 +188,15 @@ export class SpoolClient {
 
   /** The room's live envelopes. */
   async list(): Promise<Listed[]> {
-    const resp = await this.get(this.url(), this.headers("list", ZERO, 0, this.now()));
+    const resp = await this.get(
+      this.url(),
+      this.headers("list", ZERO, 0, this.now()),
+      MAX_LIST_REPLY,
+    );
     if (!resp.ok) throw await this.refusal(resp);
+    if (Number(resp.headers.get("content-length") ?? 0) > MAX_LIST_REPLY) {
+      throw new SpoolError("The spool's reply is too large.", 200, "");
+    }
     const text = await resp.text();
     if (text.length > MAX_LIST_REPLY)
       throw new SpoolError("The spool's reply is too large.", 200, "");
@@ -213,6 +233,7 @@ export class SpoolClient {
     const resp = await this.get(
       this.url(listed.id),
       this.headers("get", fromHex(listed.id), 0, this.now()),
+      listed.size,
     );
     if (resp.status === 404 || resp.status === 410) return null;
     if (!resp.ok) throw await this.refusal(resp);
@@ -221,7 +242,13 @@ export class SpoolClient {
     const reader = resp.body?.getReader();
     if (!reader) throw new SpoolError("The download failed.", resp.status, "");
     for (;;) {
-      const { done: finished, value } = await reader.read();
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch {
+        throw new SpoolError("The download stalled or was cut off.", resp.status, "network");
+      }
+      const { done: finished, value } = chunk;
       if (finished) break;
       if (done + value.length > out.length) {
         await reader.cancel();
@@ -292,6 +319,7 @@ export class SpoolClient {
         credentials: "omit",
         redirect: "error",
         referrerPolicy: "no-referrer",
+        signal: AbortSignal.timeout(transferTimeoutMs(0)),
       });
     } catch {
       throw new SpoolError("Cannot reach the spool.", 0, "network");
