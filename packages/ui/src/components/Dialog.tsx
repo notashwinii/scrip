@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef } from "react";
+import { type KeyboardEvent, type ReactNode, useId, useLayoutEffect, useRef } from "react";
 
 const FOCUSABLE =
   'button:not([disabled]), [href], input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -23,13 +23,15 @@ export function Dialog({ title, onClose, children, role = "dialog", focusKey }: 
   const close = useRef(onClose);
   close.current = onClose;
 
-  useEffect(() => {
+  // Runs before the focus layout effect below, so it records where focus was before the dialog.
+  useLayoutEffect(() => {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     return () => previous?.focus();
   }, []);
 
+  // Layout effect: focus moves before the dialog is painted, so nothing can act on the old focus.
   // biome-ignore lint/correctness/useExhaustiveDependencies: focusKey is the trigger.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const root = panel.current;
     const first =
       root?.querySelector<HTMLElement>("[data-autofocus]") ??
