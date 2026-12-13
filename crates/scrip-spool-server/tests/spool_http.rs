@@ -14,7 +14,7 @@ use scrip_proto::{MeshSecret, pow};
 use scrip_spool_server::http::{
     HEADER_BODY_HASH, HEADER_POW, HEADER_TTL, MAX_TTL_SECS, UploadTracker,
 };
-use scrip_spool_server::{AppState, Store, StoreLimits, router};
+use scrip_spool_server::{AppState, CorsOrigins, Store, StoreLimits, router_with_cors};
 use serde_json::Value;
 use tokio::sync::Semaphore;
 
@@ -50,19 +50,31 @@ impl Harness {
         limits: StoreLimits,
         now: Arc<AtomicU64>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::start_with_cors(dir, limits, now, &CorsOrigins::Disabled).await
+    }
+
+    async fn start_with_cors(
+        dir: &Path,
+        limits: StoreLimits,
+        now: Arc<AtomicU64>,
+        cors: &CorsOrigins,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         install_crypto_provider();
         let clock_now = now.clone();
         let store = Arc::new(Store::open(dir, limits, now.load(Ordering::SeqCst)).await?);
-        let app = router(AppState {
-            store,
-            pow_difficulty: DIFFICULTY,
-            clock: Arc::new(move || clock_now.load(Ordering::SeqCst)),
-            audience: AUDIENCE.into(),
-            upload_slots: Arc::new(Semaphore::new(4)),
-            uploads_per_mailbox: UploadTracker::default(),
-            download_slots: Arc::new(Semaphore::new(8)),
-            downloads_per_mailbox: UploadTracker::default(),
-        });
+        let app = router_with_cors(
+            AppState {
+                store,
+                pow_difficulty: DIFFICULTY,
+                clock: Arc::new(move || clock_now.load(Ordering::SeqCst)),
+                audience: AUDIENCE.into(),
+                upload_slots: Arc::new(Semaphore::new(4)),
+                uploads_per_mailbox: UploadTracker::default(),
+                download_slots: Arc::new(Semaphore::new(8)),
+                downloads_per_mailbox: UploadTracker::default(),
+            },
+            cors,
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", listener.local_addr()?);
         tokio::spawn(async move { axum::serve(listener, app).await });
@@ -706,4 +718,173 @@ fn proof_of_work_rises_as_the_spool_fills() {
         28,
         "never above what clients will grind"
     );
+}
+
+// ---- CORS (guest rooms run in a browser on another origin) ---------------------------------
+
+const GUEST_ORIGIN: &str = "https://guest.example";
+
+async fn cors_harness(
+    cors: CorsOrigins,
+) -> Result<(Harness, tempfile::TempDir), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let h = Harness::start_with_cors(dir.path(), LIMITS, Arc::new(AtomicU64::new(START)), &cors)
+        .await?;
+    Ok((h, dir))
+}
+
+fn allow_origin(resp: &Response) -> Option<String> {
+    resp.headers()
+        .get("access-control-allow-origin")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+fn header_list(resp: &Response, name: &str) -> String {
+    resp.headers()
+        .get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(",")
+        .to_ascii_lowercase()
+}
+
+async fn preflight(
+    h: &Harness,
+    origin: &str,
+    method: &str,
+) -> Result<Response, Box<dyn std::error::Error>> {
+    let mesh = MeshSecret::from_bytes([3; 32]);
+    Ok(h.http
+        .request(
+            reqwest::Method::OPTIONS,
+            h.url(&mesh, Some(&"ab".repeat(32))),
+        )
+        .header("origin", origin)
+        .header("access-control-request-method", method)
+        .header(
+            "access-control-request-headers",
+            "content-type,x-scrip-pubkey,x-scrip-timestamp,x-scrip-sig,x-scrip-body-hash,\
+             x-scrip-pow,x-scrip-ttl",
+        )
+        .send()
+        .await?)
+}
+
+/// A configured origin gets CORS headers on replies (errors too, so a page can read why), and
+/// its preflights for signed PUT/DELETE with the custom headers are answered.
+#[tokio::test]
+async fn cors_allows_configured_origins_including_preflight() -> TestResult {
+    let (h, _dir) = cors_harness(CorsOrigins::parse(GUEST_ORIGIN)?).await?;
+    let mesh = MeshSecret::generate()?;
+
+    let resp = h
+        .signed(h.http.get(h.url(&mesh, None)), &mesh, &list_scope())?
+        .header("origin", GUEST_ORIGIN)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(allow_origin(&resp).as_deref(), Some(GUEST_ORIGIN));
+    assert!(header_list(&resp, "vary").contains("origin"));
+    assert!(
+        resp.headers()
+            .get("access-control-allow-credentials")
+            .is_none()
+    );
+
+    let unsigned = h
+        .http
+        .get(h.url(&mesh, None))
+        .header("origin", GUEST_ORIGIN)
+        .send()
+        .await?;
+    assert_eq!(unsigned.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(allow_origin(&unsigned).as_deref(), Some(GUEST_ORIGIN));
+
+    for method in ["PUT", "DELETE", "GET"] {
+        let resp = preflight(&h, GUEST_ORIGIN, method).await?;
+        assert!(resp.status().is_success(), "{method}: {}", resp.status());
+        assert_eq!(allow_origin(&resp).as_deref(), Some(GUEST_ORIGIN));
+        let methods = header_list(&resp, "access-control-allow-methods");
+        assert!(methods.contains(&method.to_ascii_lowercase()), "{methods}");
+        let headers = header_list(&resp, "access-control-allow-headers");
+        for needed in [
+            "x-scrip-pubkey",
+            "x-scrip-timestamp",
+            "x-scrip-sig",
+            "x-scrip-body-hash",
+            "x-scrip-pow",
+            "x-scrip-ttl",
+            "content-type",
+        ] {
+            assert!(headers.contains(needed), "{needed} missing from {headers}");
+        }
+        assert_eq!(header_list(&resp, "access-control-max-age"), "600");
+    }
+
+    // A browser upload end to end: CORS headers on the PoW demand and on the stored reply.
+    let envelope = sealed(&mesh, b"from a browser")?;
+    let scope = put_scope(&envelope);
+    let send = |pow: Option<u64>| -> Result<_, Box<dyn std::error::Error>> {
+        let mut req = h
+            .signed(h.http.put(h.url(&mesh, None)), &mesh, &scope)?
+            .header(HEADER_BODY_HASH, hex::encode(scope.subject))
+            .header("origin", GUEST_ORIGIN);
+        if let Some(n) = pow {
+            req = req.header(HEADER_POW, n.to_string());
+        }
+        Ok(req.body(envelope.clone()).send())
+    };
+    let demanded = send(None)?.await?;
+    assert_eq!(demanded.status(), StatusCode::PRECONDITION_REQUIRED);
+    assert_eq!(allow_origin(&demanded).as_deref(), Some(GUEST_ORIGIN));
+    let stored = send(Some(h.solve(&mesh)?))?.await?;
+    assert_eq!(stored.status(), StatusCode::CREATED);
+    assert_eq!(allow_origin(&stored).as_deref(), Some(GUEST_ORIGIN));
+    Ok(())
+}
+
+/// Other origins get no CORS headers (so browsers keep the reply from their pages), and with
+/// CORS off nobody does; the API itself still answers non-browser clients.
+#[tokio::test]
+async fn cors_refuses_other_origins_and_is_off_by_default() -> TestResult {
+    let mesh = MeshSecret::generate()?;
+    for (cors, origin) in [
+        (CorsOrigins::parse(GUEST_ORIGIN)?, "https://evil.example"),
+        (
+            CorsOrigins::parse(GUEST_ORIGIN)?,
+            "https://guest.example.evil.example",
+        ),
+        (CorsOrigins::parse(GUEST_ORIGIN)?, "null"),
+        (CorsOrigins::Disabled, GUEST_ORIGIN),
+    ] {
+        let (h, _dir) = cors_harness(cors.clone()).await?;
+        let resp = h
+            .signed(h.http.get(h.url(&mesh, None)), &mesh, &list_scope())?
+            .header("origin", origin)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(allow_origin(&resp), None, "{cors:?} {origin}");
+        let pre = preflight(&h, origin, "PUT").await?;
+        assert_eq!(allow_origin(&pre), None, "{cors:?} {origin}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cors_any_origin_answers_with_a_wildcard() -> TestResult {
+    let (h, _dir) = cors_harness(CorsOrigins::Any).await?;
+    let resp = preflight(&h, "https://anyone.example", "DELETE").await?;
+    assert!(resp.status().is_success());
+    assert_eq!(allow_origin(&resp).as_deref(), Some("*"));
+    let health = h
+        .http
+        .get(format!("{}/healthz", h.base))
+        .header("origin", "https://anyone.example")
+        .send()
+        .await?;
+    assert_eq!(allow_origin(&health).as_deref(), Some("*"));
+    Ok(())
 }

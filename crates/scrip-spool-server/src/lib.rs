@@ -7,7 +7,7 @@ pub mod store;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use http::{AppState, Clock, router, system_clock};
+pub use http::{AppState, Clock, CorsOrigins, router, router_with_cors, system_clock};
 pub use store::{Store, StoreLimits};
 
 /// Removes expired envelopes forever; spawn once per server.

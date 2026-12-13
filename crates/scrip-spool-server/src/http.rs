@@ -13,6 +13,12 @@
 //! (harder as the spool fills), then per-mailbox and global upload slots. The body must then keep
 //! up a minimum transfer rate, match the declared hash, and is committed by a task that a client
 //! disconnect cannot cancel. Downloads are streamed from disk, never buffered whole.
+//!
+//! **Browsers.** Guest rooms run in a web page on another origin, so [`router_with_cors`] can
+//! answer CORS for a configured list of origins (or any origin). CORS grants nothing a non-browser
+//! client could not already do: every request is authenticated by its own signature, never by
+//! cookies or ambient credentials (credentials are never allowed). Preflights are answered before
+//! the concurrency limit and without touching the store.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -22,7 +28,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::StreamExt;
@@ -36,6 +42,7 @@ use scrip_proto::{MailboxId, pow};
 use serde::Serialize;
 use tokio::sync::Semaphore;
 use tower::limit::GlobalConcurrencyLimitLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::timeout::RequestBodyDeadlineLayer;
 
 use crate::store::{EnvelopeMeta, Store, StoreError};
@@ -225,6 +232,102 @@ impl IntoResponse for ApiError {
             }),
         )
             .into_response()
+    }
+}
+
+/// Which browser origins may call the API (`SCRIP_SPOOL_CORS_ORIGINS`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CorsOrigins {
+    /// No CORS headers: browsers on other origins cannot read replies (the default).
+    #[default]
+    Disabled,
+    /// Any origin (`*`).
+    Any,
+    /// Exactly these origins, e.g. `https://guest.example.com`.
+    Only(Vec<String>),
+}
+
+impl CorsOrigins {
+    /// Parses the setting: empty disables CORS, `*` allows any origin, otherwise a
+    /// comma-separated list of `http(s)://host[:port]` origins (no path, query or credentials).
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            return Ok(Self::Disabled);
+        }
+        if spec == "*" {
+            return Ok(Self::Any);
+        }
+        let mut origins = Vec::new();
+        for raw in spec.split(',').map(str::trim).filter(|o| !o.is_empty()) {
+            let origin = raw.to_ascii_lowercase();
+            let host = origin
+                .strip_prefix("https://")
+                .or_else(|| origin.strip_prefix("http://"));
+            let valid = host.is_some_and(|h| {
+                !h.is_empty()
+                    && h.len() <= 255
+                    && h.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')
+                    })
+            });
+            if !valid || origin == "*" {
+                return Err(format!(
+                    "invalid CORS origin {raw:?}: expected http(s)://host[:port], no path"
+                ));
+            }
+            if !origins.contains(&origin) {
+                origins.push(origin);
+            }
+        }
+        if origins.is_empty() {
+            return Ok(Self::Disabled);
+        }
+        Ok(Self::Only(origins))
+    }
+
+    /// The layer answering CORS for these origins, if any are allowed.
+    pub fn layer(&self) -> Option<CorsLayer> {
+        let allow = match self {
+            Self::Disabled => return None,
+            Self::Any => AllowOrigin::any(),
+            Self::Only(list) => AllowOrigin::list(
+                list.iter()
+                    .filter_map(|o| HeaderValue::from_str(o).ok())
+                    .collect::<Vec<_>>(),
+            ),
+        };
+        let headers = [
+            header::CONTENT_TYPE.as_str(),
+            HEADER_PUBKEY,
+            HEADER_TIMESTAMP,
+            HEADER_SIGNATURE,
+            HEADER_BODY_HASH,
+            HEADER_POW,
+            HEADER_TTL,
+        ]
+        .into_iter()
+        .map(HeaderName::from_static)
+        .collect::<Vec<_>>();
+        Some(
+            CorsLayer::new()
+                .allow_origin(allow)
+                .allow_methods([Method::GET, Method::PUT, Method::DELETE])
+                .allow_headers(headers)
+                .max_age(CORS_MAX_AGE),
+        )
+    }
+}
+
+/// How long browsers may cache a preflight answer.
+pub const CORS_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// [`router`] plus CORS for browser clients on `origins` (see the module docs).
+pub fn router_with_cors(state: AppState, origins: &CorsOrigins) -> Router {
+    let app = router(state);
+    match origins.layer() {
+        Some(cors) => app.layer(cors),
+        None => app,
     }
 }
 
@@ -519,6 +622,37 @@ mod tests {
             UPLOAD_GRACE + Duration::from_secs(10)
         );
         assert!(upload_deadline(max_sealed_len()) < BODY_DEADLINE);
+    }
+
+    #[test]
+    fn cors_origins_parse_strictly() {
+        assert_eq!(CorsOrigins::parse(""), Ok(CorsOrigins::Disabled));
+        assert_eq!(CorsOrigins::parse(" , "), Ok(CorsOrigins::Disabled));
+        assert_eq!(CorsOrigins::parse("*"), Ok(CorsOrigins::Any));
+        assert_eq!(
+            CorsOrigins::parse(
+                "https://Guest.Example.com, http://localhost:5173,https://guest.example.com"
+            ),
+            Ok(CorsOrigins::Only(vec![
+                "https://guest.example.com".into(),
+                "http://localhost:5173".into()
+            ]))
+        );
+        for bad in [
+            "guest.example.com",
+            "https://",
+            "https://a/path",
+            "https://a/",
+            "https://u@a",
+            "ftp://a",
+            "https://a?x",
+            "https://a,*",
+            "null",
+        ] {
+            assert!(CorsOrigins::parse(bad).is_err(), "{bad}");
+        }
+        assert!(CorsOrigins::Disabled.layer().is_none());
+        assert!(CorsOrigins::Any.layer().is_some());
     }
 
     #[test]

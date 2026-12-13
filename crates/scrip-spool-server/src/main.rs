@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use scrip_proto::pow::{MAX_CLIENT_DIFFICULTY, NEW_MAILBOX_DIFFICULTY};
 use scrip_spool_server::http::UploadTracker;
-use scrip_spool_server::{AppState, Store, StoreLimits, router, run_sweeper, system_clock};
+use scrip_spool_server::{
+    AppState, CorsOrigins, Store, StoreLimits, router_with_cors, run_sweeper, system_clock,
+};
 use tokio::sync::Semaphore;
 
 const MIB: u64 = 1024 * 1024;
@@ -61,6 +63,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             format!("SCRIP_SPOOL_POW_BITS must be within 1..={MAX_CLIENT_DIFFICULTY}").into(),
         );
     }
+    // Browser origins allowed to call the API (guest rooms): empty disables CORS, `*` allows any.
+    let cors = CorsOrigins::parse(&std::env::var("SCRIP_SPOOL_CORS_ORIGINS").unwrap_or_default())?;
     let upload_slots: usize = env_or("SCRIP_SPOOL_UPLOAD_SLOTS", 32)?;
     let download_slots: usize = env_or("SCRIP_SPOOL_DOWNLOAD_SLOTS", 256)?;
     if upload_slots == 0
@@ -79,18 +83,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Duration::from_secs(60),
     ));
 
-    let app = router(AppState {
-        store,
-        pow_difficulty,
-        clock,
-        audience: audience.clone().into(),
-        upload_slots: Arc::new(Semaphore::new(upload_slots)),
-        uploads_per_mailbox: UploadTracker::default(),
-        download_slots: Arc::new(Semaphore::new(download_slots)),
-        downloads_per_mailbox: UploadTracker::default(),
-    });
+    let app = router_with_cors(
+        AppState {
+            store,
+            pow_difficulty,
+            clock,
+            audience: audience.clone().into(),
+            upload_slots: Arc::new(Semaphore::new(upload_slots)),
+            uploads_per_mailbox: UploadTracker::default(),
+            download_slots: Arc::new(Semaphore::new(download_slots)),
+            downloads_per_mailbox: UploadTracker::default(),
+        },
+        &cors,
+    );
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!(%addr, %audience, dir = %dir.display(), "scrip-spool-server v{} listening", env!("CARGO_PKG_VERSION"));
+    tracing::info!(%addr, %audience, ?cors, dir = %dir.display(), "scrip-spool-server v{} listening", env!("CARGO_PKG_VERSION"));
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
