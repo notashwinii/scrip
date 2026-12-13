@@ -80,7 +80,7 @@ To add a third device, run `scrip invite` on any device that is already paired.
 
 | Command | What it does |
 | --- | --- |
-| `scrip add TEXT…` | Add a clip. With no text, reads standard input. A lone `http(s)` URL is saved as a link. |
+| `scrip add TEXT…` | Add a clip. With no text, reads piped standard input (`echo hi \| scrip add`). A lone `http(s)` URL is saved as a link. |
 | `scrip list` (`ls`) | Show recent clips, newest first. `-n 50` shows more, `-q word` searches. |
 | `scrip get REF` | Print one clip's content. |
 | `scrip paste` | Print the newest clip's content. |
@@ -122,14 +122,14 @@ come from other devices). `scrip list` always shows one cleaned-up line per clip
 | Data directory | `scripd --data-dir` | `SCRIP_DATA_DIR` | `$XDG_DATA_HOME/scrip` (usually `~/.local/share/scrip`) |
 | Socket | `--socket` (both programs) | `SCRIP_SOCKET` | `$XDG_RUNTIME_DIR/scrip.sock`, or `scripd.sock` in the data directory if that is unset |
 | Device name | `scripd --name` | | the host name |
-| Background sync interval | `scripd --sync-interval SECS` | | `60` (plus a sync shortly after every change) |
+| Background sync interval | `scripd --sync-interval SECS` | | `60`, minimum `5` (plus a sync shortly after every change) |
 | Network listen address | `scripd --bind` | | `0.0.0.0:0` (any free port) |
 | Local network only | `scripd --offline` | | off |
 
 `--offline` turns off the public relays and address lookup. Devices then reach each other only
 by direct address, which works on one network but not across the internet. Offline devices also
-forget each other's addresses when `scripd` restarts, so they reconnect only when one of them
-reaches the other first. It is mainly for testing.
+forget each other's addresses when `scripd` restarts: if both restart, they cannot find each
+other again until you pair them anew. It is mainly for testing.
 
 Set `RUST_LOG=scripd=debug` to see each background sync in the daemon's output.
 
@@ -183,9 +183,9 @@ journalctl --user -u scripd -f    # follow its log
 
 - **`cannot reach scripd … is it running?`** Start `scripd` first. If you started it with a
   custom `--socket`, pass the same `--socket` to `scrip`.
-- **`this device is already paired`, or `while it holds local data`** A device can only join a
-  mesh while it is empty. To start this device over, stop `scripd`, move its data directory
-  aside, then start it again. Moving the directory aside deletes nothing.
+- **`this device is already paired`, or `this device has local items or notes`** A device can
+  only join a mesh while it is empty. To start this device over, stop `scripd`, move its data
+  directory aside, then start it again. Moving the directory aside deletes nothing.
 - **A device shows `not reached` in `scrip sync`** It is offline, or `scripd` is not running
   there. Its clips arrive automatically once it is back.
 - **`another scrip service is already using this data directory`** A `scripd` is already
