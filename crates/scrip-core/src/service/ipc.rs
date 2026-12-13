@@ -57,7 +57,7 @@ const FILE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(6 * 60
 /// After refusing an upload, the daemon reads and discards the rest of the body for at most
 /// this long (or this many bytes), so the client gets to read the refusal instead of a reset.
 const DRAIN_TIME: std::time::Duration = std::time::Duration::from_secs(10);
-const DRAIN_BYTES: u64 = 2 * crate::files::MAX_FILE_SIZE;
+const DRAIN_BYTES: u64 = 4 * MAX_BODY_FRAME as u64;
 
 /// Messages from the server.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,8 +334,19 @@ async fn send_file_bytes(
             .map_err(|_| CoreError::Invalid("the client stopped reading the file".into()))??;
         sent += u64::try_from(n).unwrap_or(u64::MAX);
     }
-    if sent != blob.size {
-        return Err(CoreError::Blob("the stored file is incomplete".into()));
+    if sent < blob.size {
+        // The client expects exactly `size` bytes before the reply: pad them, then say the
+        // file is broken (the client discards what it received).
+        let zeros = vec![0u8; BODY_CHUNK];
+        let mut missing = blob.size - sent;
+        while missing > 0 {
+            let n = usize::try_from(missing).map_or(BODY_CHUNK, |m| m.min(BODY_CHUNK));
+            tokio::time::timeout(BODY_IDLE_TIMEOUT, write.write_all(&zeros[..n]))
+                .await
+                .map_err(|_| CoreError::Invalid("the client stopped reading the file".into()))??;
+            missing -= u64::try_from(n).unwrap_or(missing);
+        }
+        return Ok(Err(CoreError::Blob("the stored file is incomplete".into())));
     }
     Ok(Ok(Response::Item { item }))
 }

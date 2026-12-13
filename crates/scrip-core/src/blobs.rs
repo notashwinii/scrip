@@ -76,8 +76,9 @@ pub struct BlobStore {
     /// reconciling tags with retained items), so a reconcile can never untag a blob whose item
     /// was created after it read the engine.
     tags: Arc<tokio::sync::Mutex<()>>,
-    /// Hashes that may be served, with the time each stops being servable.
-    servable: Arc<RwLock<HashMap<Hash, i64>>>,
+    /// Hashes that may be served: per hash, the items referencing it and when each leaves the
+    /// feed. Only hashes whose bytes are fully here are listed.
+    servable: Arc<RwLock<HashMap<Hash, HashMap<String, i64>>>>,
     /// The store's directory, for free-space checks (`None` in memory).
     dir: Option<PathBuf>,
 }
@@ -142,31 +143,48 @@ impl BlobStore {
 
     /// Whether `hash` belongs to a file item that is visible at `now_ms`.
     pub fn is_servable(&self, hash: &Hash, now_ms: i64) -> bool {
-        self.servable
-            .read()
-            .is_ok_and(|s| s.get(hash).is_some_and(|until| *until > now_ms))
+        self.servable.read().is_ok_and(|s| {
+            s.get(hash)
+                .is_some_and(|items| items.values().any(|until| *until > now_ms))
+        })
     }
 
-    /// Allows serving `hash` until `until` (for an item just added here).
-    pub(crate) fn allow(&self, hash: Hash, until: i64) {
+    /// Stops serving the blobs of `item_ids` at once (they were burned), whatever later
+    /// reconciling does or fails to do.
+    pub fn revoke_items(&self, item_ids: &[String]) {
         if let Ok(mut set) = self.servable.write() {
-            let entry = set.entry(hash).or_insert(i64::MIN);
-            *entry = (*entry).max(until);
+            set.retain(|_, items| {
+                items.retain(|id, _| !item_ids.contains(id));
+                !items.is_empty()
+            });
         }
     }
 
-    /// Replaces the servable set with the visible items among `files`.
-    pub(crate) fn set_servable(&self, files: &[FileBlob]) {
-        let mut next: HashMap<Hash, i64> = HashMap::new();
+    /// Allows serving `hash` for `item_id` until `until` (its bytes were just stored here).
+    pub(crate) fn allow(&self, hash: Hash, item_id: &str, until: i64) {
+        if let Ok(mut set) = self.servable.write() {
+            set.entry(hash)
+                .or_default()
+                .insert(item_id.to_owned(), until);
+        }
+    }
+
+    /// Replaces the servable set with `files` whose bytes are fully here.
+    async fn set_servable(&self, files: &[FileBlob]) -> Result<()> {
+        let mut next: HashMap<Hash, HashMap<String, i64>> = HashMap::new();
         for f in files {
-            if let Ok(hash) = parse_hash(&f.blob.hash) {
-                let until = next.entry(hash).or_insert(i64::MIN);
-                *until = (*until).max(f.visible_until);
+            if let Ok(hash) = parse_hash(&f.blob.hash)
+                && self.has(&f.blob).await?
+            {
+                next.entry(hash)
+                    .or_default()
+                    .insert(f.item_id.clone(), f.visible_until);
             }
         }
         if let Ok(mut set) = self.servable.write() {
             *set = next;
         }
+        Ok(())
     }
 
     /// Free bytes on the store's disk (`None` when unknown, e.g. in memory).
@@ -372,7 +390,7 @@ impl BlobStore {
             .delete_prefix(PENDING_TAG_PREFIX)
             .await
             .map_err(blob_err)?;
-        self.set_servable(files);
+        self.set_servable(files).await?;
         Ok(stale.len())
     }
 

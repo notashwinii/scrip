@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::db::{Db, SaveSet};
@@ -70,7 +71,13 @@ pub struct Engine {
     fetch_misses: HashMap<String, u32>,
     /// This device's own `(node_id, name)` once networking registered it.
     self_device: Option<(String, String)>,
+    /// Told about every burn as it is recorded (local or from a peer).
+    on_burn: Option<BurnHook>,
 }
+
+/// Called with the item ids of burns as they are recorded, before anything else can observe
+/// them (used to stop serving their files at once).
+pub type BurnHook = Arc<dyn Fn(&[String]) + Send + Sync>;
 
 /// Content and bookkeeping changes saved atomically with a snapshot.
 #[derive(Default)]
@@ -123,6 +130,7 @@ impl Engine {
             pins,
             fetch_misses: HashMap::new(),
             self_device: None,
+            on_burn: None,
         })
     }
 
@@ -193,6 +201,12 @@ impl Engine {
     ) -> Result<()> {
         self.burned.extend(changes.burned.iter().cloned());
         self.purged.extend(changes.purged.iter().cloned());
+        // Conservative: revoked even if saving then fails (a reconcile re-allows a survivor).
+        if !changes.burned.is_empty()
+            && let Some(hook) = &self.on_burn
+        {
+            hook(changes.burned);
+        }
         let snapshot = self.doc.snapshot()?;
         let view = if rebuild_view {
             // Burned items can never be shown again, so they are left out of the view entirely.
@@ -297,6 +311,11 @@ impl Engine {
             self.stored_content(id, &[])?
         };
         Ok(Item::from_parts(&meta, content))
+    }
+
+    /// Registers the hook told about every burn (see [`BurnHook`]).
+    pub fn set_burn_hook(&mut self, hook: BurnHook) {
+        self.on_burn = Some(hook);
     }
 
     pub fn scratchpad(&self) -> String {

@@ -518,6 +518,27 @@ async fn syncs_do_not_wait_for_downloads() -> Result<()> {
     }
     grab.await.map_err(io)??;
     assert!(b.node.blobs().has(&blob).await?);
+    assert_eq!(b.node.fetches_in_flight(), 0);
+
+    // A grab cancelled part way (Ctrl-C) leaves no lock behind.
+    let other = a
+        .node
+        .add_file("other.bin", chunks(&sample(8 * 1024 * 1024)))
+        .await?;
+    b.node.sync_with(a.node.addr()).await?;
+    let cancelled = tokio::spawn({
+        let (b, id) = (b.clone(), other.id.clone());
+        async move { b.node.fetch_file(&id).await }
+    });
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    cancelled.abort();
+    let _ = cancelled.await;
+    let node = b.clone();
+    eventually("download locks to be released", move || {
+        let busy = node.node.fetches_in_flight();
+        async move { Ok(busy == 0) }
+    })
+    .await?;
     Ok(())
 }
 
@@ -625,4 +646,135 @@ impl scrip_core::service::ipc::ClientPrompts for NoClientPrompts {
     fn confirm(&mut self, _peer_id: &str, _peer_name: &str, _code: &str) -> bool {
         false
     }
+}
+
+/// A burn stops serving the file at once, on the local and the peer path, without waiting
+/// for the blob store to be reconciled.
+#[tokio::test(flavor = "multi_thread")]
+async fn burns_stop_serving_immediately() -> Result<()> {
+    let a = peer("laptop").await?;
+    let mine = a.node.add_file("mine.txt", chunks(b"burn me here")).await?;
+    let theirs = a
+        .node
+        .add_file("theirs.txt", chunks(b"burned elsewhere"))
+        .await?;
+    let member = raw_endpoint().await?;
+    let member_id = hex::encode(member.id().as_bytes());
+    with_engine(&a.engine, move |e| e.add_device(&member_id, "m", now_ms())).await?;
+    for item in [&mine, &theirs] {
+        let hash = parse_hash(&blob_of(item)?.hash)?;
+        try_download(&member, &a.node, GetRequest::blob(hash))
+            .await
+            .map_err(io)?;
+    }
+    let (local, remote) = (mine.id.clone(), theirs.id.clone());
+    with_engine(&a.engine, move |e| {
+        e.burn(&local)?;
+        e.apply_peer_burns(&[remote], now_ms())
+    })
+    .await?;
+    for item in [&mine, &theirs] {
+        let hash = parse_hash(&blob_of(item)?.hash)?;
+        assert!(
+            try_download(&member, &a.node, GetRequest::blob(hash))
+                .await
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+/// Files already on a device are servable from the first request after it starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_node_serves_from_the_start() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let engine: SharedEngine = Arc::new(Mutex::new(Engine::open(dir.path(), "laptop")?));
+    let blobs = BlobStore::open_with(&dir.path().join("blobs"), Duration::from_millis(100)).await?;
+    let (held, blob) = blobs.import(chunks(b"kept across restarts")).await?;
+    let member = raw_endpoint().await?;
+    let member_id = hex::encode(member.id().as_bytes());
+    with_engine(&engine, {
+        let blob = blob.clone();
+        move |e| {
+            e.add_device(&member_id, "m", now_ms())?;
+            e.add(
+                NewItem::File {
+                    name: "kept.txt".into(),
+                    mime: None,
+                    blob,
+                },
+                now_ms(),
+            )
+        }
+    })
+    .await?;
+    let node = MeshNode::spawn(
+        engine,
+        blobs,
+        NetConfig {
+            device_name: "laptop".into(),
+            offline: true,
+            approve_joiner: approve_all(),
+            bind: "127.0.0.1:0".parse().map_err(io)?,
+        },
+    )
+    .await?;
+    drop(held);
+    try_download(&member, &node, GetRequest::blob(parse_hash(&blob.hash)?))
+        .await
+        .map_err(io)?;
+    Ok(())
+}
+
+/// Only files whose bytes are fully here are servable.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_stored_files_are_servable() -> Result<()> {
+    let a = peer("laptop").await?;
+    let blob = BlobRef {
+        hash: blake3::hash(b"pretend").to_hex().to_string(),
+        size: 7,
+    };
+    let hash = parse_hash(&blob.hash)?;
+    with_engine(&a.engine, {
+        let blob = blob.clone();
+        move |e| {
+            e.add(
+                NewItem::File {
+                    name: "p.txt".into(),
+                    mime: None,
+                    blob,
+                },
+                now_ms(),
+            )
+        }
+    })
+    .await?;
+    a.node.reconcile_blobs().await?;
+    assert!(!a.node.blobs().is_servable(&hash, now_ms()));
+    let (_held, stored) = a.node.blobs().import(chunks(b"pretend")).await?;
+    assert_eq!(stored, blob);
+    a.node.reconcile_blobs().await?;
+    assert!(a.node.blobs().is_servable(&hash, now_ms()));
+    Ok(())
+}
+
+/// A lost or unreachable peer is not the file's fault: it does not count as a failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreachable_peers_do_not_count_as_failures() -> Result<()> {
+    let (a, b) = paired().await?;
+    // Over the automatic budget, so only an explicit fetch tries it.
+    let big = a
+        .node
+        .add_file(
+            "big.bin",
+            chunks(&sample(
+                usize::try_from(scrip_core::files::AUTO_FETCH_BUDGET).map_err(io)? + 1,
+            )),
+        )
+        .await?;
+    b.node.sync_with(a.node.addr()).await?;
+    a.node.shutdown().await?;
+    assert!(b.node.fetch_file(&big.id).await.is_err());
+    assert_eq!(b.node.fetch_failures(&big.id), 0);
+    Ok(())
 }

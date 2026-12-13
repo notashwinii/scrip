@@ -72,8 +72,10 @@ const BLOB_SERVE_TIMEOUT: Duration = Duration::from_secs(6 * 60 * 60);
 /// How often the connection watchdog looks.
 const WATCHDOG_TICK: Duration = Duration::from_millis(500);
 
-/// Downloads running at once (of different hashes).
+/// Background downloads running at once (of different hashes).
 pub const MAX_CONCURRENT_FETCHES: usize = 3;
+/// Explicit downloads (`grab`/`get`) running at once, on top of the background ones.
+pub const MAX_EXPLICIT_FETCHES: usize = 2;
 /// A download with no progress for this long is abandoned (and possibly resumed).
 pub const FETCH_STALL: Duration = Duration::from_secs(60);
 /// Attempts per download; each resumes with the bytes still missing.
@@ -300,7 +302,7 @@ where
             tracing::warn!(error = %e, "tagging a new file failed; the next reconcile retries")
         }
     }
-    blobs.allow(hash, item.expires_at_ms);
+    blobs.allow(hash, &item.id, item.expires_at_ms);
     Ok(item)
 }
 
@@ -317,13 +319,63 @@ struct FetcherInner {
     endpoint: Endpoint,
     engine: SharedEngine,
     blobs: BlobStore,
-    slots: Arc<Semaphore>,
+    /// Permits for background (automatic) downloads.
+    background: Arc<Semaphore>,
+    /// Permits reserved for explicit downloads (`grab`/`get`), so background work never
+    /// starves them.
+    explicit: Arc<Semaphore>,
     /// One lock per hash being fetched, so a hash is never downloaded twice at once.
-    hashes: Mutex<HashMap<Hash, Arc<tokio::sync::Mutex<()>>>>,
+    hashes: HashLocks,
     /// Peers with an automatic fetch running (one per peer).
     running: Mutex<HashSet<EndpointId>>,
     /// Failed downloads per item (in memory).
     failures: Mutex<HashMap<String, u32>>,
+}
+
+type HashLocks = Arc<Mutex<HashMap<Hash, Arc<tokio::sync::Mutex<()>>>>>;
+
+/// Holds (or waits for) the lock of one hash; removes the map entry once nobody uses it, even
+/// when the fetch holding it is cancelled.
+struct HashLock {
+    map: HashLocks,
+    hash: Hash,
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl HashLock {
+    fn new(map: &HashLocks, hash: Hash) -> Self {
+        let lock = map
+            .lock()
+            .ok()
+            .map(|mut m| m.entry(hash).or_default().clone());
+        Self {
+            map: map.clone(),
+            hash,
+            lock,
+            guard: None,
+        }
+    }
+
+    async fn acquire(&mut self) {
+        if let Some(lock) = self.lock.clone() {
+            self.guard = Some(lock.lock_owned().await);
+        }
+    }
+}
+
+impl Drop for HashLock {
+    fn drop(&mut self) {
+        self.guard.take();
+        self.lock.take();
+        if let Ok(mut map) = self.map.lock()
+            && map
+                .get(&self.hash)
+                .is_some_and(|l| Arc::strong_count(l) == 1)
+        {
+            map.remove(&self.hash);
+        }
+    }
 }
 
 /// Removes a peer from the running set when its automatic fetch ends.
@@ -340,6 +392,70 @@ impl Drop for Running<'_> {
     }
 }
 
+/// A connection to one peer, opened only when a download is ready to use it and reopened if
+/// it was closed meanwhile (e.g. by the peer's idle timeout).
+struct PeerConn<'a> {
+    endpoint: &'a Endpoint,
+    peer: EndpointAddr,
+    conn: Option<Connection>,
+}
+
+impl<'a> PeerConn<'a> {
+    fn new(endpoint: &'a Endpoint, peer: EndpointAddr) -> Self {
+        Self {
+            endpoint,
+            peer,
+            conn: None,
+        }
+    }
+
+    async fn get(&mut self) -> Result<Connection> {
+        if let Some(c) = &self.conn
+            && c.close_reason().is_none()
+        {
+            return Ok(c.clone());
+        }
+        let conn = connect(self.endpoint, self.peer.clone()).await?;
+        self.conn = Some(conn.clone());
+        Ok(conn)
+    }
+
+    fn close(self) {
+        if let Some(c) = self.conn {
+            c.close(0u32.into(), b"done");
+        }
+    }
+}
+
+/// A failed download, and whether it says something about the peer or the file (a transfer
+/// or verification failure) rather than about this device or the connection.
+struct FetchError {
+    error: CoreError,
+    counts: bool,
+}
+
+impl FetchError {
+    fn local(error: CoreError) -> Self {
+        Self {
+            error,
+            counts: false,
+        }
+    }
+
+    fn transfer(error: CoreError) -> Self {
+        Self {
+            error,
+            counts: true,
+        }
+    }
+}
+
+impl From<CoreError> for FetchError {
+    fn from(error: CoreError) -> Self {
+        Self::local(error)
+    }
+}
+
 impl Fetcher {
     pub(super) fn new(endpoint: Endpoint, engine: SharedEngine, blobs: BlobStore) -> Self {
         Self {
@@ -347,8 +463,9 @@ impl Fetcher {
                 endpoint,
                 engine,
                 blobs,
-                slots: Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES)),
-                hashes: Mutex::default(),
+                background: Arc::new(Semaphore::new(MAX_CONCURRENT_FETCHES)),
+                explicit: Arc::new(Semaphore::new(MAX_EXPLICIT_FETCHES)),
+                hashes: HashLocks::default(),
                 running: Mutex::default(),
                 failures: Mutex::default(),
             }),
@@ -363,12 +480,19 @@ impl Fetcher {
             .map_or(0, |f| f.get(item_id).copied().unwrap_or(0))
     }
 
-    fn note(&self, item_id: &str, ok: bool) {
+    /// Hashes with a download running or waiting (diagnostics and tests).
+    pub(super) fn in_flight(&self) -> usize {
+        self.inner.hashes.lock().map_or(0, |m| m.len())
+    }
+
+    fn note(&self, item_id: &str, outcome: &std::result::Result<(), FetchError>) {
         if let Ok(mut f) = self.inner.failures.lock() {
-            if ok {
-                f.remove(item_id);
-            } else {
-                *f.entry(item_id.to_owned()).or_default() += 1;
+            match outcome {
+                Ok(()) => {
+                    f.remove(item_id);
+                }
+                Err(e) if e.counts => *f.entry(item_id.to_owned()).or_default() += 1,
+                Err(_) => {}
             }
         }
     }
@@ -425,7 +549,7 @@ impl Fetcher {
         }
         // Least-failed first, then newest (already newest first, and the sort is stable).
         todo.sort_by_key(|(failures, _)| *failures);
-        let mut conn = None;
+        let mut conn = PeerConn::new(&inner.endpoint, peer);
         let mut spent = 0u64;
         let mut stored = 0;
         for (_, f) in todo {
@@ -447,11 +571,9 @@ impl Fetcher {
                 );
                 continue;
             }
-            let conn = match &conn {
-                Some(c) => c,
-                None => conn.insert(connect(&inner.endpoint, peer.clone()).await?),
-            };
-            let (result, received) = self.fetch(conn, &f.item_id, &f.blob).await;
+            let (result, received) = self
+                .fetch(&inner.background, &mut conn, &f.item_id, &f.blob)
+                .await;
             spent = spent.saturating_add(received);
             match result {
                 Ok(()) => {
@@ -462,15 +584,18 @@ impl Fetcher {
                 }
                 Err(e) => {
                     tracing::debug!(item = %f.item_id, error = %e, "file download failed");
-                    if conn.close_reason().is_some() {
+                    // The peer is unreachable: the rest would fail the same way.
+                    let connected = conn
+                        .conn
+                        .as_ref()
+                        .is_some_and(|c| c.close_reason().is_none());
+                    if !e.counts && !connected {
                         break;
                     }
                 }
             }
         }
-        if let Some(conn) = conn {
-            conn.close(0u32.into(), b"done");
-        }
+        conn.close();
         Ok(stored)
     }
 
@@ -504,15 +629,9 @@ impl Fetcher {
             let Ok(addr) = endpoint_addr(&peer) else {
                 continue;
             };
-            let conn = match connect(&inner.endpoint, addr).await {
-                Ok(c) => c,
-                Err(e) => {
-                    last = Some(e);
-                    continue;
-                }
-            };
-            let (result, _) = self.fetch(&conn, item_id, &blob).await;
-            conn.close(0u32.into(), b"done");
+            let mut conn = PeerConn::new(&inner.endpoint, addr);
+            let (result, _) = self.fetch(&inner.explicit, &mut conn, item_id, &blob).await;
+            conn.close();
             match result {
                 Ok(()) => return Ok(()),
                 Err(e) => last = Some(e),
@@ -524,75 +643,89 @@ impl Fetcher {
         }))
     }
 
-    /// Downloads one blob over `conn` and tags it for `item_id`. Returns the outcome and the
-    /// payload bytes actually received.
-    async fn fetch(&self, conn: &Connection, item_id: &str, blob: &BlobRef) -> (Result<()>, u64) {
+    /// Downloads one blob and tags it for `item_id`, using a permit from `slots`. Returns the
+    /// outcome (whose `counts` says whether it was a transfer failure) and the payload bytes
+    /// actually received. Only transfer failures count against the item.
+    async fn fetch(
+        &self,
+        slots: &Arc<Semaphore>,
+        conn: &mut PeerConn<'_>,
+        item_id: &str,
+        blob: &BlobRef,
+    ) -> (std::result::Result<(), FetchOutcome>, u64) {
         let mut received = 0;
-        let result = self.try_fetch(conn, item_id, blob, &mut received).await;
-        self.note(item_id, result.is_ok());
+        let result = self
+            .try_fetch(slots, conn, item_id, blob, &mut received)
+            .await;
+        self.note(item_id, &result);
+        let result = result.map_err(|e| FetchOutcome {
+            counts: e.counts,
+            error: e.error,
+        });
         (result, received)
     }
 
     async fn try_fetch(
         &self,
-        conn: &Connection,
+        slots: &Arc<Semaphore>,
+        conn: &mut PeerConn<'_>,
         item_id: &str,
         blob: &BlobRef,
         received: &mut u64,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), FetchError> {
         let inner = &self.inner;
         let hash = parse_hash(&blob.hash)?;
         if blob.size == 0 {
             // Nothing to download, and an empty request is not a blob request a gate allows.
             if hash != Hash::EMPTY {
-                return Err(CoreError::Invalid(
+                return Err(FetchError::transfer(CoreError::Invalid(
                     "an empty file must have the empty hash".into(),
-                ));
+                )));
             }
             let (_keep, _) = inner.blobs.import(futures_util::stream::empty()).await?;
-            return tag_if_retained(&inner.engine, &inner.blobs, item_id, blob, hash).await;
+            return Ok(tag_if_retained(&inner.engine, &inner.blobs, item_id, blob, hash).await?);
         }
-        let _slot = inner
-            .slots
+        // Wait for a slot and the hash before connecting, so no connection sits idle (the
+        // serving side closes idle ones).
+        let _slot = slots
             .acquire()
             .await
             .map_err(|_| CoreError::Net("fetcher stopped".into()))?;
-        let lock = {
-            let mut hashes = inner
-                .hashes
-                .lock()
-                .map_err(|_| CoreError::Net("fetcher lock poisoned".into()))?;
-            hashes.entry(hash).or_default().clone()
-        };
-        let guard = lock.lock().await;
-        let result = async {
+        let mut lock = HashLock::new(&inner.hashes, hash);
+        lock.acquire().await;
+        if !inner.blobs.has(blob).await? {
+            inner.blobs.check_space(blob.size)?;
+            // Held across attempts (so partial data survives) until the blob is tagged.
+            let _protected = inner.blobs.protect(hash).await?;
+            let connection = conn.get().await?;
+            tokio::time::timeout(
+                FETCH_MAX_TIME,
+                download(&inner.blobs, &connection, hash, blob.size, received),
+            )
+            .await
+            .map_err(|_| {
+                FetchError::transfer(CoreError::Net("file download took too long".into()))
+            })??;
             if !inner.blobs.has(blob).await? {
-                inner.blobs.check_space(blob.size)?;
-                // Held across attempts (so partial data survives) until the blob is tagged.
-                let _protected = inner.blobs.protect(hash).await?;
-                tokio::time::timeout(
-                    FETCH_MAX_TIME,
-                    download(&inner.blobs, conn, hash, blob.size, received),
-                )
-                .await
-                .map_err(|_| CoreError::Net("file download took too long".into()))??;
-                if !inner.blobs.has(blob).await? {
-                    return Err(CoreError::Net(
-                        "peer did not deliver the whole file at its stated size".into(),
-                    ));
-                }
-                return tag_if_retained(&inner.engine, &inner.blobs, item_id, blob, hash).await;
+                return Err(FetchError::transfer(CoreError::Net(
+                    "peer did not deliver the whole file at its stated size".into(),
+                )));
             }
-            tag_if_retained(&inner.engine, &inner.blobs, item_id, blob, hash).await
         }
-        .await;
-        drop(guard);
-        if let Ok(mut hashes) = inner.hashes.lock()
-            && hashes.get(&hash).is_some_and(|l| Arc::strong_count(l) <= 2)
-        {
-            hashes.remove(&hash);
-        }
-        result
+        Ok(tag_if_retained(&inner.engine, &inner.blobs, item_id, blob, hash).await?)
+    }
+}
+
+/// Why a fetch failed, and whether it counted against the item.
+#[derive(Debug)]
+pub(super) struct FetchOutcome {
+    pub(super) error: CoreError,
+    pub(super) counts: bool,
+}
+
+impl std::fmt::Display for FetchOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
     }
 }
 
@@ -604,14 +737,15 @@ async fn connect(endpoint: &Endpoint, peer: EndpointAddr) -> Result<Connection> 
 }
 
 /// Requests the bytes of `0..size` that are still missing, resuming after stalls; adds the
-/// payload bytes received to `received`.
+/// payload bytes received to `received`. Errors after the connection was lost do not count
+/// against the file.
 async fn download(
     blobs: &BlobStore,
     conn: &Connection,
     hash: Hash,
     size: u64,
     received: &mut u64,
-) -> Result<()> {
+) -> std::result::Result<(), FetchError> {
     let remote = blobs.store().remote();
     let mut last_error = None;
     for _ in 0..FETCH_ATTEMPTS {
@@ -639,18 +773,17 @@ async fn download(
         };
         match outcome {
             Ok(()) => return Ok(()),
-            Err(e) => {
-                last_error = Some(e);
-                if conn.close_reason().is_some() {
-                    break;
-                }
-            }
+            Err(e) if conn.close_reason().is_some() => return Err(FetchError::local(e)),
+            Err(e) => last_error = Some(e),
         }
     }
-    Err(last_error.unwrap_or_else(|| CoreError::Net("file download failed".into())))
+    Err(FetchError::transfer(last_error.unwrap_or_else(|| {
+        CoreError::Net("file download failed".into())
+    })))
 }
 
-/// Tags a downloaded blob for `id`, unless the item was burned or dropped meanwhile.
+/// Tags a downloaded blob for `id`, unless the item was burned or dropped meanwhile, and allows
+/// serving it while the item is in the feed.
 async fn tag_if_retained(
     engine: &SharedEngine,
     blobs: &BlobStore,
@@ -659,13 +792,18 @@ async fn tag_if_retained(
     hash: Hash,
 ) -> Result<()> {
     let _tags = blobs.tag_lock().lock().await;
-    let still = with_engine(engine, {
-        let (id, blob) = (id.to_owned(), blob.clone());
-        move |e| Ok(e.retained_blobs(now_ms())?.get(&id) == Some(&blob))
+    let file = with_engine(engine, {
+        let id = id.to_owned();
+        move |e| {
+            Ok(e.file_blobs(now_ms())?
+                .into_iter()
+                .find(|f| f.item_id == id))
+        }
     })
     .await?;
-    if still {
+    if let Some(file) = file.filter(|f| f.blob == *blob) {
         blobs.tag(id, hash).await?;
+        blobs.allow(hash, id, file.visible_until);
     }
     Ok(())
 }

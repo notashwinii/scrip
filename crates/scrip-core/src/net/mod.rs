@@ -244,6 +244,17 @@ impl MeshNode {
         })
         .await?;
 
+        // Burns stop file serving at once, on every path that records one.
+        with_engine(&engine, {
+            let store = blobs.clone();
+            move |e| {
+                e.set_burn_hook(Arc::new(move |ids: &[String]| store.revoke_items(ids)));
+                Ok(())
+            }
+        })
+        .await?;
+        // Serve what is servable before accepting anything (and drop bytes a crash left).
+        blobs::reconcile(&engine, &blobs).await?;
         let fetcher = blobs::Fetcher::new(endpoint.clone(), engine.clone(), blobs.clone());
         let router = Router::builder(endpoint)
             .accept(
@@ -277,8 +288,6 @@ impl MeshNode {
                 },
             )
             .spawn();
-        // Serve what is servable from the start (and drop bytes a crash left behind).
-        blobs::reconcile(&engine, &blobs).await?;
         Ok(Self {
             router,
             engine,
@@ -463,10 +472,12 @@ impl MeshNode {
     /// starts downloading missing file blobs from it in the background (see [`blobs`]); the
     /// sync never waits for file transfers.
     pub async fn sync_with(&self, addr: EndpointAddr) -> Result<SyncReport> {
-        let report = self.exchange(addr.clone()).await?;
+        let report = self.exchange(addr.clone()).await;
+        // Even a failed exchange may have applied burns: drop their bytes either way.
         if let Err(e) = blobs::reconcile(&self.engine, &self.blobs).await {
             tracing::warn!(error = %e, "updating the file store failed");
         }
+        let report = report?;
         self.fetcher.spawn_auto(addr);
         Ok(report)
     }
@@ -506,9 +517,15 @@ impl MeshNode {
         self.fetcher.auto(addr).await
     }
 
-    /// How many times downloading file item `item_id` has failed (reset by a success).
+    /// How many times downloading file item `item_id` has failed in transfer or verification
+    /// (reset by a success; local errors and lost connections do not count).
     pub fn fetch_failures(&self, item_id: &str) -> u32 {
         self.fetcher.failures(item_id)
+    }
+
+    /// Hashes with a download running or waiting (diagnostics and tests).
+    pub fn fetches_in_flight(&self) -> usize {
+        self.fetcher.in_flight()
     }
 
     /// Runs the sync exchange itself (no file transfer).
@@ -914,6 +931,10 @@ impl ProtocolHandler for SyncHandler {
             }
             Err(e) => {
                 refuse(&connection, b"sync failed");
+                // The sync may have applied burns before failing: drop their bytes too.
+                if let Err(e) = blobs::reconcile(&self.engine, &self.blobs).await {
+                    tracing::warn!(error = %e, "updating the file store failed");
+                }
                 Err(AcceptError::from_err(e))
             }
         }

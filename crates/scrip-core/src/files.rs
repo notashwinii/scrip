@@ -224,10 +224,14 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Moves `from` to `to` only if `to` does not exist: a hard link fails if it does (and never
-/// follows a symlink at `to`), then the old name is removed.
+/// follows a symlink at `to`), then the old name is removed. Once the link exists the file is
+/// in place, so failing to remove the old name is not an error (the stray name is left).
 fn link_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from)
+    if let Err(e) = std::fs::remove_file(from) {
+        tracing::warn!(error = %e, "could not remove a temporary file name");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
