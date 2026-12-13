@@ -851,6 +851,26 @@ async fn send_content(
     tx.send_content(wire).await
 }
 
+/// A content record in its wire form (shared with the spool client).
+pub(crate) fn content_wire(
+    item_id: &str,
+    rec: &crate::model::ContentRecord,
+) -> Option<scrip_proto::frames::ContentWire> {
+    content_to_wire(item_id, rec)
+}
+
+/// Parses a wire content record; malformed JSON is dropped (the engine re-validates the rest).
+pub(crate) fn content_record(
+    w: scrip_proto::frames::ContentWire,
+) -> Option<(String, crate::model::ContentRecord)> {
+    content_from_wire(w)
+}
+
+/// Makes stored file bytes match the retained file items (see [`MeshNode::reconcile_blobs`]).
+pub(crate) async fn reconcile_blobs(engine: &SharedEngine, store: &BlobStore) -> Result<usize> {
+    blobs::reconcile(engine, store).await
+}
+
 /// Closes a connection that misbehaved or was refused, without waiting on the peer.
 fn refuse(connection: &Connection, reason: &[u8]) {
     connection.close(1u32.into(), reason);

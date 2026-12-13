@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use clap::{Parser, Subcommand};
 use scrip_cli::{
-    Clip, classify_input, content_text, feed_line, short_id, sync_line, terminal_safe,
+    Clip, classify_input, content_text, feed_line, short_id, spool_line, sync_line, terminal_safe,
 };
 use scrip_core::files::{MAX_FILE_SIZE, OutputFile, format_size};
 use scrip_core::model::MAX_INLINE_TEXT;
@@ -74,14 +74,28 @@ enum Command {
     Pad { text: Vec<String> },
     /// List the devices in this mesh.
     Devices,
-    /// Sync with the other devices now.
+    /// Sync with the other devices now (and with the mesh's spool, if it has one).
     Sync,
+    /// Show the mesh's Blind Spool, or set it for every device: `set <URL>` or `off`.
+    Spool {
+        #[command(subcommand)]
+        action: Option<SpoolAction>,
+    },
     /// Show this device's id, name and mesh.
     Status,
     /// Invite another device: prints an invite and waits for it to join.
     Invite,
     /// Join another device's mesh with its invite (this device must have no clips yet).
     Join { ticket: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum SpoolAction {
+    /// Use this spool for the whole mesh (https; the URL's host must be the spool's
+    /// SCRIP_SPOOL_AUDIENCE).
+    Set { url: String },
+    /// Stop using a spool.
+    Off,
 }
 
 fn main() -> std::process::ExitCode {
@@ -150,7 +164,15 @@ fn run(cli: Cli) -> Result<()> {
         },
         Command::Devices => Request::Devices,
         Command::Sync => Request::Sync,
-        Command::Status => Request::Status,
+        Command::Status | Command::Spool { action: None } => Request::Status,
+        Command::Spool {
+            action: Some(SpoolAction::Set { url }),
+        } => Request::SetSpool {
+            url: Some(url.clone()),
+        },
+        Command::Spool {
+            action: Some(SpoolAction::Off),
+        } => Request::SetSpool { url: None },
         Command::Invite => Request::Invite,
         Command::Join { ticket } => Request::Join {
             ticket: ticket.clone(),
@@ -354,14 +376,26 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
                 writeln!(out, "{}  {name}{me}", short_id(&d.node_id))?;
             }
         }
-        (_, Response::Synced { results }) => {
+        (_, Response::Synced { results, spool }) => {
             if results.is_empty() {
                 eprintln!("no other devices yet; pair one with `scrip invite`");
             }
             for r in &results {
                 writeln!(out, "{}", sync_line(r))?;
             }
+            if let Some(spool) = &spool {
+                writeln!(out, "{}", spool_line(spool))?;
+            }
         }
+        (Command::Spool { .. }, Response::Status(s)) => match &s.spool {
+            Some(url) => {
+                writeln!(out, "{}", terminal_safe(url, false))?;
+                if let Some(last) = &s.spool_last {
+                    writeln!(out, "{}", spool_line(last))?;
+                }
+            }
+            None => writeln!(out, "no spool; set one with `scrip spool set <URL>`")?,
+        },
         (_, Response::Status(s)) => {
             let name = terminal_safe(&s.name, false);
             writeln!(out, "device   {name} ({})", short_id(&s.node_id))?;
@@ -373,6 +407,14 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
             };
             writeln!(out, "mesh     {mesh}")?;
             writeln!(out, "clips    {}", s.items)?;
+            let spool = s
+                .spool
+                .as_deref()
+                .map_or_else(|| "off".to_owned(), |url| terminal_safe(url, false));
+            writeln!(out, "spool    {spool}")?;
+            if let Some(last) = &s.spool_last {
+                writeln!(out, "         last round: {}", spool_line(last))?;
+            }
         }
         (_, Response::Approved { peer_name, .. }) => {
             let name = terminal_safe(&peer_name, false);
@@ -383,6 +425,21 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
             out,
             "joined the mesh; the first sync did not finish and will continue in the background"
         )?,
+        (
+            Command::Spool {
+                action: Some(SpoolAction::Set { .. }),
+            },
+            Response::Done,
+        ) => writeln!(
+            out,
+            "spool set for every device; it applies from their next sync"
+        )?,
+        (
+            Command::Spool {
+                action: Some(SpoolAction::Off),
+            },
+            Response::Done,
+        ) => writeln!(out, "spool turned off for every device")?,
         (_, Response::Done) => {}
     }
     Ok(())

@@ -36,6 +36,7 @@ use crate::error::{CoreError, Result};
 use crate::files::OutputFile;
 use crate::model::{BlobRef, Item, ItemKind, NewItem};
 use crate::net::{Confirm, MeshNode, NetConfig, PairingPrompt, SharedEngine, with_engine};
+use crate::spool::Spool;
 use scrip_proto::ticket::{PairingTicket, TICKET_TTL_SECS};
 
 /// Most items a reference is resolved against (the feed is far smaller in practice).
@@ -70,8 +71,13 @@ pub enum Request {
     SetPad { text: String },
     /// The devices in this mesh.
     Devices,
-    /// Syncs with every other device now.
+    /// Syncs with every other device now, and drains and pushes the mesh's spool.
     Sync,
+    /// Sets the mesh-wide Blind Spool URL for every device (`None` turns the spool off).
+    SetSpool {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
     /// Mints an invite, hands it to the [`Prompter`], and waits for one device to join.
     Invite,
     /// Joins the mesh behind an invite (after the person confirms the code).
@@ -107,6 +113,9 @@ pub enum Response {
     },
     Synced {
         results: Vec<SyncOutcome>,
+        /// What the spool round did, when the mesh has a spool.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spool: Option<SpoolOutcome>,
     },
     /// The person approved a joiner; it is now adopting the mesh and syncing.
     Approved {
@@ -129,6 +138,33 @@ pub struct Status {
     pub paired: bool,
     pub devices: usize,
     pub items: usize,
+    /// The mesh's spool URL, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spool: Option<String>,
+    /// The last spool round's outcome since this service started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spool_last: Option<SpoolOutcome>,
+}
+
+/// One round with the mesh's spool: drain, then push (or, when every member was reached
+/// directly, just record the outbox as delivered).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpoolOutcome {
+    pub url: String,
+    /// Envelopes uploaded.
+    pub sent: usize,
+    /// Envelopes from other devices applied.
+    pub applied: usize,
+    /// Envelopes refused (unreadable, badly signed, stale, or signed by a non-member).
+    pub rejected: usize,
+    /// Envelopes still waiting for history this device lacks.
+    #[serde(default)]
+    pub pending: usize,
+    /// When the round ended (ms since the epoch).
+    pub at_ms: i64,
+    /// Why the drain or push failed, if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +301,12 @@ pub struct Service {
     /// respect to other invites, so the invite shown is always the one that is live.
     invite_setup: tokio::sync::Mutex<()>,
     changed: Arc<Notify>,
+    /// The spool client for the mesh's current spool URL (rebuilt when it changes).
+    spool: tokio::sync::Mutex<Option<Arc<Spool>>>,
+    /// One spool round at a time.
+    spool_round: tokio::sync::Mutex<()>,
+    /// The last spool round's outcome.
+    spool_last: Mutex<Option<SpoolOutcome>>,
     /// Held for the service's lifetime: one owner per data directory.
     #[cfg(unix)]
     _lock: std::fs::File,
@@ -318,6 +360,9 @@ impl Service {
             approver,
             invite_setup: tokio::sync::Mutex::new(()),
             changed: Arc::default(),
+            spool: tokio::sync::Mutex::new(None),
+            spool_round: tokio::sync::Mutex::new(()),
+            spool_last: Mutex::new(None),
             #[cfg(unix)]
             _lock: lock,
         })
@@ -404,9 +449,15 @@ impl Service {
             Request::Devices => Ok(Response::Devices {
                 devices: self.devices().await?,
             }),
-            Request::Sync => Ok(Response::Synced {
-                results: self.sync_now().await?,
-            }),
+            Request::Sync => {
+                let (results, spool) = self.sync_round().await?;
+                Ok(Response::Synced { results, spool })
+            }
+            Request::SetSpool { url } => {
+                with_engine(&self.engine, move |e| e.set_spool_url(url.as_deref())).await?;
+                self.changed.notify_one();
+                Ok(Response::Done)
+            }
             Request::Invite => self.invite(prompter).await,
             Request::Join { ticket } => self.join(&ticket, prompter).await,
             Request::AddFile { .. } | Request::ReadFile { .. } => Err(CoreError::Invalid(
@@ -522,6 +573,76 @@ impl Service {
             .collect())
     }
 
+    /// A full round: drains the mesh's spool (when it has one), syncs with every other device,
+    /// then pushes what some unreached device may lack to the spool. When every device was
+    /// reached, nothing is uploaded and the outbox is recorded as delivered.
+    pub async fn sync_round(&self) -> Result<(Vec<SyncOutcome>, Option<SpoolOutcome>)> {
+        let spool = if self.is_paired().await? {
+            self.spool_client().await?
+        } else {
+            None
+        };
+        let Some(spool) = spool else {
+            return Ok((self.sync_now().await?, None));
+        };
+        let _round = self.spool_round.lock().await;
+        let mut outcome = SpoolOutcome {
+            url: spool.url().as_str().to_owned(),
+            ..SpoolOutcome::default()
+        };
+        let mut errors = Vec::new();
+        match spool.drain(&self.engine, self.node.blobs()).await {
+            Ok(r) => {
+                outcome.applied = r.applied;
+                outcome.rejected = r.rejected + r.not_member;
+                outcome.pending = r.pending;
+                if r.applied > 0 {
+                    self.changed.notify_one();
+                }
+            }
+            Err(e) => errors.push(format!("drain: {e}")),
+        }
+        let pending = spool.pending(&self.engine).await;
+        let results = self.sync_now().await?;
+        let everyone = !results.is_empty() && results.iter().all(|r| r.error.is_none());
+        match pending {
+            Ok(pending) if everyone => {
+                if let Err(e) = spool.mark_delivered(&self.engine, pending).await {
+                    errors.push(format!("outbox: {e}"));
+                }
+            }
+            Ok(_) if results.is_empty() => {}
+            _ => match spool.push(&self.engine, self.node.blobs()).await {
+                Ok(r) => outcome.sent = r.envelopes,
+                Err(e) => errors.push(format!("push: {e}")),
+            },
+        }
+        if !errors.is_empty() {
+            outcome.error = Some(errors.join("; "));
+        }
+        outcome.at_ms = now_ms();
+        *self.spool_last.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome.clone());
+        Ok((results, Some(outcome)))
+    }
+
+    /// The spool client for the mesh's current spool URL, if one is set.
+    async fn spool_client(&self) -> Result<Option<Arc<Spool>>> {
+        let url = with_engine(&self.engine, |e| Ok(e.spool_url())).await?;
+        let mut current = self.spool.lock().await;
+        let Some(url) = url else {
+            *current = None;
+            return Ok(None);
+        };
+        if let Some(spool) = current.as_ref()
+            && *spool.url() == url
+        {
+            return Ok(Some(spool.clone()));
+        }
+        let spool = Arc::new(Spool::new(url)?);
+        *current = Some(spool.clone());
+        Ok(Some(spool))
+    }
+
     pub async fn shutdown(self) -> Result<()> {
         self.node.shutdown().await
     }
@@ -529,6 +650,11 @@ impl Service {
     async fn status(&self) -> Result<Status> {
         let node_id = hex::encode(self.node.id().as_bytes());
         let id = node_id.clone();
+        let spool_last = self
+            .spool_last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         with_engine(&self.engine, move |e| {
             let devices = e.devices();
             let name = devices
@@ -542,6 +668,8 @@ impl Service {
                 paired: e.is_paired(),
                 devices: devices.len(),
                 items: e.feed(now_ms(), None, RESOLVE_WINDOW, 0)?.len(),
+                spool: e.spool_url().map(|u| u.as_str().to_owned()),
+                spool_last,
             })
         })
         .await
@@ -780,6 +908,10 @@ mod tests {
             Request::Join {
                 ticket: "scrip://pair/x".into(),
             },
+            Request::SetSpool {
+                url: Some("https://spool.example".into()),
+            },
+            Request::SetSpool { url: None },
             Request::AddFile {
                 name: "photo.jpg".into(),
             },

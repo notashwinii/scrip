@@ -3604,8 +3604,10 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 name = "scrip-cli"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "clap",
  "scrip-core",
+ "scrip-spool-server",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3617,17 +3619,23 @@ dependencies = [
 name = "scrip-core"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "blake3",
  "bytes",
+ "ed25519-dalek",
  "futures-util",
  "hex",
  "iroh",
  "iroh-blobs",
  "loro",
  "proptest",
+ "reqwest",
  "rusqlite",
  "rustix",
+ "rustls",
+ "rustls-platform-verifier",
  "scrip-proto",
+ "scrip-spool-server",
  "serde",
  "serde_json",
  "subtle",

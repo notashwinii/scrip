@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use scrip_core::files::format_size;
 use scrip_core::model::MAX_INLINE_TEXT;
-use scrip_core::service::SyncOutcome;
+use scrip_core::service::{SpoolOutcome, SyncOutcome};
 use scrip_core::{Item, ItemKind};
 
 /// Data directory: `$SCRIP_DATA_DIR`, else `$XDG_DATA_HOME/scrip`, else
@@ -201,6 +201,24 @@ pub fn sync_line(outcome: &SyncOutcome) -> String {
     }
 }
 
+/// One line describing a spool round, e.g. `spool: sent 1, applied 2`.
+pub fn spool_line(outcome: &SpoolOutcome) -> String {
+    let mut line = format!("spool: sent {}, applied {}", outcome.sent, outcome.applied);
+    if outcome.rejected > 0 {
+        line.push_str(&format!(", refused {}", outcome.rejected));
+    }
+    if outcome.pending > 0 {
+        line.push_str(&format!(
+            ", {} waiting for earlier changes",
+            outcome.pending
+        ));
+    }
+    if let Some(e) = &outcome.error {
+        line.push_str(&format!(" ({})", terminal_safe(e, false)));
+    }
+    line
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +379,25 @@ mod tests {
             ..ok
         };
         assert_eq!(sync_line(&down), "abababab: not reached (peer unreachable)");
+    }
+
+    #[test]
+    fn spool_lines_summarize_the_round() {
+        let ok = SpoolOutcome {
+            url: "https://spool.example".into(),
+            sent: 1,
+            applied: 2,
+            ..SpoolOutcome::default()
+        };
+        assert_eq!(spool_line(&ok), "spool: sent 1, applied 2");
+        let bad = SpoolOutcome {
+            rejected: 1,
+            pending: 3,
+            error: Some("push: mailbox full\u{1b}[2J".into()),
+            ..ok
+        };
+        let line = spool_line(&bad);
+        assert!(line.starts_with("spool: sent 1, applied 2, refused 1, 3 waiting"));
+        assert!(!line.contains('\u{1b}'));
     }
 }

@@ -1,4 +1,5 @@
-//! The replicated mesh state: one `LoroDoc` holding the scratchpad text and item metadata.
+//! The replicated mesh state: one `LoroDoc` holding the scratchpad text, item metadata, the
+//! member list, and mesh-wide settings (the Blind Spool URL).
 //!
 //! Every item is its own nested `LoroMap`, so concurrent edits to different fields (pin on one
 //! device, burn on another) merge field-by-field. Item content is deliberately absent (see
@@ -23,6 +24,14 @@ const SCRATCHPAD: &str = "scratchpad";
 const ITEMS: &str = "items";
 const BURNED: &str = "burned";
 const DEVICES: &str = "devices";
+/// Error text of an import that needs operations this device has not seen yet (callers that
+/// can retry later, like the spool client, recognise it).
+pub(crate) const MISSING_HISTORY: &str = "update depends on history this device lacks";
+/// Mesh-wide settings (plain values; last writer wins).
+const SETTINGS: &str = "settings";
+const SPOOL_URL: &str = "spool_url";
+/// Longest setting value kept (a spool URL is far shorter).
+pub const MAX_SETTING_LEN: usize = 2048;
 /// Longest device name in bytes (the same bound pairing frames enforce).
 pub const MAX_DEVICE_NAME: usize = scrip_proto::frames::MAX_DEVICE_NAME;
 /// Ops examined per step when scanning an import for burns.
@@ -113,6 +122,24 @@ impl ScripDoc {
         self.doc.export(ExportMode::updates(&vv)).map_err(crdt)
     }
 
+    /// How many operations this document's own peer has made (in this session's peer id).
+    pub fn own_op_count(&self) -> i32 {
+        self.doc
+            .oplog_vv()
+            .get(&self.doc.peer_id())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Whether this document holds operations the holder of `vv` lacks (an empty slice means
+    /// "nothing yet"). A corrupt vector counts as lacking everything.
+    pub fn has_changes_since(&self, vv: &[u8]) -> bool {
+        if vv.is_empty() {
+            return !self.doc.oplog_vv().is_empty();
+        }
+        VersionVector::decode(vv).map_or(true, |theirs| !theirs.includes_vv(&self.doc.oplog_vv()))
+    }
+
     /// Imports remote updates and also returns every id that any imported op inserted into the
     /// root `burned` map, even if a later op in the same batch deleted it again. Reading only
     /// the merged end state would let a peer hide an honest burn behind its own un-burn.
@@ -124,9 +151,7 @@ impl ScripDoc {
         // rolls the document back). These are correctness guards; memory per import is bounded
         // only by the sync size limit and the trusted-member model (compaction is v0.2).
         if status.pending.is_some() {
-            return Err(CoreError::Invalid(
-                "update depends on history this device lacks".into(),
-            ));
+            return Err(CoreError::Invalid(MISSING_HISTORY.into()));
         }
         if self.doc.is_shallow() {
             return Err(CoreError::Invalid(
@@ -395,9 +420,10 @@ impl ScripDoc {
         ids
     }
 
-    /// A canonical digest of the document's visible state (scratchpad, items, burns, devices),
-    /// independent of internal ordering. Two devices that have exchanged every operation must
-    /// agree on it; a mismatch means some operation was forged (op ids are not authenticated).
+    /// A canonical digest of the document's visible state (scratchpad, items, burns, devices,
+    /// settings), independent of internal ordering. Two devices that have exchanged every
+    /// operation must agree on it; a mismatch means some operation was forged (op ids are not
+    /// authenticated).
     pub fn state_digest(&self) -> [u8; 32] {
         fn field(h: &mut blake3::Hasher, v: Option<LoroValue>) {
             let text = match v {
@@ -453,6 +479,11 @@ impl ScripDoc {
             h.update(device.node_id.as_bytes());
             h.update(device.name.as_bytes());
         }
+        // Absent settings add nothing, so digests of meshes that never set one are unchanged.
+        if let Some(value) = value(&self.doc.get_map(SETTINGS), SPOOL_URL) {
+            h.update(b"setting:spool_url");
+            field(&mut h, Some(value));
+        }
         *h.finalize().as_bytes()
     }
 
@@ -490,6 +521,24 @@ impl ScripDoc {
         }
         self.set_scratchpad(&text[..cut])?;
         Ok(true)
+    }
+
+    // ---- settings ----------------------------------------------------------------------
+
+    /// The mesh's Blind Spool URL as stored (untrusted: the engine validates it before use).
+    pub fn spool_url(&self) -> Option<String> {
+        string(&self.doc.get_map(SETTINGS), SPOOL_URL).filter(|u| u.len() <= MAX_SETTING_LEN)
+    }
+
+    /// Sets (or with `None`, clears) the mesh's spool URL for every device.
+    pub fn set_spool_url(&self, url: Option<&str>) -> Result<()> {
+        let settings = self.doc.get_map(SETTINGS);
+        match url {
+            Some(url) => settings.insert(SPOOL_URL, url).map_err(crdt)?,
+            None => settings.delete(SPOOL_URL).map_err(crdt)?,
+        }
+        self.doc.commit();
+        Ok(())
     }
 
     fn is_burned(&self, id: &str) -> bool {

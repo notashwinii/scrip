@@ -16,7 +16,7 @@ use crate::model::{
     ContentRecord, DEFAULT_TTL_MS, Item, ItemContent, ItemKind, ItemStatus, MAX_CLOCK_SKEW_MS,
 };
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 /// Longest search string accepted; longer queries are truncated.
 pub const MAX_QUERY_LEN: usize = 256;
 
@@ -27,6 +27,22 @@ CREATE TABLE item_pins (
     kind           TEXT NOT NULL CHECK (kind IN ('text', 'link', 'file')),
     content_commit TEXT NOT NULL,
     created_at_ms  INTEGER NOT NULL
+) STRICT;
+";
+
+/// v3 → v4: Blind Spool bookkeeping.
+const MIGRATION_4: &str = "
+-- Spool envelopes this device has processed or uploaded, kept until a replay would be stale.
+CREATE TABLE spool_seen (
+    envelope_id TEXT PRIMARY KEY CHECK (length(envelope_id) = 64),
+    until_secs  INTEGER NOT NULL
+) STRICT;
+
+-- What this device has already uploaded to its current spool target.
+CREATE TABLE spool_sent (
+    item_id TEXT NOT NULL,
+    what    TEXT NOT NULL CHECK (what IN ('burn', 'content', 'blob')),
+    PRIMARY KEY (item_id, what)
 ) STRICT;
 ";
 
@@ -143,11 +159,15 @@ impl Db {
             let tx = conn.unchecked_transaction()?;
             tx.execute_batch(MIGRATION_1)?;
             tx.execute_batch(MIGRATION_3)?;
+            tx.execute_batch(MIGRATION_4)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
-        } else if version == 2 {
+        } else if version < SCHEMA_VERSION {
             let tx = conn.unchecked_transaction()?;
-            tx.execute_batch(MIGRATION_3)?;
+            if version == 2 {
+                tx.execute_batch(MIGRATION_3)?;
+            }
+            tx.execute_batch(MIGRATION_4)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -167,6 +187,108 @@ impl Db {
             "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             params![key, value],
         )?;
+        Ok(())
+    }
+
+    // ---- spool bookkeeping -------------------------------------------------------------
+
+    /// Envelope ids recorded as processed (or uploaded by this device) and not yet stale.
+    pub fn spool_seen(&self, now_secs: i64) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT envelope_id FROM spool_seen WHERE until_secs >= ?1")?;
+        let rows = stmt.query_map([now_secs], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    /// Forgets processed envelopes whose replays would now be rejected as stale anyway.
+    pub fn spool_prune_seen(&self, now_secs: i64) -> Result<usize> {
+        Ok(self
+            .conn
+            .execute("DELETE FROM spool_seen WHERE until_secs < ?1", [now_secs])?)
+    }
+
+    /// Item ids already uploaded to the current spool target as `what`.
+    pub fn spool_sent(&self, what: &str) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT item_id FROM spool_sent WHERE what = ?1")?;
+        let rows = stmt.query_map([what], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    /// Records, in one transaction, processed or uploaded envelopes, uploaded parts, and
+    /// outbox `meta` values.
+    pub fn spool_record(
+        &mut self,
+        seen: &[(String, i64)],
+        sent: &[(String, &str)],
+        meta: &[(&str, &[u8])],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (id, until) in seen {
+            tx.execute(
+                "INSERT INTO spool_seen (envelope_id, until_secs) VALUES (?1, ?2)
+                 ON CONFLICT (envelope_id) DO UPDATE SET until_secs = max(until_secs, excluded.until_secs)",
+                params![id, until],
+            )?;
+        }
+        for (item_id, what) in sent {
+            tx.execute(
+                "INSERT OR IGNORE INTO spool_sent (item_id, what) VALUES (?1, ?2)",
+                params![item_id, what],
+            )?;
+        }
+        for (key, value) in meta {
+            tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Starts the outbox afresh (a new spool target): forgets what was uploaded and the given
+    /// `meta` keys, and sets `target_key` to `target`.
+    pub fn spool_reset(&mut self, target_key: &str, target: &[u8], keys: &[&str]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM spool_sent", [])?;
+        for key in keys {
+            tx.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        }
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![target_key, target],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Drops upload records of items that are gone from the document and were never burned.
+    pub fn spool_prune_sent(&self, keep: &HashSet<String>) -> Result<usize> {
+        let ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT DISTINCT item_id FROM spool_sent")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut removed = 0;
+        for id in ids.iter().filter(|id| !keep.contains(*id)) {
+            removed += self
+                .conn
+                .execute("DELETE FROM spool_sent WHERE item_id = ?1", [id])?;
+        }
+        Ok(removed)
+    }
+
+    /// Forgets every processed envelope (tests replay envelopes with this).
+    #[doc(hidden)]
+    pub fn spool_forget_seen_for_test(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM spool_seen", [])?;
         Ok(())
     }
 
@@ -683,20 +805,73 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v2_databases_to_v3() -> Result<()> {
+    fn migrates_v2_and_v3_databases_to_the_current_schema() -> Result<()> {
+        for (from, drop) in [
+            (
+                2,
+                "DROP TABLE item_pins; DROP TABLE spool_seen; DROP TABLE spool_sent;",
+            ),
+            (3, "DROP TABLE spool_seen; DROP TABLE spool_sent;"),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("scrip.sqlite");
+            {
+                let db = Db::open(&path)?;
+                db.conn.execute_batch(drop)?;
+                db.conn.pragma_update(None, "user_version", from)?;
+            }
+            let db = Db::open(&path)?;
+            let version: i64 = db
+                .conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))?;
+            assert_eq!(version, SCHEMA_VERSION);
+            assert!(db.item_pins()?.is_empty());
+            assert!(db.spool_seen(0)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn processed_envelopes_persist_until_stale_then_prune() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("scrip.sqlite");
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
         {
-            let db = Db::open(&path)?;
-            db.conn.execute_batch("DROP TABLE item_pins;")?;
-            db.conn.pragma_update(None, "user_version", 2)?;
+            let mut db = Db::open(&path)?;
+            db.spool_record(&[(a.clone(), 100), (b.clone(), 200)], &[], &[])?;
+            // Re-recording never shortens how long an id is remembered.
+            db.spool_record(&[(b.clone(), 150)], &[], &[])?;
         }
         let db = Db::open(&path)?;
-        let version: i64 = db
-            .conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))?;
-        assert_eq!(version, SCHEMA_VERSION);
-        assert!(db.item_pins()?.is_empty());
+        assert_eq!(db.spool_seen(100)?, HashSet::from([a.clone(), b.clone()]));
+        assert_eq!(db.spool_seen(101)?, HashSet::from([b.clone()]));
+        assert_eq!(db.spool_prune_seen(101)?, 1);
+        assert_eq!(db.spool_seen(0)?, HashSet::from([b.clone()]));
+        assert_eq!(db.spool_prune_seen(201)?, 1);
+        assert!(db.spool_seen(0)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn upload_records_reset_with_the_target_and_prune_gone_items() -> Result<()> {
+        let mut db = Db::open_in_memory()?;
+        db.spool_record(
+            &[],
+            &[
+                ("x".into(), "content"),
+                ("x".into(), "blob"),
+                ("y".into(), "burn"),
+            ],
+            &[("spool_vv", b"vv".as_slice())],
+        )?;
+        assert_eq!(db.spool_sent("content")?, HashSet::from(["x".to_owned()]));
+        assert_eq!(db.spool_sent("burn")?, HashSet::from(["y".to_owned()]));
+        assert_eq!(db.spool_prune_sent(&HashSet::from(["y".to_owned()]))?, 2);
+        assert!(db.spool_sent("content")?.is_empty());
+        db.spool_reset("spool_target", b"t2", &["spool_vv"])?;
+        assert!(db.spool_sent("burn")?.is_empty());
+        assert_eq!(db.meta_get("spool_vv")?, None);
+        assert_eq!(db.meta_get("spool_target")?, Some(b"t2".to_vec()));
         Ok(())
     }
 }

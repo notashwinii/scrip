@@ -11,7 +11,7 @@ their data in a local database.
 | --- | --- |
 | `scrip` CLI and `scripd` daemon (Linux) | Usable |
 | Peer-to-peer sync engine | Usable |
-| Blind spool relay server (`scrip-spool-server`) | Runs; not yet used by the clients |
+| Blind spool (`scrip-spool-server`) and offline delivery through it | Usable |
 | Desktop app, Android, iOS, browser guest | Not built yet |
 | Files and images (`scrip drop`, `scrip grab`) | Usable (up to 1 GiB per file) |
 
@@ -90,9 +90,11 @@ To add a third device, run `scrip invite` on any device that is already paired.
 | `scrip pin REF` / `scrip unpin REF` | Pinned clips never expire. Others expire after 7 days. |
 | `scrip pad` | Print the shared scratchpad. |
 | `scrip pad TEXT…` | Replace the scratchpad. `scrip pad -` reads it from standard input. |
-| `scrip sync` | Sync with every other device now. Syncing also happens automatically. |
+| `scrip sync` | Sync with every other device now, and with the mesh's spool if it has one. Syncing also happens automatically. |
+| `scrip spool` | Show the mesh's spool and how its last round went. |
+| `scrip spool set URL` / `scrip spool off` | Use a spool for offline delivery, or stop using one. The setting applies to every device in the mesh. |
 | `scrip devices` | List the devices in your mesh. |
-| `scrip status` | Show this device's name, id and pairing state. |
+| `scrip status` | Show this device's name, id, pairing state and spool. |
 | `scrip invite` | Invite another device, as described above. |
 | `scrip join INVITE` | Join another device's mesh. |
 
@@ -142,6 +144,62 @@ forget each other's addresses when `scripd` restarts: if both restart, they cann
 other again until you pair them anew. It is mainly for testing.
 
 Set `RUST_LOG=scripd=debug` to see each background sync in the daemon's output.
+
+## Deliver to devices that are offline (spool)
+
+Without help, two devices exchange clips only while both are online. A spool closes that gap:
+a device that cannot reach another one drops what it has not seen into an encrypted mailbox
+on the spool, and the other device picks it up when it wakes, even if the first device is
+gone by then. The spool keeps each drop for 48 hours and can never read it.
+
+1. Run `scrip-spool-server` on a machine both devices can reach (a small VPS is enough), behind
+   a TLS reverse proxy such as Caddy or nginx:
+
+   ```sh
+   cargo install --locked --path crates/scrip-spool-server
+   SCRIP_SPOOL_AUDIENCE=spool.example.com \
+   SCRIP_SPOOL_ADDR=127.0.0.1:8787 \
+   SCRIP_SPOOL_DIR=/var/lib/scrip-spool \
+   scrip-spool-server
+   ```
+
+   `SCRIP_SPOOL_AUDIENCE` must be exactly the host name in the URL devices use. Point the proxy's
+   `https://spool.example.com` at `127.0.0.1:8787`, and give it per-IP rate limits and
+   header, idle and send timeouts.
+
+   | Variable | Default | Meaning |
+   | --- | --- | --- |
+   | `SCRIP_SPOOL_AUDIENCE` | (required) | The spool's public host name |
+   | `SCRIP_SPOOL_ADDR` | `127.0.0.1:8787` | Listen address |
+   | `SCRIP_SPOOL_DIR` | `./spool-data` | Where envelopes are stored |
+   | `SCRIP_SPOOL_MAILBOX_MIB` / `SCRIP_SPOOL_MAILBOX_ENTRIES` | `200` / `1000` | Per-mesh limits |
+   | `SCRIP_SPOOL_TOTAL_MIB` / `SCRIP_SPOOL_TOTAL_ENTRIES` | `10240` / `200000` | Whole-spool limits |
+   | `SCRIP_SPOOL_POW_BITS` | `20` | Proof of work for a mesh's first upload (rises as the spool fills) |
+   | `SCRIP_SPOOL_UPLOAD_SLOTS` / `SCRIP_SPOOL_DOWNLOAD_SLOTS` | `32` / `256` | Concurrent transfers |
+
+2. On any paired device, set the spool for the whole mesh:
+
+   ```sh
+   scrip spool set https://spool.example.com
+   scrip sync
+   ```
+
+   The other devices learn the setting at their next sync. Only `https` URLs are accepted,
+   except for `localhost` and loopback addresses.
+
+Each `scripd` then checks the spool when it starts, on every background sync, and on
+`scrip sync`. After a sync round that missed some device, it uploads what that device may lack:
+changes since its last upload, burns, clip content, and files up to 1 MiB. Larger files still
+travel only directly between devices. When every device was reached directly, nothing is
+uploaded.
+
+What the spool learns: your mesh's mailbox id (derived from the mesh secret, not reversible),
+when and from which IP address devices upload and download, and the padded size of each drop.
+Each drop is encrypted with a key derived from the mesh secret and signed by the device that
+made it; devices apply drops only from devices in the mesh. Drops are deleted only when they
+expire, so a clip burned within 48 hours of being dropped stays on the spool, encrypted, until
+then. A device that stays offline for more than 48 hours still needs to meet another device
+directly to catch up on what it missed.
 
 ## Run scripd on login
 
@@ -194,8 +252,13 @@ journalctl --user -u scripd -f    # follow its log
   download a file, and only while the file is still in the feed of the device serving it. Names
   from other devices are cleaned before use, so a file is always saved inside the directory you
   chose, under a plain name.
+- **Spool.** See [Deliver to devices that are offline](#deliver-to-devices-that-are-offline-spool).
+  Drops are sealed with XChaCha20-Poly1305 under a key derived from the mesh secret, and each
+  one is signed with the sending device's own key, so someone who learned the mesh secret but
+  is not a listed device cannot inject anything.
 - **Burn.** Burning a clip deletes its content on every device and keeps it from coming back.
-  For a file, that includes its bytes (removed from disk within seconds).
+  For a file, that includes its bytes (removed from disk within seconds). Encrypted copies on a
+  spool expire within 48 hours.
 - **Local data.** The data directory is private to your user (0700, database files 0600), and
   only one `scripd` may use it at a time. The `scrip` ↔ `scripd` socket is 0600 and accepts
   connections only from your own user.
@@ -208,7 +271,11 @@ journalctl --user -u scripd -f    # follow its log
   only join a mesh while it is empty. To start this device over, stop `scripd`, move its data
   directory aside, then start it again. Moving the directory aside deletes nothing.
 - **A device shows `not reached` in `scrip sync`** It is offline, or `scripd` is not running
-  there. Its clips arrive automatically once it is back.
+  there. Its clips arrive automatically once it is back (through the spool, if the mesh has one).
+- **`spool: … refused the signature`** The spool's `SCRIP_SPOOL_AUDIENCE` must be the exact
+  host name in the spool URL, and the device's clock must be within two minutes of the spool's.
+- **`spool: … mailbox full`** The mesh has 200 MiB or 1000 drops waiting. Devices retry after a
+  pause; drops expire after 48 hours.
 - **`another scrip service is already using this data directory`** A `scripd` is already
   running for this directory. Use that one, or point the new one at a different `--data-dir`.
 
@@ -224,7 +291,7 @@ pnpm hooks:install     # commit-message and pre-push hooks
 | --- | --- |
 | `crates/scrip-proto` | Wire frames, keys, invites, envelopes |
 | `crates/scrip-core` | Engine: storage, CRDT, mesh networking, the local service |
-| `crates/scrip-spool-server` | Blind spool: stores sealed envelopes for offline delivery |
+| `crates/scrip-spool-server` | Blind spool: stores sealed envelopes for offline delivery (the client is in `scrip-core`) |
 | `apps/cli` | `scrip` and `scripd` |
 | `apps/app`, `apps/guest-web`, `packages/ui` | Desktop app, browser guest, shared UI (scaffolds) |
 

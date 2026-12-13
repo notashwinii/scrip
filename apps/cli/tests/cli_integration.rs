@@ -59,6 +59,76 @@ fn daemon(name: &str) -> Result<Daemon, Box<dyn std::error::Error>> {
     Ok(d)
 }
 
+impl Daemon {
+    /// Stops the daemon, leaving its data in place.
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.socket);
+    }
+
+    /// Starts the daemon again on the same data (a device waking up).
+    fn restart(&mut self, name: &str) -> TestResult {
+        self.stop();
+        self.child = spawn_scripd(&self.data, &self.socket, name)?;
+        let start = Instant::now();
+        while !self.socket.exists() {
+            if start.elapsed() > Duration::from_secs(30) {
+                return Err("scripd did not restart".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(())
+    }
+}
+
+/// A Blind Spool on loopback, served by its own runtime for as long as the value lives.
+struct SpoolServer {
+    url: String,
+    _runtime: tokio::runtime::Runtime,
+    _dir: tempfile::TempDir,
+}
+
+fn spool_server() -> Result<SpoolServer, Box<dyn std::error::Error>> {
+    use std::sync::Arc;
+
+    use scrip_spool_server::http::UploadTracker;
+    use scrip_spool_server::{AppState, Store, StoreLimits, router, system_clock};
+
+    let dir = tempfile::tempdir()?;
+    let runtime = tokio::runtime::Runtime::new()?;
+    let path = dir.path().to_owned();
+    let url = runtime.block_on(async move {
+        let clock = system_clock();
+        let limits = StoreLimits {
+            max_mailbox_bytes: 64 * 1024 * 1024,
+            max_mailbox_entries: 100,
+            max_total_bytes: 256 * 1024 * 1024,
+            max_total_entries: 1000,
+        };
+        let store = Arc::new(Store::open(&path, limits, clock()).await?);
+        let app = router(AppState {
+            store,
+            pow_difficulty: 8,
+            clock,
+            audience: "127.0.0.1".into(),
+            upload_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            uploads_per_mailbox: UploadTracker::default(),
+            download_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            downloads_per_mailbox: UploadTracker::default(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        Ok::<_, Box<dyn std::error::Error>>(url)
+    })?;
+    Ok(SpoolServer {
+        url,
+        _runtime: runtime,
+        _dir: dir,
+    })
+}
+
 fn scrip_cmd(d: &Daemon, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_scrip"));
     cmd.arg("--socket").arg(&d.socket).args(args);
@@ -438,5 +508,50 @@ fn binary_and_long_stdin_become_files() -> TestResult {
     assert!(String::from_utf8(added.stdout)?.contains("clip.bin (3 B)"));
     // Newer files never hide the newest text clip from `paste`.
     assert_eq!(scrip(&d, &["paste"])?, "short note");
+    Ok(())
+}
+
+/// Gate 1 through the real binaries: the laptop drops a clip while the phone is off and then
+/// goes away itself; the phone wakes up later and finds the clip in the spool.
+#[test]
+fn a_clip_reaches_a_sleeping_device_through_the_spool() -> TestResult {
+    let spool = spool_server()?;
+    let mut laptop = daemon("laptop")?;
+    let mut phone = daemon("phone")?;
+    let (invite, join) = pair(&laptop, &phone, "y\n")?;
+    assert!(invite.status.success() && join.status.success());
+
+    assert!(scrip(&laptop, &["spool"])?.contains("no spool"));
+    assert!(scrip(&laptop, &["spool", "set", "http://example.com"]).is_err());
+    scrip(&laptop, &["spool", "set", &spool.url])?;
+    // Both devices are up: the setting reaches the phone directly and nothing is uploaded.
+    let synced = scrip(&laptop, &["sync"])?;
+    assert!(synced.contains("phone: synced"), "{synced}");
+    assert!(synced.contains("spool: sent 0"), "{synced}");
+    assert!(scrip(&phone, &["spool"])?.contains(&spool.url));
+    assert!(scrip(&phone, &["status"])?.contains(&spool.url));
+
+    phone.stop();
+    scrip(&laptop, &["add", "written while the phone slept"])?;
+    let synced = scrip(&laptop, &["sync"])?;
+    assert!(synced.contains("phone: not reached"), "{synced}");
+    assert!(synced.contains("spool: sent 1"), "{synced}");
+    assert!(scrip(&laptop, &["status"])?.contains("last round: spool: sent 1"));
+    laptop.stop();
+
+    // The phone wakes with the laptop gone; its first round drains the spool.
+    phone.restart("phone")?;
+    let start = Instant::now();
+    loop {
+        let list = scrip_json(&phone, &["list"])?;
+        if texts(&list).contains(&"written while the phone slept".to_owned()) {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(60) {
+            return Err(format!("the clip never arrived: {list}").into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(scrip(&phone, &["paste"])?, "written while the phone slept");
     Ok(())
 }

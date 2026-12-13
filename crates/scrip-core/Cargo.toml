@@ -9,6 +9,9 @@ workspace = true
 
 [dependencies]
 loro.workspace = true
+reqwest = { workspace = true, features = ["rustls-no-provider"] }
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
 rusqlite.workspace = true
 scrip-proto = { path = "../scrip-proto" }
 blake3.workspace = true
@@ -28,7 +31,10 @@ zeroize.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+ed25519-dalek.workspace = true
 proptest.workspace = true
+scrip-spool-server = { path = "../scrip-spool-server" }
 tempfile.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -1,0 +1,416 @@
+//! Asynchronous delivery through a real Blind Spool (in process, on loopback): devices that are
+//! never online together still converge, and only members' envelopes are applied.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use scrip_core::blobs::BlobStore;
+use scrip_core::net::{MeshNode, NetConfig, SharedEngine, approve_all, with_engine};
+use scrip_core::spool::{PutOutcome, Spool, SpoolUrl};
+use scrip_core::{CoreError, Engine, Item, ItemStatus, NewItem, Result, now_ms};
+use scrip_proto::envelope::seal;
+use scrip_proto::spool_payload::{SpoolBody, sign_payload};
+use scrip_spool_server::http::UploadTracker;
+use scrip_spool_server::{AppState, Store, StoreLimits, router, system_clock};
+use tokio::sync::Semaphore;
+
+/// The spool's audience is its URL's host.
+const AUDIENCE: &str = "127.0.0.1";
+const POW_BITS: u32 = 8;
+
+fn err<E: std::fmt::Display>(e: E) -> CoreError {
+    CoreError::Invalid(e.to_string())
+}
+
+/// Starts a spool on loopback; returns its URL. The store lives in `dir`.
+async fn spool_server(dir: &Path) -> Result<String> {
+    let limits = StoreLimits {
+        max_mailbox_bytes: 200 * 1024 * 1024,
+        max_mailbox_entries: 1000,
+        max_total_bytes: 1024 * 1024 * 1024,
+        max_total_entries: 10_000,
+    };
+    let clock = system_clock();
+    let store = Arc::new(Store::open(dir, limits, clock()).await.map_err(err)?);
+    let app = router(AppState {
+        store,
+        pow_difficulty: POW_BITS,
+        clock,
+        audience: AUDIENCE.into(),
+        upload_slots: Arc::new(Semaphore::new(4)),
+        uploads_per_mailbox: UploadTracker::default(),
+        download_slots: Arc::new(Semaphore::new(8)),
+        downloads_per_mailbox: UploadTracker::default(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    Ok(url)
+}
+
+struct Peer {
+    node: MeshNode,
+    engine: SharedEngine,
+}
+
+/// Starts (or restarts) a device on the data directory `dir`.
+async fn start(dir: &Path, name: &str) -> Result<Peer> {
+    let engine: SharedEngine = Arc::new(Mutex::new(Engine::open(dir, name)?));
+    let config = NetConfig {
+        device_name: name.to_owned(),
+        offline: true,
+        approve_joiner: approve_all(),
+        bind: "127.0.0.1:0".parse().map_err(err)?,
+    };
+    let blobs = BlobStore::open_with(&dir.join("blobs"), Duration::from_millis(200)).await?;
+    let node = MeshNode::spawn(engine.clone(), blobs, config).await?;
+    Ok(Peer { node, engine })
+}
+
+/// Shuts a device down completely, releasing its data directory.
+async fn stop(peer: Peer) -> Result<()> {
+    let Peer { node, engine } = peer;
+    node.shutdown().await?;
+    for _ in 0..100 {
+        if Arc::strong_count(&engine) == 1 {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Err(CoreError::Invalid(
+        "engine still in use after shutdown".into(),
+    ))
+}
+
+async fn add(p: &Peer, new: NewItem) -> Result<Item> {
+    with_engine(&p.engine, move |e| e.add(new, now_ms())).await
+}
+
+async fn spool_of(p: &Peer) -> Result<Spool> {
+    let url = with_engine(&p.engine, |e| Ok(e.spool_url()))
+        .await?
+        .ok_or_else(|| CoreError::Invalid("no spool URL".into()))?;
+    Spool::new(url)
+}
+
+/// Items as a person sees them: id, kind, status and content (local times aside).
+async fn feed(p: &Peer) -> Result<Vec<(String, String, Option<String>)>> {
+    let items = with_engine(&p.engine, |e| e.feed(now_ms(), None, 100, 0)).await?;
+    Ok(items
+        .into_iter()
+        .map(|i| {
+            (
+                i.id,
+                i.kind.as_str().to_owned(),
+                i.content.and_then(|c| serde_json::to_string(&c).ok()),
+            )
+        })
+        .collect())
+}
+
+async fn digest(p: &Peer) -> Result<[u8; 32]> {
+    with_engine(&p.engine, |e| Ok(e.state_digest())).await
+}
+
+/// Two devices paired on loopback with the spool set mesh-wide (by the inviter, learned by the
+/// joiner through their first sync).
+async fn paired(
+    root: &Path,
+    url: &str,
+    before_pairing: Option<NewItem>,
+) -> Result<(Peer, Peer, Option<Item>)> {
+    let a = start(&root.join("a"), "laptop").await?;
+    let b = start(&root.join("b"), "phone").await?;
+    let url = url.to_owned();
+    with_engine(&a.engine, move |e| e.set_spool_url(Some(&url))).await?;
+    let early = match before_pairing {
+        Some(new) => Some(add(&a, new).await?),
+        None => None,
+    };
+    b.node.join(&a.node.invite().await?, &approve_all()).await?;
+    let learned = with_engine(&b.engine, |e| Ok(e.spool_url())).await?;
+    let expected = with_engine(&a.engine, |e| Ok(e.spool_url())).await?;
+    assert_eq!(learned, expected, "the spool URL is a mesh-wide setting");
+    Ok((a, b, early))
+}
+
+/// Gate 1: A drops items while B sleeps, then exits; B boots later with A gone, drains the
+/// spool, and ends with exactly A's state (items, content, file bytes, burns, scratchpad).
+#[tokio::test(flavor = "multi_thread")]
+async fn sleep_mode_handoff_through_the_spool() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let url = spool_server(&root.path().join("spool")).await?;
+    let (a, b, doomed) = paired(
+        root.path(),
+        &url,
+        Some(NewItem::Text {
+            text: "burn after reading".into(),
+        }),
+    )
+    .await?;
+    let doomed = doomed.ok_or_else(|| CoreError::Invalid("no item".into()))?;
+    let doomed_id = doomed.id.clone();
+    let id = doomed_id.clone();
+    assert!(
+        with_engine(&b.engine, move |e| e.item(&id))
+            .await?
+            .content
+            .is_some()
+    );
+    stop(b).await?;
+
+    // B is asleep: A adds a note, a link and a small file, edits the pad, burns the old item.
+    let note = add(
+        &a,
+        NewItem::Text {
+            text: "hello while you slept".into(),
+        },
+    )
+    .await?;
+    let link = add(
+        &a,
+        NewItem::Link {
+            url: "https://example.com/article?utm_source=feed&id=7".into(),
+            title: None,
+        },
+    )
+    .await?;
+    let bytes = Bytes::from(vec![42u8; 300 * 1024]);
+    let file = a
+        .node
+        .add_file(
+            "photo.jpg",
+            futures_util::stream::once(async move { Ok(bytes) }),
+        )
+        .await?;
+    with_engine(&a.engine, |e| e.set_scratchpad("pad written offline")).await?;
+    let id = doomed_id.clone();
+    with_engine(&a.engine, move |e| e.burn(&id)).await?;
+
+    let spool = spool_of(&a).await?;
+    let pushed = spool.push(&a.engine, a.node.blobs()).await?;
+    assert!(pushed.envelopes >= 1);
+    assert!(
+        pushed.pow,
+        "first contact with the mailbox needs proof of work"
+    );
+    assert_eq!(pushed.blobs, 1);
+    assert!(pushed.burns >= 1);
+    assert!(!pushed.remaining);
+    // Nothing new: the next push uploads nothing.
+    assert_eq!(spool.push(&a.engine, a.node.blobs()).await?.envelopes, 0);
+
+    let a_digest = digest(&a).await?;
+    let a_feed = feed(&a).await?;
+    stop(a).await?;
+
+    // B wakes up with A gone for good.
+    let b = start(&root.path().join("b"), "phone").await?;
+    let spool = spool_of(&b).await?;
+    let drained = spool.drain(&b.engine, b.node.blobs()).await?;
+    assert!(drained.applied >= 1, "{drained:?}");
+    assert_eq!(drained.rejected + drained.not_member + drained.pending, 0);
+    assert!(drained.crdt_changed);
+    assert_eq!(drained.content_received, 3);
+    assert_eq!(drained.blobs_received, 1);
+
+    assert_eq!(digest(&b).await?, a_digest);
+    assert_eq!(feed(&b).await?, a_feed);
+    assert_eq!(
+        with_engine(&b.engine, |e| Ok(e.scratchpad())).await?,
+        "pad written offline"
+    );
+    for id in [&note.id, &link.id, &file.id] {
+        let id = id.clone();
+        assert!(
+            with_engine(&b.engine, move |e| e.item(&id))
+                .await?
+                .content
+                .is_some()
+        );
+    }
+    let id = doomed_id.clone();
+    let burned = with_engine(&b.engine, move |e| e.item(&id)).await?;
+    assert_eq!(burned.status, ItemStatus::Burned);
+    assert_eq!(burned.content, None);
+    // The small file's bytes came through the spool too.
+    let blob = file
+        .content
+        .and_then(|c| c.blob)
+        .ok_or_else(|| CoreError::Invalid("no blob".into()))?;
+    assert!(b.node.blobs().has(&blob).await?);
+    assert_eq!(
+        b.node.blobs().read_to_vec(&blob).await?,
+        vec![42u8; 300 * 1024]
+    );
+
+    // What arrived from the spool is not echoed back to it.
+    let pending = spool.pending(&b.engine).await?;
+    assert!(pending.content.is_empty() && pending.burned.is_empty());
+
+    // Draining again downloads nothing: processed envelopes are remembered.
+    let again = spool.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!(again.fetched, 0);
+    assert_eq!(again.listed, drained.listed);
+
+    // A replay (forgotten bookkeeping, same envelopes) is applied idempotently.
+    with_engine(&b.engine, |e| e.spool_forget_processed_for_test()).await?;
+    let replay = spool.drain(&b.engine, b.node.blobs()).await?;
+    assert!(replay.applied >= 1);
+    assert!(!replay.crdt_changed);
+    assert_eq!(replay.content_received + replay.burns_received, 0);
+    assert_eq!(replay.blobs_received, 0);
+    assert_eq!(digest(&b).await?, a_digest);
+    assert_eq!(feed(&b).await?, a_feed);
+    stop(b).await?;
+    Ok(())
+}
+
+/// Someone holding the mesh secret but not listed as a member (an ex-member, a stolen secret)
+/// can seal and upload envelopes, but members refuse them before applying anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn envelopes_signed_by_non_members_are_refused() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let url = spool_server(&root.path().join("spool")).await?;
+    let (a, b, _) = paired(root.path(), &url, None).await?;
+
+    // The intruder has its own identity and some data, and has stolen the mesh secret.
+    let mut intruder = Engine::in_memory("intruder")?;
+    let planted = intruder.add(
+        NewItem::Text {
+            text: "planted".into(),
+        },
+        now_ms(),
+    )?;
+    let updates = intruder.updates_since(&[])?;
+    let intruder_key = ed25519_dalek::SigningKey::from_bytes(&intruder.node_secret()?);
+    let keys = Spool::keys(&a.engine).await?;
+    let body = SpoolBody {
+        updates,
+        ..SpoolBody::default()
+    };
+    let created = u64::try_from(now_ms() / 1000).map_err(err)?;
+    let payload = sign_payload(
+        &intruder_key,
+        &keys.mailbox_id,
+        keys.epoch,
+        created,
+        &body.encode()?,
+    )?;
+    let sealed = seal(&keys.envelope_key, &keys.mailbox_id, &payload)?;
+    let spool = Spool::new(SpoolUrl::parse(&url)?)?;
+    assert!(matches!(
+        spool.http().put(&keys, Bytes::from(sealed)).await?,
+        PutOutcome::Stored { .. }
+    ));
+
+    let drained = spool.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!(drained.not_member, 1, "{drained:?}");
+    assert_eq!(drained.applied, 0);
+    assert!(!drained.crdt_changed);
+    let id = planted.id.clone();
+    assert!(with_engine(&b.engine, move |e| e.item(&id)).await.is_err());
+    // It stays refused (and is not even downloaded again) while membership is unchanged.
+    let again = spool.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!((again.fetched, again.not_member), (0, 1));
+
+    // A member's envelope in the same mailbox is applied as usual.
+    let note = add(
+        &a,
+        NewItem::Text {
+            text: "from a member".into(),
+        },
+    )
+    .await?;
+    spool.push(&a.engine, a.node.blobs()).await?;
+    let drained = spool.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!(drained.applied, 1, "{drained:?}");
+    let id = note.id.clone();
+    assert!(
+        with_engine(&b.engine, move |e| e.item(&id))
+            .await?
+            .content
+            .is_some()
+    );
+    // A device's own envelopes are skipped without downloading.
+    let own = spool.drain(&a.engine, a.node.blobs()).await?;
+    assert_eq!(own.applied, 0);
+    stop(a).await?;
+    stop(b).await?;
+    Ok(())
+}
+
+/// Garbage and envelopes sealed for another epoch are refused and remembered, never applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_envelopes_are_refused_once() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let url = spool_server(&root.path().join("spool")).await?;
+    let (a, b, _) = paired(root.path(), &url, None).await?;
+    let keys = Spool::keys(&a.engine).await?;
+    let mesh = with_engine(&a.engine, |e| e.mesh_secret()).await?;
+    let next = mesh.spool_keys(keys.epoch + 1);
+    // Sealed with the next epoch's key but posted to this epoch's mailbox.
+    let wrong_epoch = seal(&next.envelope_key, &keys.mailbox_id, b"not for this epoch")?;
+    let spool = Spool::new(SpoolUrl::parse(&url)?)?;
+    spool.http().put(&keys, Bytes::from(wrong_epoch)).await?;
+    let drained = spool.drain(&b.engine, b.node.blobs()).await?;
+    assert_eq!((drained.rejected, drained.applied), (1, 0), "{drained:?}");
+    assert_eq!(spool.drain(&b.engine, b.node.blobs()).await?.fetched, 0);
+    stop(a).await?;
+    stop(b).await?;
+    Ok(())
+}
+
+/// The outbox holds exactly what was not uploaded to the current target, survives restarts, and
+/// starts over for a new spool.
+#[test]
+fn the_outbox_tracks_uploads_per_target() -> Result<()> {
+    use scrip_core::engine::Uploaded;
+
+    let dir = tempfile::tempdir()?;
+    let (t1, t2) = ("https://one.example epoch=0", "https://two.example epoch=0");
+    let mut e = Engine::open(dir.path(), "laptop")?;
+    assert!(e.spool_outbox(t1, now_ms(), true)?.is_empty());
+    let a = e.add(NewItem::Text { text: "a".into() }, now_ms())?;
+    let b = e.add(NewItem::Text { text: "b".into() }, now_ms())?;
+    e.burn(&b.id)?;
+    let out = e.spool_outbox(t1, now_ms(), true)?;
+    assert!(!out.updates.is_empty() && out.refresh);
+    assert_eq!(out.burned, std::slice::from_ref(&b.id));
+    assert_eq!(
+        out.content.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        [&a.id]
+    );
+    e.spool_mark_uploaded(
+        t1,
+        &Uploaded {
+            vv: Some(out.vv.clone()),
+            refresh: true,
+            burned: out.burned.clone(),
+            content: vec![a.id.clone()],
+            ..Uploaded::default()
+        },
+        now_ms(),
+    )?;
+    drop(e);
+
+    let mut e = Engine::open(dir.path(), "laptop")?;
+    assert!(e.spool_outbox(t1, now_ms(), true)?.is_empty());
+    // A new change is a delta (the full refresh was just done) with only the new item.
+    let c = e.add(NewItem::Text { text: "c".into() }, now_ms())?;
+    let out = e.spool_outbox(t1, now_ms(), true)?;
+    assert!(!out.refresh && !out.updates.is_empty());
+    assert_eq!(
+        out.content.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        [&c.id]
+    );
+    assert!(out.burned.is_empty());
+    // A different spool starts from scratch.
+    let fresh = e.spool_outbox(t2, now_ms(), true)?;
+    assert!(fresh.refresh);
+    assert_eq!(fresh.burned, [b.id]);
+    assert_eq!(fresh.content.len(), 2);
+    Ok(())
+}

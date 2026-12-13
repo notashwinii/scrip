@@ -26,7 +26,7 @@ struct Args {
     /// Local address to listen on for other devices.
     #[arg(long, default_value = "0.0.0.0:0")]
     bind: SocketAddr,
-    /// Seconds between background syncs with the other devices.
+    /// Seconds between background syncs with the other devices and the mesh's spool.
     #[arg(long, default_value_t = 60)]
     sync_interval: u64,
     /// Direct connections only: no relays and no address lookup (local network and tests).
@@ -112,13 +112,17 @@ async fn run(args: Args) -> Result<()> {
     }
 }
 
-/// Syncs with every device on a timer, and soon after each local change.
+/// Syncs with every device (and drains and pushes the mesh's spool) at start, on a timer, and
+/// soon after each local change.
 async fn sync_loop(service: Arc<Service>, interval: Duration) {
     let changed = service.changed();
+    let mut first = true;
     loop {
-        tokio::select! {
-            () = tokio::time::sleep(interval) => {}
-            () = changed.notified() => tokio::time::sleep(DEBOUNCE).await,
+        if !std::mem::take(&mut first) {
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {}
+                () = changed.notified() => tokio::time::sleep(DEBOUNCE).await,
+            }
         }
         // Expired content and the bytes of burned or expired files go, paired or not.
         if let Err(e) = service.maintain().await {
@@ -127,10 +131,16 @@ async fn sync_loop(service: Arc<Service>, interval: Duration) {
         if !service.is_paired().await.unwrap_or(false) {
             continue;
         }
-        match service.sync_now().await {
-            Ok(results) => {
+        match service.sync_round().await {
+            Ok((results, spool)) => {
                 for outcome in &results {
                     tracing::debug!("{}", scrip_cli::sync_line(outcome));
+                }
+                if let Some(spool) = &spool {
+                    match &spool.error {
+                        Some(_) => tracing::warn!("{}", scrip_cli::spool_line(spool)),
+                        None => tracing::debug!("{}", scrip_cli::spool_line(spool)),
+                    }
                 }
             }
             Err(e) => tracing::warn!(error = %e, "background sync failed"),

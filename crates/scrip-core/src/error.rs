@@ -18,6 +18,8 @@ pub enum CoreError {
     Invalid(String),
     #[error(transparent)]
     Proto(#[from] scrip_proto::ProtoError),
+    #[error("spool: {0}")]
+    Spool(String),
     #[error("network error: {0}")]
     Net(String),
     #[error("blob store error: {0}")]

@@ -35,6 +35,25 @@ pub const BLOB_DIR: &str = "blobs";
 const NODE_SECRET_KEY: &str = "node_secret";
 const MESH_SECRET_KEY: &str = "mesh_secret";
 const PAIRED_KEY: &str = "paired";
+/// Spool outbox state (see [`Engine::spool_outbox`]).
+const SPOOL_TARGET_KEY: &str = "spool_target";
+const SPOOL_VV_KEY: &str = "spool_vv";
+const SPOOL_FULL_AT_KEY: &str = "spool_full_at";
+/// Upload records kept in `spool_sent`.
+const SENT_BURN: &str = "burn";
+const SENT_CONTENT: &str = "content";
+const SENT_BLOB: &str = "blob";
+/// The mesh's current spool key epoch. Every member uses the same one; rotating it (with a new
+/// mesh secret, on revocation) is future work, so it is fixed for now.
+pub const SPOOL_EPOCH: u64 = 0;
+/// A device re-uploads its whole CRDT state at most this often (with its next change), so a
+/// member whose earlier envelopes expired can still catch up from the spool alone.
+pub const SPOOL_FULL_REFRESH_SECS: i64 = 24 * 60 * 60;
+/// Full refreshes larger than this are skipped (deltas only; P2P sync covers the rest).
+pub const SPOOL_FULL_REFRESH_MAX: usize = 8 * 1024 * 1024;
+/// Files up to this size travel through the spool with their content records; larger ones are
+/// fetched peer to peer only.
+pub const SPOOL_MAX_BLOB: u64 = 1024 * 1024;
 /// Content of an expired, unpinned item is kept this long so a late pin can still save it
 /// (an offline Pin always beats auto-expiry), then destroyed by [`Engine::collect_garbage`].
 pub const GC_GRACE_MS: i64 = 72 * 60 * 60 * 1000;
@@ -54,6 +73,48 @@ pub struct FileBlob {
     /// When the item leaves the feed (`i64::MAX` while pinned). Its bytes are served only
     /// before this, and kept for [`GC_GRACE_MS`] after it.
     pub visible_until: i64,
+}
+
+/// What this device has not yet uploaded to its spool target.
+#[derive(Clone, Debug, Default)]
+pub struct Outbox {
+    /// CRDT updates since the last uploaded version (everything, on a full refresh).
+    pub updates: Vec<u8>,
+    /// The version `updates` brings a reader up to (recorded once uploaded).
+    pub vv: Vec<u8>,
+    /// A full refresh was due: record its time once uploaded.
+    pub refresh: bool,
+    /// Burned item ids not uploaded yet.
+    pub burned: Vec<String>,
+    /// Content records not uploaded yet (visible items only), newest first.
+    pub content: Vec<(String, ContentRecord)>,
+    /// Content records of small files (at most [`SPOOL_MAX_BLOB`]) whose bytes were not
+    /// uploaded yet, newest first.
+    pub files: Vec<(String, ContentRecord)>,
+}
+
+impl Outbox {
+    /// Whether nothing at all is pending (files count only if their bytes are found).
+    pub fn is_empty(&self) -> bool {
+        self.updates.is_empty()
+            && self.burned.is_empty()
+            && self.content.is_empty()
+            && self.files.is_empty()
+    }
+}
+
+/// Parts of an [`Outbox`] that reached the spool (or every member directly).
+#[derive(Clone, Debug, Default)]
+pub struct Uploaded {
+    /// Set when the CRDT updates were delivered: the version they covered.
+    pub vv: Option<Vec<u8>>,
+    /// The delivered updates were (or stood in for) a full refresh.
+    pub refresh: bool,
+    pub burned: Vec<String>,
+    pub content: Vec<String>,
+    pub blobs: Vec<String>,
+    /// This device's own envelope and how long to remember it, so draining skips it.
+    pub envelope: Option<(String, i64)>,
 }
 
 pub struct Engine {
@@ -602,6 +663,187 @@ impl Engine {
         self.doc.state_digest()
     }
 
+    // ---- Blind Spool -----------------------------------------------------------------
+
+    /// The mesh's spool URL, if one is set and valid (a malformed value from a peer is ignored).
+    pub fn spool_url(&self) -> Option<crate::spool::SpoolUrl> {
+        self.doc
+            .spool_url()
+            .and_then(|u| crate::spool::SpoolUrl::parse(&u).ok())
+    }
+
+    /// Sets (validated) or clears the spool URL for the whole mesh.
+    pub fn set_spool_url(&mut self, url: Option<&str>) -> Result<()> {
+        let parsed = url.map(crate::spool::SpoolUrl::parse).transpose()?;
+        self.doc
+            .set_spool_url(parsed.as_ref().map(crate::spool::SpoolUrl::as_str))?;
+        self.persist(now_ms(), false, &Changes::default())
+    }
+
+    /// Switches the outbox to `target` (spool URL and key epoch), forgetting what was uploaded
+    /// to any earlier one.
+    fn spool_target(&mut self, target: &str) -> Result<()> {
+        if self.db.meta_get(SPOOL_TARGET_KEY)?.as_deref() != Some(target.as_bytes()) {
+            self.db.spool_reset(
+                SPOOL_TARGET_KEY,
+                target.as_bytes(),
+                &[SPOOL_VV_KEY, SPOOL_FULL_AT_KEY],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Everything not yet uploaded to `target`: CRDT updates since the last uploaded version
+    /// (the whole state when a refresh is due and small enough), unsent burns, content records
+    /// of visible items, and small files' references.
+    ///
+    /// Without `allow_refresh` (a quick look at what is pending), updates are always a delta.
+    pub fn spool_outbox(
+        &mut self,
+        target: &str,
+        now_ms: i64,
+        allow_refresh: bool,
+    ) -> Result<Outbox> {
+        self.spool_target(target)?;
+        let mut out = Outbox {
+            vv: self.doc.version_vector(),
+            ..Outbox::default()
+        };
+        let sent_vv = self.db.meta_get(SPOOL_VV_KEY)?.unwrap_or_default();
+        if self.doc.has_changes_since(&sent_vv) {
+            let now_secs = now_ms / 1000;
+            let last_full = self
+                .db
+                .meta_get(SPOOL_FULL_AT_KEY)?
+                .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                .map(i64::from_be_bytes);
+            out.refresh = allow_refresh
+                && last_full.is_none_or(|t| now_secs.saturating_sub(t) >= SPOOL_FULL_REFRESH_SECS);
+            let full = if out.refresh {
+                Some(self.doc.updates_since(&[])?).filter(|u| u.len() <= SPOOL_FULL_REFRESH_MAX)
+            } else {
+                None
+            };
+            out.updates = match full {
+                Some(full) => full,
+                None => self.doc.updates_since(&sent_vv)?,
+            };
+        }
+        let sent_burns = self.db.spool_sent(SENT_BURN)?;
+        out.burned = self
+            .burned_ids()
+            .into_iter()
+            .filter(|id| !sent_burns.contains(id))
+            .collect();
+        let sent_content = self.db.spool_sent(SENT_CONTENT)?;
+        let sent_blobs = self.db.spool_sent(SENT_BLOB)?;
+        let wanted = self.live_items(now_ms, 0)?;
+        let mut held: Vec<String> = self
+            .db
+            .content_ids()?
+            .into_iter()
+            .filter(|id| wanted.contains_key(id))
+            .collect();
+        // UUIDv7 ids sort by creation time: newest first.
+        held.sort_by(|a, b| b.cmp(a));
+        for id in held {
+            let Some(meta) = wanted.get(&id) else {
+                continue;
+            };
+            let Some(rec) = self.db.content(&id)? else {
+                continue;
+            };
+            if !rec.opens(&id, &meta.content_commit) {
+                continue;
+            }
+            if rec
+                .content
+                .blob
+                .as_ref()
+                .is_some_and(|b| b.size <= SPOOL_MAX_BLOB)
+                && !sent_blobs.contains(&id)
+            {
+                out.files.push((id.clone(), rec.clone()));
+            }
+            if !sent_content.contains(&id) {
+                out.content.push((id, rec));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Records what reached the spool (or every member), in one transaction.
+    pub fn spool_mark_uploaded(&mut self, target: &str, up: &Uploaded, now_ms: i64) -> Result<()> {
+        self.spool_target(target)?;
+        let mut sent: Vec<(String, &str)> = Vec::new();
+        sent.extend(up.burned.iter().map(|id| (id.clone(), SENT_BURN)));
+        sent.extend(up.content.iter().map(|id| (id.clone(), SENT_CONTENT)));
+        sent.extend(up.blobs.iter().map(|id| (id.clone(), SENT_BLOB)));
+        let full_at = (now_ms / 1000).to_be_bytes();
+        let mut meta: Vec<(&str, &[u8])> = Vec::new();
+        if let Some(vv) = &up.vv {
+            meta.push((SPOOL_VV_KEY, vv));
+            if up.refresh {
+                meta.push((SPOOL_FULL_AT_KEY, &full_at));
+            }
+        }
+        let seen: Vec<(String, i64)> = up.envelope.iter().cloned().collect();
+        self.db.spool_record(&seen, &sent, &meta)
+    }
+
+    /// Whether every CRDT change here was already uploaded to `target`; if so, returns this
+    /// device's own operation count, to tell later whether applying something added local
+    /// operations (which would still need uploading).
+    pub fn spool_outbox_clean(&mut self, target: &str) -> Result<Option<i32>> {
+        self.spool_target(target)?;
+        let sent_vv = self.db.meta_get(SPOOL_VV_KEY)?.unwrap_or_default();
+        Ok((!self.doc.has_changes_since(&sent_vv)).then(|| self.doc.own_op_count()))
+    }
+
+    /// Records what arrived from the spool as already there, so it is not echoed back: the
+    /// burns and content records, and the whole current version when nothing was pending
+    /// before (`clean` from [`Engine::spool_outbox_clean`]) and applying added no local
+    /// operations (e.g. a trimmed scratchpad or a re-asserted membership entry).
+    pub fn spool_note_received(
+        &mut self,
+        target: &str,
+        clean: Option<i32>,
+        burned: &[String],
+        content: &[String],
+    ) -> Result<()> {
+        let unchanged = clean.is_some_and(|ops| ops == self.doc.own_op_count());
+        let up = Uploaded {
+            vv: unchanged.then(|| self.doc.version_vector()),
+            refresh: false,
+            burned: burned
+                .iter()
+                .filter(|id| self.burned.contains(*id))
+                .cloned()
+                .collect(),
+            content: content.to_vec(),
+            blobs: Vec::new(),
+            envelope: None,
+        };
+        self.spool_mark_uploaded(target, &up, now_ms())
+    }
+
+    /// Envelopes processed (or uploaded) here whose replays are not yet stale.
+    pub fn spool_seen(&self, now_secs: i64) -> Result<HashSet<String>> {
+        self.db.spool_seen(now_secs)
+    }
+
+    /// Remembers processed envelopes until `until_secs`; forgets those already stale.
+    pub fn spool_record_processed(&mut self, ids: &[(String, i64)], now_secs: i64) -> Result<()> {
+        self.db.spool_prune_seen(now_secs)?;
+        self.db.spool_record(ids, &[], &[])
+    }
+
+    /// Forgets every processed envelope, so the next drain re-applies them. Test-only.
+    #[doc(hidden)]
+    pub fn spool_forget_processed_for_test(&mut self) -> Result<()> {
+        self.db.spool_forget_seen_for_test()
+    }
+
     // ---- content sync ----------------------------------------------------------------
 
     /// Effective expiry: the CRDT expiry capped at `sort + TTL`, where
@@ -837,6 +1079,10 @@ impl Engine {
             .filter(|id| !self.burned.contains(id))
             .collect();
         self.db.prune_seen(&live)?;
+        // Upload records of items that left the document (burns stay recorded).
+        let mut keep = live;
+        keep.extend(self.burned.iter().cloned());
+        self.db.spool_prune_sent(&keep)?;
         let wanted = self.live_items(now_ms, 0)?;
         self.fetch_misses.retain(|id, _| wanted.contains_key(id));
         Ok(stale.len())

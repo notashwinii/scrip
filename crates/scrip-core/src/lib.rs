@@ -9,6 +9,7 @@ pub mod files;
 pub mod model;
 pub mod net;
 pub mod service;
+pub mod spool;
 pub mod url_clean;
 
 pub use engine::{Engine, now_ms, reset_data_dir};
