@@ -205,6 +205,21 @@ describe("ScripApp", () => {
     expect(await screen.findByDisplayValue("pad from the phone")).toBeInTheDocument();
   });
 
+  it("says nothing when the spool change is declined in the confirmation", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi({ seed: true });
+    vi.spyOn(api, "setSpool").mockRejectedValue(new ApiError("cancelled", "cancelled"));
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    await clips();
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = screen.getByRole("dialog", { name: "Settings" });
+    await user.type(within(dialog).getByLabelText("Spool URL"), "https://spool.example");
+    await user.click(within(dialog).getByRole("button", { name: "Save spool" }));
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("dialog", { name: "Settings" })).toBeInTheDocument();
+    expect((await api.status()).spoolUrl).toBeUndefined();
+  });
+
   it("sets the spool in settings and reports invalid URLs", async () => {
     const user = userEvent.setup();
     const api = createMockApi({ seed: true });

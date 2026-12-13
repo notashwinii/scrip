@@ -265,18 +265,20 @@ async fn set_spool(
     url: Option<String>,
 ) -> CommandResult<()> {
     // The spool receives every device's changes (encrypted), so changing it is confirmed
-    // outside the window.
-    let text = match url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-        Some(url) => format!(
-            "Send this mesh's changes for offline devices through this spool?\n\n    {url}\n\n\
-             This applies to every device in the mesh."
+    // outside the window, showing exactly the canonical URL that will be stored.
+    let choice = crate::commands::spool_choice(url.as_deref())?;
+    let text = match &choice {
+        Some(choice) => format!(
+            "Send this mesh's changes for offline devices through this spool?\n\n\
+             Host:\n    {}\n\nURL:\n    {}\n\nThis applies to every device in the mesh.",
+            choice.host, choice.url
         ),
         None => "Turn the spool off for every device in the mesh?".to_owned(),
     };
     if !ask_native(&app, "Change the spool", text, "Change spool", "Cancel").await {
         return Err(CommandError::cancelled());
     }
-    scrip.set_spool(url).await
+    scrip.set_spool(choice.map(|c| c.url)).await
 }
 
 /// Asks where to save file item `id` (suggesting its name) and saves it there. `None` when

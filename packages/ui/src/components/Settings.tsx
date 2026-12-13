@@ -39,7 +39,11 @@ export function SettingsDialog({ api, status, nowMs, onClose, onChanged }: Setti
       onChanged(next === null ? "Spool turned off for every device" : "Spool set for every device");
       onClose();
     } catch (e) {
-      setError(toApiError(e).message);
+      const error = toApiError(e);
+      // Declined in the confirmation: nothing changed, nothing to report.
+      if (error.kind !== "cancelled") {
+        setError(error.message);
+      }
     } finally {
       setBusy(false);
     }

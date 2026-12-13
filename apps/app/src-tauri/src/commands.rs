@@ -292,6 +292,49 @@ pub fn add_request(text: String) -> CommandResult<Request> {
     Ok(Request::Add { text })
 }
 
+/// A spool URL as it will be stored, ready to show for confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpoolChoice {
+    /// The canonical URL (host in punycode): exactly what is stored.
+    pub url: String,
+    /// The host alone, so the person can check it on a line of its own.
+    pub host: String,
+}
+
+/// Whether `c` could hide or reorder what a confirmation shows: control characters (which URL
+/// parsing silently drops), direction marks and overrides, and invisible format characters.
+fn is_deceptive(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// The spool URL the person typed, checked and made canonical before they are asked to
+/// confirm it; `None` (blank) turns the spool off. Input carrying control, direction or
+/// invisible characters is refused, so the confirmation always shows what will be stored.
+pub fn spool_choice(input: Option<&str>) -> CommandResult<Option<SpoolChoice>> {
+    let Some(input) = input.map(str::trim).filter(|u| !u.is_empty()) else {
+        return Ok(None);
+    };
+    if input.chars().any(is_deceptive) {
+        return Err(CommandError::failed(
+            "the spool URL contains hidden or control characters; type it again",
+        ));
+    }
+    let url = scrip_core::spool::SpoolUrl::parse(input)?;
+    Ok(Some(SpoolChoice {
+        url: url.as_str().to_owned(),
+        host: url.audience().to_owned(),
+    }))
+}
+
 /// A spool setting: blank means off.
 pub fn spool_request(url: Option<String>) -> Request {
     Request::SetSpool {
@@ -388,6 +431,48 @@ mod tests {
             "",
         ] {
             assert!(web_link(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn spool_urls_are_confirmed_in_canonical_form() -> CommandResult<()> {
+        assert_eq!(spool_choice(None)?, None);
+        assert_eq!(spool_choice(Some("   "))?, None);
+        let plain = spool_choice(Some(" https://Spool.Example.com/base/ "))?;
+        assert_eq!(
+            plain,
+            Some(SpoolChoice {
+                url: "https://spool.example.com/base".into(),
+                host: "spool.example.com".into(),
+            })
+        );
+        // A look-alike host is shown, and stored, as the punycode it really is.
+        let homoglyph = spool_choice(Some("https://sp\u{043e}ol.example.com"))?;
+        let homoglyph = homoglyph.ok_or_else(|| CommandError::failed("expected a URL"))?;
+        assert!(homoglyph.host.starts_with("xn--"), "{}", homoglyph.host);
+        assert!(homoglyph.url.is_ascii(), "{}", homoglyph.url);
+        assert!(homoglyph.url.contains(&homoglyph.host));
+        // Invalid URLs are still refused by the core rules.
+        assert!(spool_choice(Some("http://spool.example.com")).is_err());
+        assert!(spool_choice(Some("https://user:pw@spool.example.com")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn spool_urls_with_hidden_characters_are_refused() {
+        for sneaky in [
+            "https://spool.example.com\u{202E}moc.live",
+            "https://spool.\u{200B}example.com",
+            "https://spool.example.com\u{2066}",
+            "https://spool.exa\tmple.com",
+            "https://spool.exa\nmple.com",
+            "https://spool.example.com/\u{0}",
+            "https://spool.example.com/\u{1b}[2J",
+            "\u{FEFF}https://spool.example.com",
+            "https://spool.example.com\u{061C}",
+        ] {
+            let refused = spool_choice(Some(sneaky));
+            assert!(refused.is_err(), "{sneaky:?}");
         }
     }
 
