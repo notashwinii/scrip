@@ -82,17 +82,28 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
     }
   }, [api, lost]);
 
+  /** A refresh is running; ticks that come meanwhile are skipped, never queued. */
+  const refreshing = useRef(false);
+
   const refresh = useCallback(async () => {
+    if (refreshing.current) {
+      return;
+    }
+    refreshing.current = true;
     const epoch = padEpoch.current;
-    await Promise.all([
-      api.status().then(setStatus, lost),
-      loadFeed(),
-      api.pad().then((text) => {
-        if (epoch === padEpoch.current) {
-          setPad(text);
-        }
-      }, lost),
-    ]);
+    try {
+      await Promise.all([
+        api.status().then(setStatus, lost),
+        loadFeed(),
+        api.pad().then((text) => {
+          if (epoch === padEpoch.current) {
+            setPad(text);
+          }
+        }, lost),
+      ]);
+    } finally {
+      refreshing.current = false;
+    }
   }, [api, loadFeed, lost]);
 
   const connect = useCallback(async () => {
@@ -240,10 +251,10 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
   }
 
   const savePad = useCallback(
-    async (text: string) => {
+    async (text: string, base: string) => {
       padEpoch.current += 1;
       try {
-        await api.setPad(text);
+        await api.setPad(text, base);
       } catch (error) {
         lost(error);
         throw error;

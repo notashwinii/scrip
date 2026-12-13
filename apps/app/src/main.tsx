@@ -1,5 +1,5 @@
 import "@scrip/ui/styles.css";
-import { type ScripApi, ScripApp, createMockApi } from "@scrip/ui";
+import { ErrorBoundary, type ScripApi, ScripApp, createMockApi } from "@scrip/ui";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { createTauriApi } from "./tauriApi.js";
@@ -30,7 +30,9 @@ if (root !== null) {
       {api === null ? (
         <p className="p-6">Open Scrip from its app window; this page needs the app around it.</p>
       ) : (
-        <ScripApp api={api} />
+        <ErrorBoundary>
+          <ScripApp api={api} />
+        </ErrorBoundary>
       )}
     </StrictMode>,
   );

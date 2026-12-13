@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { type PairingCode, type ScripApi, toApiError } from "../api.js";
+import { type PairingCode, type ScripApi, newSessionId, toApiError } from "../api.js";
 import { Dialog } from "./Dialog.js";
 import { QrCode } from "./QrCode.js";
 
@@ -30,7 +30,8 @@ export interface PairingDialogProps {
 export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: PairingDialogProps) {
   const [step, setStep] = useState<Step>({ at: "choose" });
   const [ticketInput, setTicketInput] = useState("");
-  const running = useRef(false);
+  /** The running pairing session, if any. */
+  const session = useRef<string | null>(null);
   const live = useRef(true);
   const inputId = useId();
 
@@ -38,9 +39,10 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
     live.current = true;
     return () => {
       live.current = false;
-      if (running.current) {
-        running.current = false;
-        void api.cancelPairing();
+      const running = session.current;
+      if (running !== null) {
+        session.current = null;
+        void api.cancelPairing(running);
       }
     };
   }, [api]);
@@ -51,16 +53,41 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
     }
   }
 
-  const handlers = (role: "invite" | "join") => ({
-    onTicket: (ticket: string) => show({ at: "inviting", ticket }),
-    onConfirm: (code: PairingCode) => show({ at: "confirm", code, role }),
-  });
+  /** Starts a session; events from any older one are ignored. */
+  function start(role: "invite" | "join") {
+    const id = newSessionId();
+    session.current = id;
+    const handlers = {
+      onTicket: (ticket: string) => {
+        if (session.current === id) {
+          show({ at: "inviting", ticket });
+        }
+      },
+      onConfirm: (code: PairingCode) => {
+        if (session.current === id) {
+          show({ at: "confirm", code, role });
+        }
+      },
+    };
+    return { id, handlers };
+  }
+
+  function finish(id: string): boolean {
+    if (session.current !== id) {
+      return false;
+    }
+    session.current = null;
+    return true;
+  }
 
   async function invite() {
     show({ at: "inviting", ticket: null });
-    running.current = true;
+    const { id, handlers } = start("invite");
     try {
-      const { peerName } = await api.invite(handlers("invite"));
+      const { peerName } = await api.invite(id, handlers);
+      if (!finish(id)) {
+        return;
+      }
       show({
         at: "done",
         message: `${peerName || "The other device"} joined. It is syncing your clips now.`,
@@ -68,11 +95,9 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
       onPaired();
     } catch (error) {
       const e = toApiError(error);
-      if (e.kind !== "cancelled") {
+      if (finish(id) && e.kind !== "cancelled") {
         show({ at: "failed", message: e.message });
       }
-    } finally {
-      running.current = false;
     }
   }
 
@@ -83,9 +108,12 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
       return;
     }
     show({ at: "joining" });
-    running.current = true;
+    const { id, handlers } = start("join");
     try {
-      const { synced } = await api.join(ticket, handlers("join"));
+      const { synced } = await api.join(ticket, id, handlers);
+      if (!finish(id)) {
+        return;
+      }
       show({
         at: "done",
         message: synced
@@ -95,26 +123,35 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
       onPaired();
     } catch (error) {
       const e = toApiError(error);
-      if (e.kind !== "cancelled") {
+      if (finish(id) && e.kind !== "cancelled") {
         show({ at: "join-form", error: e.message });
       }
-    } finally {
-      running.current = false;
     }
   }
 
   function answer(approve: boolean) {
+    const running = session.current;
+    if (running === null) {
+      return;
+    }
     show({ at: "finishing" });
-    void api.answerPairing(approve);
+    void api.answerPairing(running, approve);
   }
 
   function close() {
-    if (running.current) {
-      running.current = false;
-      void api.cancelPairing();
+    const running = session.current;
+    if (running !== null) {
+      session.current = null;
+      void api.cancelPairing(running);
     }
     onClose();
   }
+
+  const cancelButton = (
+    <button type="button" className="btn btn-quiet ml-auto" onClick={close}>
+      Cancel
+    </button>
+  );
 
   const title =
     step.at === "confirm"
@@ -163,14 +200,17 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
       {step.at === "inviting" && (
         <div className="flex flex-col items-center gap-3">
           {step.ticket === null ? (
-            <p className="py-8 text-muted" aria-busy="true">
-              Creating an invite…
-            </p>
+            <>
+              <p className="py-8 text-muted" aria-busy="true">
+                Creating an invite…
+              </p>
+              <div className="flex w-full">{cancelButton}</div>
+            </>
           ) : (
             <>
               <p className="self-start text-muted">
                 On the other device, scan this code or paste the invite. It works once, for 10
-                minutes, while this window stays open.
+                minutes, while this dialog is open.
               </p>
               <QrCode text={step.ticket} label="Invite as a QR code" />
               <p className="w-full rounded-md bg-paper px-2.5 py-2 font-mono text-[11.5px] break-all select-all">
@@ -185,9 +225,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
                 >
                   Copy invite
                 </button>
-                <button type="button" className="btn btn-quiet ml-auto" onClick={close}>
-                  Cancel
-                </button>
+                {cancelButton}
               </div>
               <p className="self-start text-[12.5px] text-muted" aria-live="polite">
                 Waiting for a device to use it…
@@ -240,9 +278,12 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
       )}
 
       {step.at === "joining" && (
-        <p className="py-8 text-center text-muted" aria-busy="true">
-          Reaching the inviting device…
-        </p>
+        <div className="flex flex-col gap-3">
+          <p className="py-8 text-center text-muted" aria-busy="true">
+            Reaching the inviting device…
+          </p>
+          <div className="flex">{cancelButton}</div>
+        </div>
       )}
 
       {step.at === "confirm" && (
@@ -258,30 +299,45 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
           >
             {step.code.code}
           </p>
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              className="btn btn-primary"
-              data-autofocus
-              onClick={() => answer(true)}
-            >
-              {step.role === "join" ? "Codes match" : "Codes match, approve"}
-            </button>
-            <button type="button" className="btn ml-auto" onClick={() => answer(false)}>
-              They differ
-            </button>
-          </div>
-          <p className="text-[12.5px] text-muted">
-            A different code means someone else is using the invite. Choose “They differ” and nobody
-            is added.
-          </p>
+          {step.code.native === true ? (
+            <>
+              <p className="rounded-lg bg-accent-soft px-3 py-2 text-[13px]">
+                Answer in the system dialog Scrip opened. Choose “They differ” there if the codes
+                are not the same, and nobody is added.
+              </p>
+              <div className="flex">{cancelButton}</div>
+            </>
+          ) : (
+            <>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  data-autofocus
+                  onClick={() => answer(true)}
+                >
+                  {step.role === "join" ? "Codes match" : "Codes match, approve"}
+                </button>
+                <button type="button" className="btn ml-auto" onClick={() => answer(false)}>
+                  They differ
+                </button>
+              </div>
+              <p className="text-[12.5px] text-muted">
+                A different code means someone else is using the invite. Choose “They differ” and
+                nobody is added.
+              </p>
+            </>
+          )}
         </div>
       )}
 
       {step.at === "finishing" && (
-        <p className="py-8 text-center text-muted" aria-busy="true">
-          Finishing…
-        </p>
+        <div className="flex flex-col gap-3">
+          <p className="py-8 text-center text-muted" aria-busy="true">
+            Finishing…
+          </p>
+          <div className="flex">{cancelButton}</div>
+        </div>
       )}
 
       {step.at === "done" && (

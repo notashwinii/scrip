@@ -79,13 +79,18 @@ export interface PairingCode {
   readonly peerName: string;
   /** Six digits, e.g. `482-193`. */
   readonly code: string;
+  /**
+   * The person answers in a system dialog the app shows; the window only displays the code
+   * and must not offer its own approve button.
+   */
+  readonly native?: boolean;
 }
 
 /** What a running invite or join tells the person. */
 export interface PairingHandlers {
   /** The invite to show (as text and QR) until another device uses it. */
   readonly onTicket?: (ticket: string) => void;
-  /** Ask the person to compare `code`, then call `answerPairing`. */
+  /** Ask the person to compare `code`, then call `answerPairing` (unless `code.native`). */
   readonly onConfirm: (code: PairingCode) => void;
 }
 
@@ -103,7 +108,11 @@ export interface ScripApi {
   pin(id: string, pinned: boolean): Promise<void>;
   burn(id: string): Promise<void>;
   pad(): Promise<string>;
-  setPad(text: string): Promise<void>;
+  /**
+   * Replaces the scratchpad with `text`. With `base` (the text the edit started from), it fails
+   * with kind `conflict` and changes nothing if another device changed the scratchpad since.
+   */
+  setPad(text: string, base?: string): Promise<void>;
   sync(): Promise<SyncReport>;
   /** Sets the spool for every device; `null` turns it off. */
   setSpool(url: string | null): Promise<void>;
@@ -111,13 +120,25 @@ export interface ScripApi {
   saveFile?(id: string): Promise<string | null>;
   copyText(text: string): Promise<void>;
   openLink(url: string): Promise<void>;
-  invite(handlers: PairingHandlers): Promise<{ peerName: string }>;
-  join(ticket: string, handlers: PairingHandlers): Promise<{ synced: boolean }>;
-  answerPairing(approve: boolean): Promise<void>;
-  cancelPairing(): Promise<void>;
+  /**
+   * Pairing runs as a session the caller names (see {@link newSessionId}); answers and
+   * cancellations name it too, so a late click never reaches a newer pairing. A cancel may
+   * arrive before the invite or join call itself.
+   */
+  invite(session: string, handlers: PairingHandlers): Promise<{ peerName: string }>;
+  join(ticket: string, session: string, handlers: PairingHandlers): Promise<{ synced: boolean }>;
+  answerPairing(session: string, approve: boolean): Promise<void>;
+  cancelPairing(session: string): Promise<void>;
 }
 
-export type ApiErrorKind = "unreachable" | "cancelled" | "failed";
+/** A fresh pairing session id: 32 hex digits. */
+export function newSessionId(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export type ApiErrorKind = "unreachable" | "cancelled" | "conflict" | "failed";
 
 export class ApiError extends Error {
   readonly kind: ApiErrorKind;
@@ -130,7 +151,9 @@ export class ApiError extends Error {
 }
 
 function isKind(value: unknown): value is ApiErrorKind {
-  return value === "unreachable" || value === "cancelled" || value === "failed";
+  return (
+    value === "unreachable" || value === "cancelled" || value === "conflict" || value === "failed"
+  );
 }
 
 /** Normalises whatever an implementation threw (an `{kind, message}` object, an Error, text). */

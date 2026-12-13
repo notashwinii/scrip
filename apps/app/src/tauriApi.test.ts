@@ -38,15 +38,17 @@ describe("createTauriApi", () => {
     await api.burn("abcd");
     expect(invoke).toHaveBeenLastCalledWith("burn", { id: "abcd" });
     await api.setPad("notes");
-    expect(invoke).toHaveBeenLastCalledWith("set_pad", { text: "notes" });
+    expect(invoke).toHaveBeenLastCalledWith("set_pad", { text: "notes", base: null });
+    await api.setPad("notes 2", "notes");
+    expect(invoke).toHaveBeenLastCalledWith("set_pad", { text: "notes 2", base: "notes" });
     await api.setSpool(null);
     expect(invoke).toHaveBeenLastCalledWith("set_spool", { url: null });
     await api.saveFile?.("abcd");
     expect(invoke).toHaveBeenLastCalledWith("save_file", { id: "abcd" });
-    await api.answerPairing(false);
-    expect(invoke).toHaveBeenLastCalledWith("answer_pairing", { approve: false });
-    await api.cancelPairing();
-    expect(invoke).toHaveBeenLastCalledWith("cancel_pairing", undefined);
+    await api.answerPairing("s1", false);
+    expect(invoke).toHaveBeenLastCalledWith("answer_pairing", { session: "s1", approve: false });
+    await api.cancelPairing("s1");
+    expect(invoke).toHaveBeenLastCalledWith("cancel_pairing", { session: "s1" });
   });
 
   it("turns native errors into ApiErrors with their kind", async () => {
@@ -70,27 +72,49 @@ describe("createTauriApi", () => {
     const onTicket = vi.fn();
     const onConfirm = vi.fn();
     const api = createTauriApi();
-    const result = api.join("scrip://pair/x", { onTicket, onConfirm });
+    const result = api.join("scrip://pair/x", "s1", { onTicket, onConfirm });
     expect(invoke).toHaveBeenCalledWith("join", {
       ticket: "scrip://pair/x",
+      session: "s1",
       events: FakeChannel.last,
     });
+    // Nothing passes before the channel names its session.
+    FakeChannel.last?.onmessage({ type: "ticket", ticket: "too early" });
+    FakeChannel.last?.onmessage({ type: "started", session: "s1" });
     FakeChannel.last?.onmessage({ type: "ticket", ticket: "scrip://pair/y" });
     FakeChannel.last?.onmessage({
       type: "confirm",
       peerId: "ab",
       peerName: "phone",
       code: "123-456",
+      native: true,
     });
+    expect(onTicket).toHaveBeenCalledTimes(1);
     expect(onTicket).toHaveBeenCalledWith("scrip://pair/y");
-    expect(onConfirm).toHaveBeenCalledWith({ peerId: "ab", peerName: "phone", code: "123-456" });
+    expect(onConfirm).toHaveBeenCalledWith({
+      peerId: "ab",
+      peerName: "phone",
+      code: "123-456",
+      native: true,
+    });
     finish({ synced: true });
     await expect(result).resolves.toEqual({ synced: true });
   });
 
-  it("ignores a ticket when the flow shows none", () => {
+  it("ignores a ticket when the flow shows none, and another session's events", () => {
     const onConfirm = vi.fn();
-    dispatchPairing({ type: "ticket", ticket: "t" }, { onConfirm });
+    const state = { started: false };
+    dispatchPairing({ type: "started", session: "s1" }, "s1", { onConfirm }, state);
+    dispatchPairing({ type: "ticket", ticket: "t" }, "s1", { onConfirm }, state);
+    expect(onConfirm).not.toHaveBeenCalled();
+    const other = { started: false };
+    dispatchPairing({ type: "started", session: "s2" }, "s1", { onConfirm }, other);
+    dispatchPairing(
+      { type: "confirm", peerId: "a", peerName: "b", code: "c", native: false },
+      "s1",
+      { onConfirm },
+      other,
+    );
     expect(onConfirm).not.toHaveBeenCalled();
   });
 });

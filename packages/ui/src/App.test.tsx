@@ -134,6 +134,47 @@ describe("ScripApp", () => {
     expect(await screen.findByText("Scrip can’t reach scripd")).toBeInTheDocument();
   });
 
+  it("keeps scratchpad text typed as scripd went away and saves it after reconnecting", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi({ seed: true });
+    const setPad = vi.spyOn(api, "setPad");
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    const pad = await screen.findByDisplayValue(/groceries/);
+    api.setReachable(false);
+    await user.type(pad, " and bread");
+    await user.tab();
+    expect(await screen.findByText("Scrip can’t reach scripd")).toBeInTheDocument();
+    expect(screen.queryByLabelText(/scratchpad text/i)).toBeNull();
+
+    api.setReachable(true);
+    setPad.mockClear();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    const back = await screen.findByLabelText(/scratchpad text/i);
+    expect(back).toHaveValue(
+      "groceries: oat milk, lemons\nreturn library books before Fri and bread",
+    );
+    await waitFor(() =>
+      expect(setPad).toHaveBeenCalledWith(
+        "groceries: oat milk, lemons\nreturn library books before Fri and bread",
+        "groceries: oat milk, lemons\nreturn library books before Fri",
+      ),
+    );
+    expect(await api.pad()).toMatch(/and bread$/);
+  });
+
+  it("shows a conflict when another device changed the scratchpad first", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi({ seed: true });
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    const pad = await screen.findByDisplayValue(/groceries/);
+    api.remotePad("changed on the phone");
+    await user.type(pad, "!");
+    await user.tab();
+    expect(await screen.findByText(/another device changed the scratchpad/i)).toBeInTheDocument();
+    expect(await api.pad()).toBe("changed on the phone");
+    expect(pad).toHaveValue("groceries: oat milk, lemons\nreturn library books before Fri!");
+  });
+
   it("reports a failed action without leaving the feed", async () => {
     const user = userEvent.setup();
     const api = createMockApi({ seed: true });

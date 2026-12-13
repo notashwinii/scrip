@@ -16,11 +16,13 @@ export function Composer({ onAdd, onAddFiles }: ComposerProps) {
     if (text.trim() === "" || busy) {
       return;
     }
+    const sent = text;
     setBusy(true);
-    const added = await onAdd(text);
+    const added = await onAdd(sent);
     setBusy(false);
     if (added) {
-      setText("");
+      // Keep anything typed while the clip was being added.
+      setText((now) => (now === sent ? "" : now));
     }
   }
 

@@ -12,14 +12,36 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 
 /** What the native side sends while pairing (`PairingEvent` in src-tauri/src/view.rs). */
 export type PairingEvent =
+  | { readonly type: "started"; readonly session: string }
   | { readonly type: "ticket"; readonly ticket: string }
-  | ({ readonly type: "confirm" } & PairingCode);
+  | ({ readonly type: "confirm"; readonly native: boolean } & PairingCode);
 
-export function dispatchPairing(event: PairingEvent, handlers: PairingHandlers): void {
+/**
+ * Hands one native pairing event to the window's handlers. Nothing is passed on until the
+ * channel has named the expected session.
+ */
+export function dispatchPairing(
+  event: PairingEvent,
+  session: string,
+  handlers: PairingHandlers,
+  state: { started: boolean },
+): void {
+  if (event.type === "started") {
+    state.started = event.session === session;
+    return;
+  }
+  if (!state.started) {
+    return;
+  }
   if (event.type === "ticket") {
     handlers.onTicket?.(event.ticket);
   } else {
-    handlers.onConfirm({ peerId: event.peerId, peerName: event.peerName, code: event.code });
+    handlers.onConfirm({
+      peerId: event.peerId,
+      peerName: event.peerName,
+      code: event.code,
+      native: event.native,
+    });
   }
 }
 
@@ -31,9 +53,10 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
   }
 }
 
-function pairingChannel(handlers: PairingHandlers): Channel<PairingEvent> {
+function pairingChannel(session: string, handlers: PairingHandlers): Channel<PairingEvent> {
   const events = new Channel<PairingEvent>();
-  events.onmessage = (event) => dispatchPairing(event, handlers);
+  const state = { started: false };
+  events.onmessage = (event) => dispatchPairing(event, session, handlers, state);
   return events;
 }
 
@@ -49,19 +72,26 @@ export function createTauriApi(): ScripApi {
     pin: (id, pinned) => call<void>("pin", { id, pinned }),
     burn: (id) => call<void>("burn", { id }),
     pad: () => call<string>("pad"),
-    setPad: (text) => call<void>("set_pad", { text }),
+    setPad: (text, base) => call<void>("set_pad", { text, base: base ?? null }),
     sync: () => call<SyncReport>("sync"),
     setSpool: (url) => call<void>("set_spool", { url }),
     saveFile: (id) => call<string | null>("save_file", { id }),
     copyText: (text) => call<void>("copy_text", { text }),
     openLink: (url) => call<void>("open_link", { url }),
-    invite: (handlers) =>
-      call<{ peerName: string }>("invite", { events: pairingChannel(handlers) }),
-    join: (ticket, handlers) =>
-      call<{ synced: boolean }>("join", { ticket, events: pairingChannel(handlers) }),
-    answerPairing: async (approve) => {
-      await call<boolean>("answer_pairing", { approve });
+    invite: (session, handlers) =>
+      call<{ peerName: string }>("invite", {
+        session,
+        events: pairingChannel(session, handlers),
+      }),
+    join: (ticket, session, handlers) =>
+      call<{ synced: boolean }>("join", {
+        ticket,
+        session,
+        events: pairingChannel(session, handlers),
+      }),
+    answerPairing: async (session, approve) => {
+      await call<boolean>("answer_pairing", { session, approve });
     },
-    cancelPairing: () => call<void>("cancel_pairing"),
+    cancelPairing: (session) => call<void>("cancel_pairing", { session }),
   };
 }

@@ -12,22 +12,22 @@ function manualApi() {
   let fail: ((error: unknown) => void) | null = null;
   const api: ScripApi = {
     ...createMockApi(),
-    invite: vi.fn((h: PairingHandlers) => {
+    invite: vi.fn((_session: string, h: PairingHandlers) => {
       handlers = h;
       return new Promise<{ peerName: string }>((resolve, reject) => {
         finish = resolve as (value: unknown) => void;
         fail = reject;
       });
     }),
-    join: vi.fn((_ticket: string, h: PairingHandlers) => {
+    join: vi.fn((_ticket: string, _session: string, h: PairingHandlers) => {
       handlers = h;
       return new Promise<{ synced: boolean }>((resolve, reject) => {
         finish = resolve as (value: unknown) => void;
         fail = reject;
       });
     }),
-    answerPairing: vi.fn(async (_approve: boolean) => {}),
-    cancelPairing: vi.fn(async () => {}),
+    answerPairing: vi.fn(async (_session: string, _approve: boolean) => {}),
+    cancelPairing: vi.fn(async (_session: string) => {}),
   };
   return {
     api,
@@ -72,7 +72,10 @@ describe("PairingDialog", () => {
     const approve = screen.getByRole("button", { name: "Codes match, approve" });
     expect(approve).toHaveFocus();
     await user.click(approve);
-    expect(m.api.answerPairing).toHaveBeenCalledWith(true);
+    // The answer names the session the invite was started with.
+    const session = vi.mocked(m.api.invite).mock.calls[0]?.[0];
+    expect(session).toMatch(/^[0-9a-f]{32}$/);
+    expect(m.api.answerPairing).toHaveBeenCalledWith(session, true);
 
     m.finish({ peerName: "phone" });
     expect(await screen.findByText(/phone joined/)).toBeInTheDocument();
@@ -86,7 +89,7 @@ describe("PairingDialog", () => {
     await user.click(screen.getByRole("button", { name: "Show an invite" }));
     m.handlers().onConfirm({ peerId: "ab", peerName: "phone", code: "111-111" });
     await user.click(await screen.findByRole("button", { name: "They differ" }));
-    expect(m.api.answerPairing).toHaveBeenCalledWith(false);
+    expect(m.api.answerPairing).toHaveBeenCalledWith(expect.any(String), false);
     m.fail(new ApiError("failed", "pairing declined on this device"));
     expect(await screen.findByRole("alert")).toHaveTextContent("pairing declined on this device");
   });
@@ -97,8 +100,10 @@ describe("PairingDialog", () => {
     const props = renderDialog(m.api);
     await user.click(screen.getByRole("button", { name: "Show an invite" }));
     m.handlers().onTicket?.("scrip://pair/x");
-    await user.click(await screen.findByRole("button", { name: "Cancel" }));
-    expect(m.api.cancelPairing).toHaveBeenCalled();
+    await screen.findByText("scrip://pair/x");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    const session = vi.mocked(m.api.invite).mock.calls[0]?.[0];
+    expect(m.api.cancelPairing).toHaveBeenCalledWith(session);
     expect(props.onClose).toHaveBeenCalled();
   });
 
@@ -125,11 +130,15 @@ describe("PairingDialog", () => {
 
     await user.type(field, "  scrip://pair/zzz  ");
     await user.click(screen.getByRole("button", { name: "Join" }));
-    expect(m.api.join).toHaveBeenCalledWith("scrip://pair/zzz", expect.anything());
+    expect(m.api.join).toHaveBeenCalledWith(
+      "scrip://pair/zzz",
+      expect.stringMatching(/^[0-9a-f]{32}$/),
+      expect.anything(),
+    );
     m.handlers().onConfirm({ peerId: "cd", peerName: "", code: "615-027" });
     expect(await screen.findByText("615-027")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Codes match" }));
-    expect(m.api.answerPairing).toHaveBeenCalledWith(true);
+    expect(m.api.answerPairing).toHaveBeenCalledWith(expect.any(String), true);
     m.finish({ synced: false });
     expect(await screen.findByText(/first sync is still finishing/)).toBeInTheDocument();
     expect(props.onPaired).toHaveBeenCalled();
@@ -145,6 +154,49 @@ describe("PairingDialog", () => {
     m.fail({ kind: "failed", message: "this device has local items or notes" });
     expect(await screen.findByRole("alert")).toHaveTextContent("this device has local items");
     expect(screen.getByLabelText("Invite from the other device")).toHaveValue("scrip://pair/old");
+  });
+
+  it("offers Cancel on every waiting step", async () => {
+    const user = userEvent.setup();
+    const m = manualApi();
+    renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Show an invite" }));
+    expect(screen.getByText("Creating an invite…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    m.handlers().onConfirm({ peerId: "ab", peerName: "phone", code: "111-222" });
+    await user.click(await screen.findByRole("button", { name: "Codes match, approve" }));
+    expect(screen.getByText("Finishing…")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(m.api.cancelPairing).toHaveBeenCalled();
+  });
+
+  it("only shows the code when the system dialog asks for the answer", async () => {
+    const user = userEvent.setup();
+    const m = manualApi();
+    renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Show an invite" }));
+    m.handlers().onConfirm({ peerId: "ab", peerName: "phone", code: "333-444", native: true });
+    expect(await screen.findByText("333-444")).toBeInTheDocument();
+    expect(screen.getByText(/answer in the system dialog/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /codes match/i })).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    expect(m.api.answerPairing).not.toHaveBeenCalled();
+  });
+
+  it("ignores events and results of a pairing that was abandoned", async () => {
+    const user = userEvent.setup();
+    const m = manualApi();
+    renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Show an invite" }));
+    const first = m.handlers();
+    // The first invite fails; the person starts again.
+    m.fail(new ApiError("failed", "the invite expired"));
+    await user.click(await screen.findByRole("button", { name: "Try again" }));
+    expect(m.api.invite).toHaveBeenCalledTimes(2);
+    // A late event from the first session changes nothing.
+    first.onConfirm({ peerId: "zz", peerName: "stranger", code: "999-999" });
+    expect(screen.queryByText("999-999")).toBeNull();
+    expect(screen.getByText("Creating an invite…")).toBeInTheDocument();
   });
 
   it("only offers to invite on a device that is already paired", () => {

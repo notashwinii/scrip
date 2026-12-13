@@ -17,8 +17,11 @@ export function sortFeed<T extends Sortable>(items: readonly T[]): T[] {
   });
 }
 
-/** A compact age: `now`, `5m`, `3h`, `2d`. */
+/** A compact age: `now`, `5m`, `3h`, `2d` (an unusable value shows as `?`). */
 export function age(ms: number): string {
+  if (!Number.isFinite(ms)) {
+    return "?";
+  }
   const secs = Math.floor(Math.max(0, ms) / 1000);
   if (secs < 60) {
     return "now";
@@ -51,8 +54,22 @@ export function formatSize(bytes: number): string {
   return `${value.toFixed(1)} ${unit}`;
 }
 
+/** Largest distance from the epoch a JavaScript date can hold. */
+const MAX_DATE_MS = 8.64e15;
+
+/** `ms` as an ISO timestamp, or `undefined` for a value no date can hold (never throws). */
+export function isoTime(ms: number): string | undefined {
+  if (!Number.isFinite(ms) || Math.abs(ms) > MAX_DATE_MS) {
+    return undefined;
+  }
+  return new Date(ms).toISOString();
+}
+
 /** How long until `expiresAtMs`, for an unpinned item: `expires in 3d`. */
 export function expiresIn(expiresAtMs: number, nowMs: number): string {
+  if (!Number.isFinite(expiresAtMs) || !Number.isFinite(nowMs)) {
+    return "";
+  }
   const left = expiresAtMs - nowMs;
   return left <= 0 ? "expiring" : `expires in ${age(left)}`;
 }

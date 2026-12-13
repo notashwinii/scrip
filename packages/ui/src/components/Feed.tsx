@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { Item } from "../api.js";
-import { age, expiresIn, formatSize } from "../format.js";
+import { age, expiresIn, formatSize, isoTime } from "../format.js";
 
 export interface ItemActions {
   readonly onCopy: (text: string, what: string) => void;
@@ -84,9 +84,7 @@ export function ItemCard({ item, nowMs, busy, ...actions }: ItemCardProps) {
         <span aria-hidden="true">·</span>
         <span className="min-w-0 truncate">
           {item.author === "" ? "" : `${item.author} · `}
-          <time dateTime={new Date(item.createdAtMs).toISOString()}>
-            {age(nowMs - item.createdAtMs)}
-          </time>
+          <time dateTime={isoTime(item.createdAtMs)}>{age(nowMs - item.createdAtMs)}</time>
         </span>
         <span className="ml-auto shrink-0">
           {item.pinned ? (

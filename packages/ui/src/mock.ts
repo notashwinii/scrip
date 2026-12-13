@@ -76,8 +76,9 @@ export function createMockApi(options: MockOptions = {}): MockApi {
   let spoolUrl: string | undefined;
   let paired = false;
   const devices: Device[] = [{ nodeId: "a1".repeat(32), name: "arch-laptop", thisDevice: true }];
-  let pairing: { resolve: (approve: boolean) => void } | null = null;
-  let cancelPairing: (() => void) | null = null;
+  /** The running pairing session (as the app's native side tracks it). */
+  let pairing: { session: string; resolve: (approve: boolean) => void } | null = null;
+  let cancelPairing: { session: string; run: () => void } | null = null;
   const calls: string[] = [];
 
   if (options.seed === true) {
@@ -253,8 +254,11 @@ export function createMockApi(options: MockOptions = {}): MockApi {
         items = items.filter((i) => i !== item);
       }),
     pad: () => call("pad", () => pad),
-    setPad: (text) =>
+    setPad: (text, base) =>
       call("setPad", () => {
+        if (base !== undefined && base !== pad) {
+          throw new ApiError("conflict", "the scratchpad changed on another device");
+        }
         pad = text;
       }),
     sync: () =>
@@ -277,14 +281,17 @@ export function createMockApi(options: MockOptions = {}): MockApi {
       }),
     copyText: (text) => call("copyText", () => void text),
     openLink: (url) => call("openLink", () => void url),
-    invite: (handlers: PairingHandlers) =>
+    invite: (session: string, handlers: PairingHandlers) =>
       call("invite", () => undefined).then(
         () =>
           new Promise<{ peerName: string }>((resolve, reject) => {
             const timers: ReturnType<typeof setTimeout>[] = [];
-            cancelPairing = () => {
-              for (const t of timers) clearTimeout(t);
-              reject(new ApiError("cancelled", "cancelled"));
+            cancelPairing = {
+              session,
+              run: () => {
+                for (const t of timers) clearTimeout(t);
+                reject(new ApiError("cancelled", "cancelled"));
+              },
             };
             timers.push(
               setTimeout(
@@ -298,6 +305,7 @@ export function createMockApi(options: MockOptions = {}): MockApi {
             timers.push(
               setTimeout(() => {
                 pairing = {
+                  session,
                   resolve: (approve) => {
                     if (approve) {
                       paired = true;
@@ -317,7 +325,7 @@ export function createMockApi(options: MockOptions = {}): MockApi {
             );
           }),
       ),
-    join: (ticket, handlers) =>
+    join: (ticket, session, handlers) =>
       call("join", () => {
         if (!ticket.startsWith("scrip://pair/")) {
           throw new ApiError("failed", "this is not a Scrip invite");
@@ -325,8 +333,12 @@ export function createMockApi(options: MockOptions = {}): MockApi {
       }).then(
         () =>
           new Promise<{ synced: boolean }>((resolve, reject) => {
-            cancelPairing = () => reject(new ApiError("cancelled", "cancelled"));
+            cancelPairing = {
+              session,
+              run: () => reject(new ApiError("cancelled", "cancelled")),
+            };
             pairing = {
+              session,
               resolve: (approve) => {
                 if (approve) {
                   paired = true;
@@ -339,16 +351,22 @@ export function createMockApi(options: MockOptions = {}): MockApi {
             handlers.onConfirm({ peerId: "d4".repeat(32), peerName: "desk", code: "615-027" });
           }),
       ),
-    answerPairing: (approve) =>
+    answerPairing: (session, approve) =>
       call("answerPairing", () => {
         const open = pairing;
+        if (open?.session !== session) {
+          return;
+        }
         pairing = null;
-        open?.resolve(approve);
+        open.resolve(approve);
       }),
-    cancelPairing: () =>
+    cancelPairing: (session) =>
       call("cancelPairing", () => {
+        if (cancelPairing?.session !== session) {
+          return;
+        }
         pairing = null;
-        cancelPairing?.();
+        cancelPairing.run();
         cancelPairing = null;
       }),
   };
