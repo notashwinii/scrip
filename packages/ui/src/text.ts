@@ -67,8 +67,19 @@ export function looksLikeCode(text: string): boolean {
   if (/;(?:[ \t]*$)/m.test(text)) {
     return true;
   }
-  return /^[ \t]*\$[ \t]+\S/m.test(text);
+  if (/^[ \t]*\$[ \t]+\S/m.test(text)) {
+    return true;
+  }
+  return SHELL_TOOL.test(text) || SHELL_WITH_ARGS.test(text);
 }
+
+/** Tools whose name alone, followed by anything, marks a line as a command. */
+const SHELL_TOOL =
+  /^[ \t]*(?:sudo[ \t]+)?(?:git|cargo|rustup|npm|pnpm|npx|yarn|docker|kubectl|systemctl|journalctl|pacman|brew|apt)[ \t]+\S/m;
+
+/** Common commands that also read as English words, so they need a flag, path or address. */
+const SHELL_WITH_ARGS =
+  /^[ \t]*(?:sudo[ \t]+)?(?:ssh|scp|rsync|curl|wget|cd|ls|cat|cp|mv|mkdir|chmod|chown|grep|find|tar|make|python3?|pip3?|node|psql|export)[ \t]+[^\s]*[-/.~@:=]/m;
 
 /** Short uppercase extension label for a file icon badge (`PDF`, `PNG`, else `FILE`). */
 export function fileBadgeLabel(name: string): string {

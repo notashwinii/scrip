@@ -121,11 +121,26 @@ describe("looksLikeCode", () => {
     expect(looksLikeCode("  $ ls")).toBe(true);
   });
 
+  it("recognises shell commands without a prompt", () => {
+    expect(
+      looksLikeCode(
+        "ssh -L 5432:localhost:5432 deploy@10.0.4.12\n# then: psql -h localhost -U app",
+      ),
+    ).toBe(true);
+    expect(looksLikeCode("git status")).toBe(true);
+    expect(looksLikeCode("sudo pacman -Syu")).toBe(true);
+    expect(looksLikeCode("cd ~/projects/me")).toBe(true);
+    expect(looksLikeCode("curl https://example.com")).toBe(true);
+  });
+
   it("keeps ordinary prose in the sans face", () => {
     expect(looksLikeCode("meet me at the station at nine")).toBe(false);
     expect(looksLikeCode("wifi: fridge-5G / the password is on the fridge")).toBe(false);
     expect(looksLikeCode("buy milk; lemons")).toBe(false);
     expect(looksLikeCode("a; b")).toBe(false);
+    expect(looksLikeCode("cat food is on the shelf")).toBe(false);
+    expect(looksLikeCode("find the keys before you leave")).toBe(false);
+    expect(looksLikeCode("make dinner at seven")).toBe(false);
     expect(looksLikeCode("")).toBe(false);
   });
 });
