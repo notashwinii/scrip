@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- The "paper" colour in packages/ui/src/styles.css (dark). -->
-    <color name="paper">#FF10141A</color>
+    <!-- The canvas colour in packages/ui/src/styles.css (dark). -->
+    <color name="paper">#FF0B0B0D</color>
 </resources>
