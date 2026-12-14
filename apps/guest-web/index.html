@@ -11,28 +11,29 @@
     <title>Scrip guest room</title>
   </head>
   <body>
-    <header class="top">
+    <header class="top frosted-bar">
       <div class="top-inner">
         <h1 id="brand" class="brand"><span class="visually-hidden">Scrip guest room</span></h1>
         <div class="top-tools">
           <p class="countdown" id="countdown">
-            <span id="timer" class="timer" aria-hidden="true">--:--</span>
+            <span id="timer" class="btn-pill countdown-pill" aria-hidden="true">--:--</span>
             <span id="timer-text" class="visually-hidden"></span>
           </p>
-          <button id="leave" type="button" class="inline-action" hidden>Leave</button>
+          <button id="leave" type="button" class="btn btn-quiet" hidden>Leave</button>
         </div>
       </div>
     </header>
 
-    <p id="status" class="status" role="status" aria-live="polite"></p>
+    <p id="status" class="status toast" role="status" aria-live="polite"></p>
 
     <main>
       <div id="room" hidden>
-        <section id="send" class="card composer-card" aria-label="Send to room">
-          <form id="send-form">
+        <div id="send" class="composer">
+          <form id="send-form" class="composer-surface">
             <label for="text" class="visually-hidden">Text or link</label>
             <textarea
               id="text"
+              class="composer-textarea"
               rows="1"
               placeholder="Add text, a link or files…"
               autocomplete="off"
@@ -40,7 +41,7 @@
             ></textarea>
             <div class="composer-bar">
               <input id="files" type="file" multiple class="visually-hidden" />
-              <label class="action-btn secondary" for="files" aria-label="Add files" title="Add files">
+              <label class="btn btn-quiet btn-icon" for="files" aria-label="Add files" title="Add files">
                 <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none">
                   <path
                     d="M11.75 7.25l-4.6 4.6a2.5 2.5 0 01-3.54-3.54l5.3-5.3a1.625 1.625 0 012.3 2.3l-5.3 5.3a.75.75 0 01-1.06-1.06l4.6-4.6"
@@ -51,7 +52,7 @@
                   />
                 </svg>
               </label>
-              <button id="send-btn" type="submit" class="send-btn" aria-label="Send" title="Send" disabled>
+              <button id="send-btn" type="submit" class="btn btn-send" aria-label="Send" title="Send" disabled>
                 <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16" fill="none">
                   <path
                     d="M8 12.25V3.75M4.5 7.25L8 3.75l3.5 3.5"
@@ -65,10 +66,10 @@
             </div>
           </form>
           <ul id="uploads" class="uploads" aria-label="Sending"></ul>
-        </section>
+        </div>
 
         <section class="feed-section" aria-label="Room items">
-          <div id="empty" class="empty">
+          <div id="empty" class="empty-state">
             <div id="empty-mark" class="empty-mark"></div>
             <p>No items yet</p>
           </div>
@@ -98,8 +99,8 @@
           All items were removed. Clear your browser history if others use this device.
         </p>
       </section>
-
     </main>
+
     <template id="upload-ring-tpl">
       <svg
         class="ring indeterminate"

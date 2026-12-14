@@ -1,14 +1,12 @@
 import { readFileSync, readdirSync } from "node:fs";
+import { fileBadgeLabel, formatSize, looksLikeCode } from "@scrip/ui/text";
 import { describe, expect, it } from "vitest";
 import { base64urlDecode, base64urlEncode, fromHex } from "./bytes.js";
 import { CONTENT_SECURITY_POLICY } from "./csp.js";
 import { linkHost } from "./describe.js";
 import {
   describeRemaining,
-  fileBadgeLabel,
   formatCountdown,
-  formatSize,
-  looksLikeCode,
   oneLine,
   progressRingState,
   shouldSubmitOnEnter,
@@ -175,6 +173,15 @@ describe("page hardening", () => {
         source === "https:" || /^http:\/\/(localhost|127\.0\.0\.1|\[::1\]):\*$/.test(source),
       ).toBe(true);
     }
+  });
+
+  it("renders from the app's shared tokens and component classes", () => {
+    const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+    expect(css).toContain('@import "@scrip/ui/tokens.css"');
+    expect(css).toContain('@import "@scrip/ui/components.css"');
+    // No local copies of the tokens: colour, type and radius values live in packages/ui.
+    expect(css).not.toMatch(/--(?:canvas|surface|ink|muted|line|accent|focus)\s*:/);
+    expect(css).not.toMatch(/--text-\d+\s*:/);
   });
 
   it("never parses room content as HTML and makes no third-party requests", () => {

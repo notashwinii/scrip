@@ -32,3 +32,30 @@ export function lockIcon(): SVGSVGElement {
 export function loadingIcon(): SVGSVGElement {
   return icon(["M13 8a5 5 0 1 1-1.46-3.54", "M13 3.25V6h-2.75"]);
 }
+
+/** A neutral device outline, for an item with no usable author name. */
+export function deviceGlyph(): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg") as SVGSVGElement;
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("focusable", "false");
+  svg.setAttribute("fill", "none");
+
+  const body = document.createElementNS(SVG_NS, "rect");
+  body.setAttribute("x", "4.75");
+  body.setAttribute("y", "2.25");
+  body.setAttribute("width", "6.5");
+  body.setAttribute("height", "11.5");
+  body.setAttribute("rx", "1.75");
+  body.setAttribute("stroke", "currentColor");
+  body.setAttribute("stroke-width", "1.2");
+
+  const port = document.createElementNS(SVG_NS, "path");
+  port.setAttribute("d", "M7.5 11.5h1");
+  port.setAttribute("stroke", "currentColor");
+  port.setAttribute("stroke-width", "1.2");
+  port.setAttribute("stroke-linecap", "round");
+
+  svg.append(body, port);
+  return svg;
+}

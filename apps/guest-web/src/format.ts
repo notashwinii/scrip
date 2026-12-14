@@ -1,4 +1,4 @@
-/** Text formatting for the page. */
+/** Text formatting that is specific to the guest page. */
 
 /** Time left as `H:MM:SS` or `M:SS`; `expired` at or below zero. */
 export function formatCountdown(secondsLeft: number): string {
@@ -23,18 +23,6 @@ export function describeRemaining(secondsLeft: number): string {
   return rest === 0 ? `${h} left.` : `${h} ${rest} minute${rest === 1 ? "" : "s"} left.`;
 }
 
-export function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KiB", "MiB", "GiB"];
-  let value = bytes / 1024;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit++;
-  }
-  return `${value.toFixed(1)} ${units[unit]}`;
-}
-
 /** One line of untrusted text for a label: controls and bidi/format characters removed. */
 export function oneLine(text: string, max: number): string {
   const clean = Array.from(text)
@@ -52,17 +40,6 @@ export function oneLine(text: string, max: number): string {
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : clean;
 }
 
-/**
- * Whether shared text reads as code rather than prose. Only cues that are rare in prose count:
- * indentation, braces, a line-ending semicolon, or a shell prompt.
- */
-export function looksLikeCode(text: string): boolean {
-  if (/^[ \t]+\S/m.test(text)) return true;
-  if (/[{}]/.test(text)) return true;
-  if (/;(?:[ \t]*$)/m.test(text)) return true;
-  return /^[ \t]*\$[ \t]+\S/m.test(text);
-}
-
 export interface EnterKeyEvent {
   readonly key: string;
   readonly shiftKey: boolean;
@@ -78,22 +55,6 @@ export function shouldSubmitOnEnter(event: EnterKeyEvent, coarse: boolean): bool
     return false;
   }
   return (!coarse && !event.shiftKey) || event.ctrlKey || event.metaKey;
-}
-
-/** Short uppercase extension label for a file icon badge (`PDF`, `PNG`, else `FILE`). */
-export function fileBadgeLabel(name: string): string {
-  const dot = name.lastIndexOf(".");
-  if (dot <= 0 || dot === name.length - 1) {
-    return "FILE";
-  }
-  const ext = name
-    .slice(dot + 1)
-    .replace(/[^a-zA-Z0-9]/g, "")
-    .toUpperCase();
-  if (ext.length === 0 || ext.length > 4) {
-    return ext.length > 4 ? ext.slice(0, 4) : "FILE";
-  }
-  return ext;
 }
 
 /** Clamped 0..100 percentage and SVG stroke-dashoffset for the circular progress ring. */
