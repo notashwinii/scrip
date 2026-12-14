@@ -18,8 +18,8 @@ describe("ScripApp", () => {
     render(<ScripApp api={api} pollMs={NO_POLL} />);
     expect(screen.getByText("Connecting to scripd…")).toBeInTheDocument();
     const list = await clips();
-    expect(screen.getByRole("heading", { name: "arch-laptop" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /1 other device/ })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Scrip" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Synced with 1 other device/ })).toBeInTheDocument();
     const cards = list.getAllByRole("article");
     expect(cards[0]).toHaveTextContent("Pinned");
     expect(await screen.findByDisplayValue(/groceries/)).toBeInTheDocument();
@@ -116,7 +116,7 @@ describe("ScripApp", () => {
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Scrip can’t reach scripd");
     expect(alert).toHaveTextContent("is it running?");
-    expect(screen.getByText("Not connected")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Not connected/ })).toBeInTheDocument();
     api.setReachable(true);
     await user.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("No clips yet")).toBeInTheDocument();

@@ -260,7 +260,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
                   </p>
                   <button
                     type="button"
-                    className="btn btn-quiet text-[13px] text-link"
+                    className="btn btn-quiet text-[13px] text-ink underline decoration-line-strong underline-offset-2 hover:decoration-ink"
                     onClick={() => setShowCode(!showCode)}
                   >
                     {showCode ? "Hide invite code" : "View invite code"}

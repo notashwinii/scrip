@@ -1,6 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import type { Item, ItemKind } from "../api.js";
-import { age, expiresIn, fileBadgeLabel, formatSize, isoTime } from "../format.js";
+import {
+  age,
+  avatarInitials,
+  avatarTone,
+  domainInitial,
+  expiresIn,
+  fileBadgeLabel,
+  fileBadgeTone,
+  formatSize,
+  isoTime,
+} from "../format.js";
+import { ScripMark } from "./Logo.js";
 
 export interface ItemActions {
   readonly onCopy: (text: string, what: string) => void;
@@ -22,6 +33,8 @@ export interface FeedProps extends ItemActions {
   readonly error: string | null;
   /** Ids of items being pinned or burned right now. */
   readonly busy: ReadonlySet<string>;
+  /** The empty state's one action: start a clip. */
+  readonly onEmptyAction?: (() => void) | undefined;
 }
 
 type KindFilter = "all" | ItemKind;
@@ -36,14 +49,9 @@ const FILTER_OPTIONS: readonly { readonly kind: KindFilter; readonly label: stri
 type FeedRow =
   | { readonly kind: "pinned-header" }
   | { readonly kind: "recent-header" }
-  | {
-      readonly kind: "item";
-      readonly item: Item;
-      readonly firstInGroup: boolean;
-      readonly lastInGroup: boolean;
-    };
+  | { readonly kind: "item"; readonly item: Item };
 
-export function Feed({ items, query, nowMs, error, busy, ...actions }: FeedProps) {
+export function Feed({ items, query, nowMs, error, busy, onEmptyAction, ...actions }: FeedProps) {
   const [filter, setFilter] = useState<KindFilter>("all");
   const [pinsOpen, setPinsOpen] = useState(true);
   const prevPinnedIds = useRef<Set<string> | null>(null);
@@ -93,10 +101,23 @@ export function Feed({ items, query, nowMs, error, busy, ...actions }: FeedProps
     );
   }
   if (items.length === 0) {
-    return query.trim() === "" ? (
-      <p className="py-16 text-center text-[13.5px] text-muted">No clips yet</p>
-    ) : (
-      <p className="py-16 text-center text-[13.5px] text-muted">No clips match “{query.trim()}”</p>
+    if (query.trim() !== "") {
+      return (
+        <p className="py-16 text-center text-[13.5px] text-muted">
+          No clips match “{query.trim()}”
+        </p>
+      );
+    }
+    return (
+      <div className="empty-state">
+        <ScripMark className="empty-mark" />
+        <p className="m-0 text-[13.5px] text-muted">No clips yet</p>
+        {onEmptyAction !== undefined && (
+          <button type="button" className="btn btn-primary" onClick={onEmptyAction}>
+            Add a clip
+          </button>
+        )}
+      </div>
     );
   }
 
@@ -112,33 +133,18 @@ export function Feed({ items, query, nowMs, error, busy, ...actions }: FeedProps
   if (splitSections) {
     rows.push({ kind: "pinned-header" });
     if (pinsOpen) {
-      pinnedItems.forEach((item, index) => {
-        rows.push({
-          kind: "item",
-          item,
-          firstInGroup: index === 0,
-          lastInGroup: index === pinnedItems.length - 1,
-        });
-      });
+      for (const item of pinnedItems) {
+        rows.push({ kind: "item", item });
+      }
     }
     rows.push({ kind: "recent-header" });
-    recentItems.forEach((item, index) => {
-      rows.push({
-        kind: "item",
-        item,
-        firstInGroup: index === 0,
-        lastInGroup: index === recentItems.length - 1,
-      });
-    });
+    for (const item of recentItems) {
+      rows.push({ kind: "item", item });
+    }
   } else {
-    visible.forEach((item, index) => {
-      rows.push({
-        kind: "item",
-        item,
-        firstInGroup: index === 0,
-        lastInGroup: index === visible.length - 1,
-      });
-    });
+    for (const item of visible) {
+      rows.push({ kind: "item", item });
+    }
   }
 
   return (
@@ -220,16 +226,8 @@ export function Feed({ items, query, nowMs, error, busy, ...actions }: FeedProps
             );
           }
           return (
-            <li key={row.item.id}>
-              <ItemCard
-                item={row.item}
-                nowMs={nowMs}
-                busy={busy.has(row.item.id)}
-                grouped
-                firstInGroup={row.firstInGroup}
-                lastInGroup={row.lastInGroup}
-                {...actions}
-              />
+            <li key={row.item.id} className="pb-2.5">
+              <ItemCard item={row.item} nowMs={nowMs} busy={busy.has(row.item.id)} {...actions} />
             </li>
           );
         })}
@@ -244,31 +242,13 @@ export interface ItemCardProps extends ItemActions {
   readonly item: Item;
   readonly nowMs: number;
   readonly busy: boolean;
-  readonly grouped?: boolean;
-  readonly firstInGroup?: boolean;
-  readonly lastInGroup?: boolean;
 }
 
-export function ItemCard({
-  item,
-  nowMs,
-  busy,
-  grouped = false,
-  firstInGroup = true,
-  lastInGroup = true,
-  ...actions
-}: ItemCardProps) {
+export function ItemCard({ item, nowMs, busy, ...actions }: ItemCardProps) {
   const label = describe(item);
-  const surfaceClass = grouped
-    ? [
-        "group-row border-x border-line px-4 pt-3.5 pb-3",
-        firstInGroup ? "rounded-t-2xl border-t" : "border-t border-t-line",
-        lastInGroup ? "rounded-b-2xl border-b" : "",
-      ].join(" ")
-    : "card px-4 pt-3.5 pb-3";
 
   return (
-    <article aria-label={label} className={surfaceClass}>
+    <article aria-label={label} className="item-card px-4 pt-4 pb-3">
       <div className="min-w-0">
         <Body item={item} />
       </div>
@@ -282,6 +262,13 @@ export function ItemCard({
           )}
           {item.author !== "" && (
             <>
+              <span
+                className="avatar avatar-xs"
+                data-tone={avatarTone(item.author)}
+                aria-hidden="true"
+              >
+                {avatarInitials(item.author)}
+              </span>
               <span className="min-w-0 truncate">{item.author}</span>
               <span aria-hidden="true">·</span>
             </>
@@ -347,11 +334,18 @@ function Body({ item }: { readonly item: Item }) {
   if (item.link !== undefined) {
     const { link } = item;
     return (
-      <div className="min-w-0">
-        <p className="truncate text-[14.5px] font-semibold tracking-[-0.015em] text-ink">
-          {link.title ?? link.domain}
-        </p>
-        <p className="mt-0.5 text-[13px] leading-[1.45] break-all text-link">{link.url}</p>
+      <div className="flex min-w-0 items-center gap-3">
+        <span aria-hidden="true" className="link-monogram">
+          {domainInitial(link.domain)}
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-[14.5px] font-semibold tracking-[-0.015em] text-ink">
+            {link.title ?? link.domain}
+          </p>
+          <p className="mt-0.5 truncate text-[13px] leading-[1.45] text-muted" title={link.url}>
+            {link.url}
+          </p>
+        </div>
       </div>
     );
   }
@@ -359,7 +353,7 @@ function Body({ item }: { readonly item: Item }) {
     const { file } = item;
     return (
       <div className="flex min-w-0 items-center gap-3">
-        <span aria-hidden="true" className="file-badge">
+        <span aria-hidden="true" className="file-badge" data-tone={fileBadgeTone(file.name)}>
           {fileBadgeLabel(file.name)}
         </span>
         <div className="min-w-0 flex-1">
@@ -398,7 +392,7 @@ function TextBody({ text }: { readonly text: string }) {
       {long && (
         <button
           type="button"
-          className="mt-1.5 -my-1 py-1 text-[12px] font-medium text-link hover:underline"
+          className="mt-1.5 -my-1 py-1 text-[12px] font-medium text-ink underline decoration-line-strong underline-offset-2 transition-colors duration-150 hover:decoration-ink"
           aria-expanded={open}
           onClick={() => setOpen(!open)}
         >

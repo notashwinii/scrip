@@ -209,6 +209,15 @@ describe("Feed", () => {
     expect(screen.getByText("No clips yet")).toBeInTheDocument();
   });
 
+  it("offers one action in the empty state", async () => {
+    const user = userEvent.setup();
+    const onEmptyAction = vi.fn();
+    render(<Feed items={[]} {...empty} {...actions()} onEmptyAction={onEmptyAction} />);
+    expect(screen.getByText("No clips yet")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Add a clip" }));
+    expect(onEmptyAction).toHaveBeenCalledTimes(1);
+  });
+
   it("says when a search matches nothing", () => {
     render(<Feed items={[]} {...empty} query=" wifi " {...actions()} />);
     expect(screen.getByText("No clips match “wifi”")).toBeInTheDocument();
@@ -246,6 +255,27 @@ describe("Feed", () => {
         .getAllByRole("article")
         .map((a) => a.getAttribute("aria-label")),
     ).toEqual(["Text: a note", "Link to x.example", "File f.txt"]);
+  });
+
+  it("gives link and file cards a graphite monogram tile", () => {
+    const items = [
+      item({
+        id: "l",
+        kind: "link",
+        link: {
+          url: "https://rust-lang.org/",
+          rawUrl: "https://rust-lang.org/",
+          domain: "rust-lang.org",
+        },
+      }),
+      item({ id: "f", kind: "file", file: { name: "report.pdf", size: 10, downloaded: true } }),
+    ];
+    render(<Feed items={items} {...empty} {...actions()} />);
+    const link = screen.getByRole("article", { name: "Link to rust-lang.org" });
+    expect(within(link).getByText("R")).toHaveClass("link-monogram");
+    const file = screen.getByRole("article", { name: "File report.pdf" });
+    expect(within(file).getByText("PDF")).toHaveAttribute("data-tone", "pdf");
+    expect(within(file).getByText("PDF")).toHaveClass("file-badge");
   });
 
   it("groups pinned items into a collapsible section and splits Recent below", async () => {

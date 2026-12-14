@@ -1,13 +1,15 @@
-import { useId, useState } from "react";
+import { type RefObject, useId, useState } from "react";
 
 export interface ComposerProps {
   readonly onAdd: (text: string) => Promise<boolean>;
   /** Absent where files cannot be picked. */
   readonly onAddFiles?: (() => void) | undefined;
+  /** Lets the empty state put the cursor in the box. */
+  readonly inputRef?: RefObject<HTMLTextAreaElement | null> | undefined;
 }
 
 /** Adds a clip: Enter adds, Shift+Enter starts a new line. */
-export function Composer({ onAdd, onAddFiles }: ComposerProps) {
+export function Composer({ onAdd, onAddFiles, inputRef }: ComposerProps) {
   const id = useId();
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -39,6 +41,7 @@ export function Composer({ onAdd, onAddFiles }: ComposerProps) {
       </label>
       <textarea
         id={id}
+        ref={inputRef}
         rows={1}
         value={text}
         placeholder="Add a clip or link…"
