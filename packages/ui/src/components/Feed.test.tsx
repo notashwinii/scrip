@@ -70,7 +70,7 @@ describe("ItemCard", () => {
     const text = "line one\n  indented two";
     render(<ItemCard item={item({ kind: "text", text })} nowMs={NOW} busy={false} {...a} />);
     const pre = screen.getByText((_, el) => el?.tagName === "PRE" && el.textContent === text);
-    expect(pre).toHaveClass("font-mono");
+    expect(pre).toHaveAttribute("data-code", "true");
     await user.click(screen.getByRole("button", { name: "Copy" }));
     expect(a.onCopy).toHaveBeenCalledWith(text, "Text");
   });

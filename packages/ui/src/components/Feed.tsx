@@ -266,13 +266,13 @@ export function ItemCard({ item, nowMs, busy, showPinnedBadge = true, ...actions
   const initials = avatarInitials(item.author);
 
   return (
-    <article aria-label={label} className="item-card px-4 pt-4 pb-3">
+    <article aria-label={label} className="item-card">
       <div className="min-w-0">
         <Body item={item} />
       </div>
 
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[12px] text-muted">
-        <div className="flex min-w-0 items-center gap-1.5 tabular-nums">
+      <div className="item-foot">
+        <div className="item-meta">
           {item.pinned && showPinnedBadge && (
             <span className="shrink-0 rounded-full bg-pin-soft px-2 py-0.5 text-[11px] font-semibold text-pin">
               Pinned
@@ -302,7 +302,7 @@ export function ItemCard({ item, nowMs, busy, showPinnedBadge = true, ...actions
           )}
         </div>
 
-        <div className="card-actions flex min-w-0 flex-wrap items-center gap-1">
+        <div className="card-actions">
           <PrimaryActions item={item} actions={actions} />
           <button
             type="button"
@@ -352,15 +352,13 @@ function Body({ item }: { readonly item: Item }) {
   if (item.link !== undefined) {
     const { link } = item;
     return (
-      <div className="flex min-w-0 items-center gap-3">
+      <div className="item-row">
         <span aria-hidden="true" className="link-monogram">
           {domainInitial(link.domain)}
         </span>
-        <div className="min-w-0 flex-1">
-          <p className="truncate text-[15px] font-semibold tracking-[-0.015em] text-ink">
-            {link.title ?? link.domain}
-          </p>
-          <p className="mt-0.5 truncate text-[13px] leading-[1.45] text-muted" title={link.url}>
+        <div className="item-row-body">
+          <p className="item-title">{link.title ?? link.domain}</p>
+          <p className="item-detail item-detail-link" title={link.url}>
             {link.url}
           </p>
         </div>
@@ -370,18 +368,15 @@ function Body({ item }: { readonly item: Item }) {
   if (item.file !== undefined) {
     const { file } = item;
     return (
-      <div className="flex min-w-0 items-center gap-3">
+      <div className="item-row">
         <span aria-hidden="true" className="file-badge" data-tone={fileBadgeTone(file.name)}>
           {fileBadgeLabel(file.name)}
         </span>
-        <div className="min-w-0 flex-1">
-          <p
-            className="truncate text-[15px] font-semibold tracking-[-0.015em] text-ink"
-            title={file.name}
-          >
+        <div className="item-row-body">
+          <p className="item-title" title={file.name}>
             {file.name}
           </p>
-          <p className="mt-0.5 text-[12px] tabular-nums text-muted">
+          <p className="item-detail">
             {formatSize(file.size)}
             {file.downloaded ? "" : " · remote"}
           </p>
@@ -399,11 +394,12 @@ function TextBody({ text }: { readonly text: string }) {
   return (
     <div>
       <pre
-        className={`${looksLikeCode(text) ? "font-mono" : "font-sans"} text-[13px] leading-[1.6] tracking-[-0.01em] break-words whitespace-pre-wrap text-ink ${
+        className={`item-text ${
           folded
             ? "max-h-[9.5rem] overflow-hidden [mask-image:linear-gradient(#000_70%,transparent)]"
             : ""
         }`}
+        data-code={looksLikeCode(text)}
       >
         {text}
       </pre>

@@ -30,7 +30,7 @@ export function Composer({ onAdd, onAddFiles, inputRef }: ComposerProps) {
 
   return (
     <form
-      className="composer-surface flex items-end gap-2 px-4 py-3 transition-[border-color,box-shadow] duration-150"
+      className="composer-surface"
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
@@ -45,7 +45,7 @@ export function Composer({ onAdd, onAddFiles, inputRef }: ComposerProps) {
         rows={1}
         value={text}
         placeholder="Add a clip or link…"
-        className="max-h-40 min-h-8 flex-1 resize-none border-0 bg-transparent py-1 text-[15px] leading-[1.5] text-ink placeholder:text-faint [field-sizing:content] focus:outline-none"
+        className="composer-textarea"
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
           const coarse =

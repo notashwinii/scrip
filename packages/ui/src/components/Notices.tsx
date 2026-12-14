@@ -60,9 +60,8 @@ export function NoticeStack({ notices }: { readonly notices: readonly Notice[] }
         <span
           key={n.id}
           data-leaving={n.leaving === true ? "true" : undefined}
-          className={`toast block max-w-sm rounded-2xl px-4 py-2 text-[13px] font-medium ${
-            n.tone === "error" ? "bg-burn-fill text-white" : "bg-toast-bg text-toast-ink"
-          }`}
+          data-tone={n.tone === "error" ? "error" : undefined}
+          className="toast"
         >
           {n.text}
         </span>
