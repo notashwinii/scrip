@@ -20,9 +20,11 @@ import {
   fileBadgeLabel,
   formatCountdown,
   formatSize,
+  looksLikeCode,
   progressRingState,
   shouldSubmitOnEnter,
 } from "./format.js";
+import { loadingIcon, lockIcon } from "./icons.js";
 import { LinkError, parseLink } from "./link.js";
 import { sanitizeFileName } from "./names.js";
 import { Room, type RoomItem } from "./room.js";
@@ -30,8 +32,6 @@ import { SpoolError, xhrPut } from "./spool.js";
 import { browserStorage, wipeExpired } from "./storage.js";
 
 const POLL_MS = 5000;
-/** How the page states the size cap (25 MiB minus a little room for the item's header). */
-const CAP_TEXT = "just under 25 MiB";
 
 function nowSecs(): number {
   return Math.floor(Date.now() / 1000);
@@ -80,6 +80,7 @@ function showOnly(id: Panel): void {
   for (const panel of ["room", "nolink", "expired", "closed"]) {
     byId(panel).hidden = panel !== id;
   }
+  byId("leave").hidden = id !== "room";
 }
 
 function dropFragment(): void {
@@ -130,7 +131,6 @@ function start(): void {
     return;
   }
   showOnly("room");
-  byId("spool").textContent = room.spool.audience;
 
   function stop(): void {
     stopped = true;
@@ -193,7 +193,7 @@ function start(): void {
       meta.append(h("span", { className: "you-badge", text: "You" }));
       if (when !== "") meta.append(document.createTextNode(when));
     } else {
-      meta.textContent = when === "" ? "Someone with the link" : `Someone with the link · ${when}`;
+      meta.textContent = when;
     }
     return h("div", { className: "item-foot" }, [
       meta,
@@ -213,7 +213,12 @@ function start(): void {
       if (body.kind === "text") {
         const btn = copyButton(body.text, item.id, "text");
         btn.classList.add("btn-pill");
-        li.append(h("pre", { className: "text", text: body.text }));
+        li.append(
+          h("pre", {
+            className: looksLikeCode(body.text) ? "text mono" : "text",
+            text: body.text,
+          }),
+        );
         li.append(footerRow(item, when, [btn]));
       } else if (body.kind === "link") {
         const host = linkHost(body.url);
@@ -286,7 +291,14 @@ function start(): void {
     if (item.state === "large" || item.state === "waiting") {
       li.append(
         h("div", { className: "file-row" }, [
-          h("span", { className: "file-badge", text: "LOCK", attrs: { "aria-hidden": "true" } }),
+          h(
+            "span",
+            {
+              className: "file-badge",
+              attrs: { role: "img", "aria-label": "Encrypted item" },
+            },
+            [lockIcon()],
+          ),
           h("div", { className: "file-meta" }, [
             h("p", { className: "file-name", text: "Encrypted item" }),
             h("p", { className: "detail", text: formatSize(item.size) }),
@@ -309,7 +321,14 @@ function start(): void {
     } else if (item.state === "loading") {
       li.append(
         h("div", { className: "file-row" }, [
-          h("span", { className: "file-badge", text: "LOAD", attrs: { "aria-hidden": "true" } }),
+          h(
+            "span",
+            {
+              className: "file-badge",
+              attrs: { role: "img", "aria-label": "Loading item" },
+            },
+            [loadingIcon()],
+          ),
           h("div", { className: "file-meta" }, [
             h("p", { className: "file-name", text: "Loading item…" }),
             h("p", { className: "detail", text: formatSize(item.size) }),
@@ -367,9 +386,9 @@ function start(): void {
       if (status.dataset.kind === "net") {
         say("");
       }
-    } catch (e) {
+    } catch {
       if (!stopped) {
-        say(`${errorText(e)} Retrying…`, { net: true });
+        say("Reconnecting…", { net: true });
       }
     } finally {
       refreshing = false;
@@ -498,7 +517,7 @@ function start(): void {
       if (stopped) return;
       const name = sanitizeFileName(file.name);
       if (file.size > MAX_CARD_FILE) {
-        say(`${name} is too large: max ${CAP_TEXT} (${MAX_CARD_FILE} bytes).`);
+        say(`${name} is too large; the limit is 25 MiB.`);
         continue;
       }
       const bytes = new Uint8Array(await file.arrayBuffer());

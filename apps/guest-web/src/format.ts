@@ -52,6 +52,17 @@ export function oneLine(text: string, max: number): string {
   return chars.length > max ? `${chars.slice(0, max - 1).join("")}…` : clean;
 }
 
+/**
+ * Whether shared text reads as code rather than prose. Only cues that are rare in prose count:
+ * indentation, braces, a line-ending semicolon, or a shell prompt.
+ */
+export function looksLikeCode(text: string): boolean {
+  if (/^[ \t]+\S/m.test(text)) return true;
+  if (/[{}]/.test(text)) return true;
+  if (/;(?:[ \t]*$)/m.test(text)) return true;
+  return /^[ \t]*\$[ \t]+\S/m.test(text);
+}
+
 export interface EnterKeyEvent {
   readonly key: string;
   readonly shiftKey: boolean;

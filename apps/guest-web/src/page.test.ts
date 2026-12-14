@@ -8,6 +8,7 @@ import {
   fileBadgeLabel,
   formatCountdown,
   formatSize,
+  looksLikeCode,
   oneLine,
   progressRingState,
   shouldSubmitOnEnter,
@@ -41,6 +42,14 @@ describe("countdown", () => {
     expect(formatSize(25 * 1024 * 1024)).toBe("25.0 MiB");
     expect(oneLine("a\n\tb", 10)).toBe("a b");
     expect(oneLine("abcdef", 4)).toBe("abc…");
+  });
+
+  it("reserves the monospace face for text that reads as code", () => {
+    expect(looksLikeCode("line one\n  indented two")).toBe(true);
+    expect(looksLikeCode("fn main() {\n  run();\n}")).toBe(true);
+    expect(looksLikeCode("$ cargo test")).toBe(true);
+    expect(looksLikeCode("meet me at the station")).toBe(false);
+    expect(looksLikeCode("buy milk; lemons")).toBe(false);
   });
 
   it("extracts display hosts safely without echoing invalid URLs", () => {

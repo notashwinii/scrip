@@ -15,7 +15,8 @@ const SECONDARY_QUARTER = "M133,133H217A84,84 0 0 1 133,217Z";
 /** The mark alone: the primary quarter follows the text colour, the second the muted token. */
 export function scripMark(className: string): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, "svg") as SVGSVGElement;
-  svg.setAttribute("viewBox", "0 0 256 256");
+  // Cropped to the ink so the mark sits flush with the wordmark; icons keep the full square.
+  svg.setAttribute("viewBox", "39 39 178 178");
   svg.setAttribute("aria-hidden", "true");
   svg.setAttribute("focusable", "false");
   svg.setAttribute("class", className);

@@ -7,6 +7,7 @@ describe("guest brand", () => {
     const svg = scripMark("brand-mark");
     expect(svg.namespaceURI).toBe(["http:", "", "www.w3.org", "2000", "svg"].join("/"));
     expect(svg.getAttribute("aria-hidden")).toBe("true");
+    expect(svg.getAttribute("viewBox")).toBe("39 39 178 178");
     expect(svg.textContent).toBe("");
     const paths = svg.querySelectorAll("path");
     expect(paths).toHaveLength(2);
