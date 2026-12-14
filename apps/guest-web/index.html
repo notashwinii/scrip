@@ -6,12 +6,14 @@
     <meta name="referrer" content="no-referrer" />
     <meta name="robots" content="noindex, nofollow" />
     <meta name="color-scheme" content="light dark" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
     <title>Scrip guest room</title>
   </head>
   <body>
     <header class="top">
       <div class="top-inner">
-        <h1>Scrip <span class="sub">Guest room</span></h1>
+        <h1 id="brand" class="brand"><span class="visually-hidden">Scrip guest room</span></h1>
         <p class="countdown" id="countdown">
           <span id="timer" class="timer" aria-hidden="true">--:--</span>
           <span id="timer-text" class="visually-hidden"></span>
@@ -51,7 +53,10 @@
         </section>
 
         <section class="feed-section" aria-label="Room items">
-          <p id="empty" class="empty">No items yet</p>
+          <div id="empty" class="empty">
+            <div id="empty-mark" class="empty-mark"></div>
+            <p>No items yet</p>
+          </div>
           <ul id="items" class="items"></ul>
         </section>
 

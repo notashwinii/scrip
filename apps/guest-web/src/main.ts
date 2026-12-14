@@ -9,6 +9,7 @@
  */
 
 import "./styles.css";
+import { brandLockup, scripMark } from "./brand.js";
 import { viewForBlob } from "./bytes.js";
 import { type GuestCard, MAX_CARD_FILE, MAX_CARD_TEXT, isValidMime, textCard } from "./card.js";
 import { CancelledError, type CryptoOps, inlineCrypto, workerCrypto } from "./crypto.js";
@@ -88,13 +89,16 @@ function dropFragment(): void {
 const storage = browserStorage();
 wipeExpired(storage, nowSecs());
 
+byId("brand").append(brandLockup("Guest room"));
+byId("empty-mark").append(scripMark("empty-mark-svg"));
+
 function start(): void {
   if (location.hash.length <= 1) {
     showOnly("nolink");
     return;
   }
   const list = byId<HTMLUListElement>("items");
-  const empty = byId<HTMLParagraphElement>("empty");
+  const empty = byId<HTMLDivElement>("empty");
   const uploads = byId<HTMLUListElement>("uploads");
   const ringTpl = document.getElementById("upload-ring-tpl");
   const timer = byId<HTMLSpanElement>("timer");
