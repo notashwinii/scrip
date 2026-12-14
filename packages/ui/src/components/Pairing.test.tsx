@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { ApiError, type PairingHandlers, type ScripApi } from "../api.js";
 import { createMockApi } from "../mock.js";
@@ -205,10 +206,28 @@ describe("PairingDialog", () => {
     expect(screen.getByText("Creating an invite…")).toBeInTheDocument();
   });
 
-  it("only offers to invite on a device that is already paired", () => {
-    renderDialog(manualApi().api, true);
+  it("starts the invite directly on a device that is already paired", async () => {
+    const m = manualApi();
+    renderDialog(m.api, true);
     expect(screen.queryByRole("button", { name: "Join with an invite" })).toBeNull();
-    expect(screen.getByText(/already in a mesh/i)).toBeInTheDocument();
+    expect(screen.queryByText(/already in a mesh/i)).toBeNull();
+    expect(screen.getByText("Creating an invite…")).toBeInTheDocument();
+    expect(m.api.invite).toHaveBeenCalledTimes(1);
+    m.handlers().onTicket?.("scrip://pair/direct");
+    expect(await screen.findByRole("img", { name: "Invite as a QR code" })).toBeInTheDocument();
+  });
+
+  it("still starts an invite after StrictMode's simulated remount", async () => {
+    const m = manualApi();
+    render(
+      <StrictMode>
+        <PairingDialog api={m.api} paired onClose={vi.fn()} onPaired={vi.fn()} onCopy={vi.fn()} />
+      </StrictMode>,
+    );
+    // The first session is cancelled by the simulated unmount; the second one must run.
+    expect(m.api.invite).toHaveBeenCalledTimes(2);
+    m.handlers().onTicket?.("scrip://pair/strict");
+    expect(await screen.findByRole("img", { name: "Invite as a QR code" })).toBeInTheDocument();
   });
 
   it("can be cancelled from the first step without starting a session", async () => {
@@ -272,6 +291,7 @@ describe("PairingDialog", () => {
         vi.advanceTimersByTime(119_000);
       });
       expect(screen.getByRole("alert")).toHaveTextContent("This invite expired.");
+      expect(screen.getByRole("button", { name: "New invite" })).toHaveFocus();
       expect(clearSpy.mock.calls.length).toBeGreaterThan(clearsBeforeExpiry);
 
       fireEvent.click(screen.getByRole("button", { name: "New invite" }));

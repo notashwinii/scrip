@@ -190,7 +190,12 @@ describe("ItemCard", () => {
         </li>
       </ul>,
     );
-    expect(document.querySelector("img, script, b, i, svg")).toBeNull();
+    expect(document.querySelector("img, script, b, i")).toBeNull();
+    // A neutral device glyph is the only SVG this card may draw; nothing from content.
+    for (const svg of document.querySelectorAll("svg")) {
+      expect(svg).not.toHaveAttribute("onload");
+      expect(svg.querySelector("script")).toBeNull();
+    }
     expect(screen.getByText(hostile)).toBeInTheDocument();
     expect(screen.getByText(evil)).toBeInTheDocument();
     expect(screen.getByText("<b>title</b>")).toBeInTheDocument();

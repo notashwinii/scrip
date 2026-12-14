@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { type PairingCode, type ScripApi, newSessionId, toApiError } from "../api.js";
-import { formatInviteCountdown } from "../format.js";
+import { INVITE_TTL_MS, formatInviteCountdown } from "../format.js";
 import { Dialog } from "./Dialog.js";
 import { QrCode } from "./QrCode.js";
 
@@ -24,14 +24,15 @@ export interface PairingDialogProps {
   readonly onCopy: (text: string, what: string) => void;
 }
 
-const INVITE_TTL_MS = 10 * 60_000;
-
 /**
  * Adding a device. The inviting device shows an invite (text and QR); the joining device pastes
  * it. Both then show a six-digit code, and the person confirms on each that the codes match.
  */
 export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: PairingDialogProps) {
-  const [step, setStep] = useState<Step>({ at: "choose" });
+  // An already-paired device cannot join, so the invite starts straight away.
+  const [step, setStep] = useState<Step>(() =>
+    paired ? { at: "inviting", ticket: null } : { at: "choose" },
+  );
   const [ticketInput, setTicketInput] = useState("");
   const [showCode, setShowCode] = useState(false);
   const [expiresAtMs, setExpiresAtMs] = useState<number | null>(null);
@@ -160,6 +161,19 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
     }
   }
 
+  const startInvite = useRef(invite);
+  startInvite.current = invite;
+
+  // Pairs that already exist skip the choose step: open straight into a fresh invite.
+  // Runs once per mount (and again after StrictMode's simulated remount, which starts a new
+  // session because the unmount cleanup cancels the previous one).
+  useEffect(() => {
+    if (!paired) {
+      return;
+    }
+    void startInvite.current();
+  }, [paired]);
+
   function answer(approve: boolean) {
     const running = session.current;
     if (running === null) {
@@ -196,26 +210,26 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
       title={title}
       onClose={close}
       role={step.at === "confirm" ? "alertdialog" : "dialog"}
-      focusKey={step.at === "inviting" && step.ticket !== null ? "ticket" : step.at}
+      focusKey={
+        step.at === "inviting" && step.ticket !== null
+          ? inviteExpired
+            ? "invite-expired"
+            : "ticket"
+          : step.at
+      }
     >
       {step.at === "choose" && (
         <div className="flex flex-col gap-2.5">
           <button type="button" className="btn btn-primary w-full" onClick={invite} data-autofocus>
             Show an invite
           </button>
-          {paired ? (
-            <p className="pt-1 text-[12.5px] text-muted">
-              Already in a mesh; this device can only invite.
-            </p>
-          ) : (
-            <button
-              type="button"
-              className="btn w-full"
-              onClick={() => show({ at: "join-form", error: null })}
-            >
-              Join with an invite
-            </button>
-          )}
+          <button
+            type="button"
+            className="btn w-full"
+            onClick={() => show({ at: "join-form", error: null })}
+          >
+            Join with an invite
+          </button>
           <div className="flex pt-1">{cancelButton}</div>
         </div>
       )}
@@ -231,7 +245,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
             </>
           ) : inviteExpired ? (
             <div className="flex w-full flex-col gap-3">
-              <p role="alert" className="text-[13.5px] font-medium text-burn">
+              <p role="alert" className="text-[13px] font-medium text-burn">
                 This invite expired.
               </p>
               <p className="text-[13px] text-muted">
@@ -266,7 +280,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
                     {showCode ? "Hide invite code" : "View invite code"}
                   </button>
                   {showCode && (
-                    <p className="w-full rounded-xl bg-surface-subtle px-3 py-2 font-mono text-[11.5px] break-all select-all text-ink">
+                    <p className="w-full rounded-xl bg-surface-subtle px-3 py-2 font-mono text-[12px] break-all select-all text-ink">
                       {step.ticket}
                     </p>
                   )}
@@ -337,12 +351,12 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
 
       {step.at === "confirm" && (
         <div className="flex flex-col gap-3">
-          <p className="text-[13.5px] text-muted">
+          <p className="text-[13px] text-muted">
             {step.role === "join"
               ? "Continue only if the inviting device shows this exact code."
               : `${step.code.peerName || "A device"} wants to join. Approve only if it shows this exact code.`}
           </p>
-          <p className="rounded-xl bg-surface-subtle py-3 text-center font-mono text-[32px] font-semibold tracking-[0.14em] tabular-nums text-ink">
+          <p className="rounded-xl bg-surface-subtle py-3 text-center font-mono text-[28px] font-semibold tracking-[0.14em] tabular-nums text-ink">
             <span aria-hidden="true">{step.code.code}</span>
             <span className="sr-only">
               Code{" "}
@@ -354,7 +368,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
           </p>
           {step.code.native === true ? (
             <>
-              <p className="rounded-lg bg-pin-soft px-3 py-2 text-[12.5px] text-ink">
+              <p className="rounded-lg bg-pin-soft px-3 py-2 text-[12px] text-ink">
                 Answer in the system dialog Scrip opened. Choose “They differ” if they do not match.
               </p>
               <div className="flex">{cancelButton}</div>
@@ -393,7 +407,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
 
       {step.at === "done" && (
         <div className="flex flex-col gap-3">
-          <p className="text-[13.5px] text-ink">{step.message}</p>
+          <p className="text-[13px] text-ink">{step.message}</p>
           <button
             type="button"
             className="btn btn-primary self-start"
@@ -407,7 +421,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
 
       {step.at === "failed" && (
         <div className="flex flex-col gap-3">
-          <p role="alert" className="text-[13.5px] text-burn">
+          <p role="alert" className="text-[13px] text-burn">
             Pairing stopped: {step.message}
           </p>
           <div className="flex gap-2">

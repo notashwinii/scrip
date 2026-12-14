@@ -10,8 +10,9 @@ import {
   fileBadgeTone,
   formatSize,
   isoTime,
+  looksLikeCode,
 } from "../format.js";
-import { ScripMark } from "./Logo.js";
+import { DeviceGlyph, ScripMark } from "./Logo.js";
 
 export interface ItemActions {
   readonly onCopy: (text: string, what: string) => void;
@@ -95,7 +96,7 @@ export function Feed({ items, query, nowMs, error, busy, onEmptyAction, ...actio
         Loading…
       </p>
     ) : (
-      <p role="alert" className="card px-4 py-5 text-center text-[13.5px] text-burn">
+      <p role="alert" className="card px-4 py-5 text-center text-[13px] text-burn">
         The clips could not be loaded: {error}
       </p>
     );
@@ -103,15 +104,13 @@ export function Feed({ items, query, nowMs, error, busy, onEmptyAction, ...actio
   if (items.length === 0) {
     if (query.trim() !== "") {
       return (
-        <p className="py-16 text-center text-[13.5px] text-muted">
-          No clips match “{query.trim()}”
-        </p>
+        <p className="py-16 text-center text-[13px] text-muted">No clips match “{query.trim()}”</p>
       );
     }
     return (
       <div className="empty-state">
         <ScripMark className="empty-mark" />
-        <p className="m-0 text-[13.5px] text-muted">No clips yet</p>
+        <p className="m-0 text-[13px] text-muted">No clips yet</p>
         {onEmptyAction !== undefined && (
           <button type="button" className="btn btn-primary" onClick={onEmptyAction}>
             Add a clip
@@ -150,14 +149,19 @@ export function Feed({ items, query, nowMs, error, busy, onEmptyAction, ...actio
   return (
     <>
       {error !== null && (
-        <p role="alert" className="mb-1 rounded-xl bg-burn-soft px-3.5 py-2 text-[13px] text-burn">
+        <p
+          role="alert"
+          className="mt-3 mb-1 rounded-xl bg-burn-soft px-3.5 py-2 text-[13px] text-burn"
+        >
           Showing last loaded clips. Refresh failed: {error}
         </p>
       )}
       {showFilters && (
         <fieldset
           aria-label="Filter clips by type"
-          className="m-0 inline-flex self-start rounded-full border-0 bg-surface-subtle p-0.5"
+          className={`m-0 inline-flex self-start rounded-full border-0 bg-surface-subtle p-0.5 ${
+            error === null ? "mt-3" : ""
+          }`}
         >
           {FILTER_OPTIONS.filter((opt) => opt.kind === "all" || presentKinds.has(opt.kind)).map(
             (opt) => {
@@ -179,7 +183,10 @@ export function Feed({ items, query, nowMs, error, busy, onEmptyAction, ...actio
           )}
         </fieldset>
       )}
-      <ul aria-label="Clips" className="flex flex-col">
+      <ul
+        aria-label="Clips"
+        className={`flex flex-col ${error === null && !showFilters ? "mt-3" : ""}`}
+      >
         {rows.map((row) => {
           if (row.kind === "pinned-header") {
             return (
@@ -191,6 +198,12 @@ export function Feed({ items, query, nowMs, error, busy, onEmptyAction, ...actio
                     onClick={() => setPinsOpen(!pinsOpen)}
                     className="section-toggle text-[13px] font-semibold tracking-[-0.01em] text-ink transition-colors duration-150 hover:text-muted"
                   >
+                    <span>Pinned</span>
+                    {!pinsOpen && (
+                      <span className="font-normal tabular-nums text-muted">
+                        {pinnedItems.length}
+                      </span>
+                    )}
                     <svg
                       aria-hidden="true"
                       viewBox="0 0 16 16"
@@ -207,10 +220,6 @@ export function Feed({ items, query, nowMs, error, busy, onEmptyAction, ...actio
                         strokeLinejoin="round"
                       />
                     </svg>
-                    <span>Pinned</span>
-                    <span className="font-normal tabular-nums text-muted">
-                      {pinnedItems.length}
-                    </span>
                   </button>
                 </h3>
               </li>
@@ -227,7 +236,13 @@ export function Feed({ items, query, nowMs, error, busy, onEmptyAction, ...actio
           }
           return (
             <li key={row.item.id} className="pb-2.5">
-              <ItemCard item={row.item} nowMs={nowMs} busy={busy.has(row.item.id)} {...actions} />
+              <ItemCard
+                item={row.item}
+                nowMs={nowMs}
+                busy={busy.has(row.item.id)}
+                showPinnedBadge={!splitSections}
+                {...actions}
+              />
             </li>
           );
         })}
@@ -242,10 +257,13 @@ export interface ItemCardProps extends ItemActions {
   readonly item: Item;
   readonly nowMs: number;
   readonly busy: boolean;
+  /** Hidden inside a Pinned section, where the heading already says it. */
+  readonly showPinnedBadge?: boolean;
 }
 
-export function ItemCard({ item, nowMs, busy, ...actions }: ItemCardProps) {
+export function ItemCard({ item, nowMs, busy, showPinnedBadge = true, ...actions }: ItemCardProps) {
   const label = describe(item);
+  const initials = avatarInitials(item.author);
 
   return (
     <article aria-label={label} className="item-card px-4 pt-4 pb-3">
@@ -255,7 +273,7 @@ export function ItemCard({ item, nowMs, busy, ...actions }: ItemCardProps) {
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[12px] text-muted">
         <div className="flex min-w-0 items-center gap-1.5 tabular-nums">
-          {item.pinned && (
+          {item.pinned && showPinnedBadge && (
             <span className="shrink-0 rounded-full bg-pin-soft px-2 py-0.5 text-[11px] font-semibold text-pin">
               Pinned
             </span>
@@ -267,7 +285,7 @@ export function ItemCard({ item, nowMs, busy, ...actions }: ItemCardProps) {
                 data-tone={avatarTone(item.author)}
                 aria-hidden="true"
               >
-                {avatarInitials(item.author)}
+                {initials === "" ? <DeviceGlyph className="size-3" /> : initials}
               </span>
               <span className="min-w-0 truncate">{item.author}</span>
               <span aria-hidden="true">·</span>
@@ -339,7 +357,7 @@ function Body({ item }: { readonly item: Item }) {
           {domainInitial(link.domain)}
         </span>
         <div className="min-w-0 flex-1">
-          <p className="truncate text-[14.5px] font-semibold tracking-[-0.015em] text-ink">
+          <p className="truncate text-[15px] font-semibold tracking-[-0.015em] text-ink">
             {link.title ?? link.domain}
           </p>
           <p className="mt-0.5 truncate text-[13px] leading-[1.45] text-muted" title={link.url}>
@@ -358,7 +376,7 @@ function Body({ item }: { readonly item: Item }) {
         </span>
         <div className="min-w-0 flex-1">
           <p
-            className="truncate text-[14.5px] font-semibold tracking-[-0.015em] text-ink"
+            className="truncate text-[15px] font-semibold tracking-[-0.015em] text-ink"
             title={file.name}
           >
             {file.name}
@@ -381,7 +399,7 @@ function TextBody({ text }: { readonly text: string }) {
   return (
     <div>
       <pre
-        className={`font-mono text-[13.5px] leading-[1.6] tracking-[-0.01em] break-words whitespace-pre-wrap text-ink ${
+        className={`${looksLikeCode(text) ? "font-mono" : "font-sans"} text-[13px] leading-[1.6] tracking-[-0.01em] break-words whitespace-pre-wrap text-ink ${
           folded
             ? "max-h-[9.5rem] overflow-hidden [mask-image:linear-gradient(#000_70%,transparent)]"
             : ""
@@ -392,7 +410,7 @@ function TextBody({ text }: { readonly text: string }) {
       {long && (
         <button
           type="button"
-          className="mt-1.5 -my-1 py-1 text-[12px] font-medium text-ink underline decoration-line-strong underline-offset-2 transition-colors duration-150 hover:decoration-ink"
+          className="show-all mt-1.5 -my-1 py-1 text-[12px] font-medium text-ink underline decoration-line-strong underline-offset-2 transition-colors duration-150 hover:decoration-ink"
           aria-expanded={open}
           onClick={() => setOpen(!open)}
         >

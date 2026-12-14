@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ApiError, toApiError } from "./api.js";
 import {
+  INVITE_TTL_MS,
   age,
   avatarInitials,
   avatarTone,
@@ -10,6 +11,7 @@ import {
   fileBadgeTone,
   formatInviteCountdown,
   formatSize,
+  looksLikeCode,
   sortFeed,
 } from "./format.js";
 
@@ -97,16 +99,40 @@ describe("fileBadgeTone", () => {
 });
 
 describe("avatarInitials", () => {
-  it("extracts one or two uppercase initials or falls back to SC", () => {
+  it("extracts one or two uppercase initials, or nothing for the caller's glyph", () => {
     expect(avatarInitials("arch-laptop")).toBe("AL");
     expect(avatarInitials("pixel-8")).toBe("P8");
     expect(avatarInitials("Ashwini's MacBook")).toBe("AM");
     expect(avatarInitials("iPhone")).toBe("IP");
     expect(avatarInitials("x")).toBe("X");
-    expect(avatarInitials("  --- ")).toBe("SC");
-    expect(avatarInitials("")).toBe("SC");
+    expect(avatarInitials("  --- ")).toBe("");
+    expect(avatarInitials("")).toBe("");
     expect(avatarInitials("手机")).toBe("手机");
     expect(avatarInitials("Émile Zola")).toBe("ÉZ");
+  });
+});
+
+describe("looksLikeCode", () => {
+  it("treats indentation, braces, semicolons and shell prompts as code", () => {
+    expect(looksLikeCode("line one\n  indented two")).toBe(true);
+    expect(looksLikeCode("fn main() {\n  run();\n}")).toBe(true);
+    expect(looksLikeCode("const x = 1;")).toBe(true);
+    expect(looksLikeCode("$ cargo test")).toBe(true);
+    expect(looksLikeCode("  $ ls")).toBe(true);
+  });
+
+  it("keeps ordinary prose in the sans face", () => {
+    expect(looksLikeCode("meet me at the station at nine")).toBe(false);
+    expect(looksLikeCode("wifi: fridge-5G / the password is on the fridge")).toBe(false);
+    expect(looksLikeCode("buy milk; lemons")).toBe(false);
+    expect(looksLikeCode("a; b")).toBe(false);
+    expect(looksLikeCode("")).toBe(false);
+  });
+});
+
+describe("INVITE_TTL_MS", () => {
+  it("matches the protocol's ten-minute ticket lifetime", () => {
+    expect(INVITE_TTL_MS).toBe(10 * 60_000);
   });
 });
 

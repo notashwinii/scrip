@@ -74,6 +74,29 @@ export function expiresIn(expiresAtMs: number, nowMs: number): string {
   return left <= 0 ? "expiring" : `expires in ${age(left)}`;
 }
 
+/**
+ * How long a pairing invite stays valid, in milliseconds. Kept in step with
+ * `TICKET_TTL_SECS` in `crates/scrip-proto/src/ticket.rs`.
+ */
+export const INVITE_TTL_MS = 10 * 60_000;
+
+/**
+ * Whether shared text reads as code rather than prose. Only cues that are rare in prose count:
+ * indentation, braces, a line-ending semicolon, or a shell prompt.
+ */
+export function looksLikeCode(text: string): boolean {
+  if (/^[ \t]+\S/m.test(text)) {
+    return true;
+  }
+  if (/[{}]/.test(text)) {
+    return true;
+  }
+  if (/;(?:[ \t]*$)/m.test(text)) {
+    return true;
+  }
+  return /^[ \t]*\$[ \t]+\S/m.test(text);
+}
+
 /** Formats an invite remaining duration cleanly as `m:ss` (clamping below zero to `0:00`). */
 export function formatInviteCountdown(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) {
@@ -159,7 +182,10 @@ export function fileBadgeTone(name: string): "pdf" | "image" | "code" | "archive
   return "neutral";
 }
 
-/** Deterministic 1-2 character uppercase initials for a device or author monogram. */
+/**
+ * Deterministic 1-2 character uppercase initials for a device or author monogram. Empty when
+ * the name has no usable letters or numbers, so the caller can show a device glyph instead.
+ */
 export function avatarInitials(name: string): string {
   const tokens = name
     .trim()
@@ -168,8 +194,7 @@ export function avatarInitials(name: string): string {
   if (tokens.length >= 2) {
     const first = [...(tokens[0] ?? "")][0] ?? "";
     const second = [...(tokens[1] ?? "")][0] ?? "";
-    const pair = `${first}${second}`.toUpperCase();
-    return pair || "SC";
+    return `${first}${second}`.toUpperCase();
   }
   if (tokens.length === 1) {
     const clean = [...(tokens[0] ?? "").replace(/[^\p{L}\p{N}]/gu, "")].slice(0, 2).join("");
@@ -177,7 +202,7 @@ export function avatarInitials(name: string): string {
       return clean.toUpperCase();
     }
   }
-  return "SC";
+  return "";
 }
 
 /** Deterministic graphite tone computed from an identity seed via 32-bit FNV-1a. */
