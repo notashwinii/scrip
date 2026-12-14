@@ -16,7 +16,7 @@
   --segment-active: #ffffff;
   --ink: #0b0b0d;
   --muted: #5f5f66;
-  --faint: #75757c;
+  --faint: #6b6b72;
   --line: rgba(11, 11, 13, 0.1);
   --line-strong: rgba(11, 11, 13, 0.18);
   --accent: #0b0b0d;
@@ -25,7 +25,8 @@
   --link: #0b0b0d;
   --link-soft: rgba(11, 11, 13, 0.08);
   --focus: #0b0b0d;
-  --focus-soft: rgba(11, 11, 13, 0.12);
+  /* ≥3:1 against white and the grouped surfaces, so the ring is never the only faint cue. */
+  --focus-soft: rgba(11, 11, 13, 0.45);
   --logo-secondary: #9a9aa1;
   --pin: #8a5300;
   --pin-soft: rgba(180, 110, 0, 0.12);
@@ -37,15 +38,13 @@
   --toast-bg: #0b0b0d;
   --toast-ink: #ffffff;
   --backdrop: rgba(11, 11, 13, 0.32);
-  --shadow-card: 0 0 0 1px rgba(11, 11, 13, 0.04), 0 1px 2px rgba(11, 11, 13, 0.04), 0 2px 6px -2px
-    rgba(11, 11, 13, 0.05);
-  --shadow-card-hover: 0 0 0 1px rgba(11, 11, 13, 0.05), 0 2px 4px rgba(11, 11, 13, 0.04), 0 10px
-    22px -10px rgba(11, 11, 13, 0.16);
+  --shadow-card: 0 1px 2px rgba(11, 11, 13, 0.04), 0 2px 6px -2px rgba(11, 11, 13, 0.05);
+  --shadow-card-hover: 0 2px 4px rgba(11, 11, 13, 0.04), 0 10px 22px -10px rgba(11, 11, 13, 0.16);
   --shadow-composer: 0 0 0 1px rgba(11, 11, 13, 0.06), 0 2px 6px rgba(11, 11, 13, 0.04), 0 12px 28px
     -8px rgba(11, 11, 13, 0.08);
   --shadow-pill: 0 1px 2px rgba(11, 11, 13, 0.06), 0 0 0 1px rgba(11, 11, 13, 0.05);
-  --shadow-dialog: 0 24px 54px -12px rgba(11, 11, 13, 0.24), 0 0 0 1px rgba(11, 11, 13, 0.08);
-  --shadow-popover: 0 16px 36px -12px rgba(11, 11, 13, 0.22), 0 0 0 1px rgba(11, 11, 13, 0.08);
+  --shadow-dialog: 0 24px 54px -12px rgba(11, 11, 13, 0.24);
+  --shadow-popover: 0 16px 36px -12px rgba(11, 11, 13, 0.22);
   --shadow-toast: 0 10px 28px -6px rgba(11, 11, 13, 0.28);
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
 
@@ -80,7 +79,7 @@
     --link: #ffffff;
     --link-soft: rgba(255, 255, 255, 0.14);
     --focus: #ffffff;
-    --focus-soft: rgba(255, 255, 255, 0.2);
+    --focus-soft: rgba(255, 255, 255, 0.45);
     --logo-secondary: #6e6e76;
     --pin: #f5b544;
     --pin-soft: rgba(245, 181, 68, 0.14);
@@ -98,10 +97,8 @@
     --shadow-composer: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 1px rgba(255, 255, 255, 0.09),
       0 14px 32px -10px rgba(0, 0, 0, 0.65);
     --shadow-pill: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.35);
-    --shadow-dialog: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 28px 64px -12px rgba(0, 0, 0, 0.78),
-      0 0 0 1px rgba(255, 255, 255, 0.1);
-    --shadow-popover: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 20px 44px -12px rgba(0, 0, 0, 0.72),
-      0 0 0 1px rgba(255, 255, 255, 0.1);
+    --shadow-dialog: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 28px 64px -12px rgba(0, 0, 0, 0.78);
+    --shadow-popover: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 20px 44px -12px rgba(0, 0, 0, 0.72);
     --shadow-toast: 0 12px 32px -6px rgba(0, 0, 0, 0.65);
     color-scheme: dark;
   }
@@ -152,7 +149,7 @@
     background: var(--canvas);
     color: var(--ink);
     font-family: var(--font-sans);
-    font-size: 14px;
+    font-size: 15px;
     line-height: 1.5;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
@@ -188,11 +185,32 @@
     box-shadow: var(--shadow-card);
   }
 
-  .composer-surface {
+  .composer-surface,
+  .pad-surface {
     background: var(--surface);
     border: 1px solid transparent;
     border-radius: 20px;
     box-shadow: var(--shadow-composer);
+  }
+
+  /*
+   * One focus cue for every text container: the normal edge plus a single soft ring.
+   * No border-to-ink and no extra outline, so a focused box is never drawn twice.
+   */
+  .composer-surface:focus-within,
+  .pad-surface:focus-within {
+    border-color: var(--line);
+    box-shadow: 0 0 0 3px var(--focus-soft), var(--shadow-composer);
+  }
+
+  .pad-surface {
+    border-radius: 16px;
+    border-color: var(--line);
+    box-shadow: var(--shadow-card);
+  }
+
+  .pad-surface:focus-within {
+    box-shadow: 0 0 0 3px var(--focus-soft), var(--shadow-card);
   }
 
   .file-badge {
@@ -207,7 +225,7 @@
     background: color-mix(in srgb, var(--ink) 4%, var(--surface));
     color: var(--muted);
     font-family: var(--font-mono);
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 700;
     letter-spacing: 0.04em;
     user-select: none;
@@ -250,6 +268,7 @@
   }
 
   .avatar {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -258,6 +277,7 @@
     flex-shrink: 0;
     border-radius: 9999px;
     background: var(--avatar-bg);
+    box-shadow: inset 0 0 0 0.5px rgba(11, 11, 13, 0.08);
     color: var(--avatar-ink);
     font-size: 11px;
     font-weight: 600;
@@ -266,29 +286,29 @@
   }
 
   .avatar[data-tone="graphite"] {
-    --avatar-bg: #ededef;
+    --avatar-bg: #ececef;
     --avatar-ink: #2b2b30;
   }
 
   .avatar[data-tone="ash"] {
-    --avatar-bg: #e4e4e7;
+    --avatar-bg: #e2e2e6;
     --avatar-ink: #333338;
   }
 
   .avatar[data-tone="slate"] {
-    --avatar-bg: #f2f2f4;
+    --avatar-bg: #d8d8dd;
     --avatar-ink: #3a3a40;
   }
 
   .avatar[data-tone="stone"] {
-    --avatar-bg: #e9e9ec;
+    --avatar-bg: #cfcfd5;
     --avatar-ink: #242428;
   }
 
   .avatar-xs {
     width: 1.25rem;
     height: 1.25rem;
-    font-size: 9px;
+    font-size: 11px;
   }
 
   .avatar-lg {
@@ -298,6 +318,10 @@
   }
 
   @media (prefers-color-scheme: dark) {
+    .avatar {
+      box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.12);
+    }
+
     .avatar[data-tone="graphite"] {
       --avatar-bg: #26262a;
       --avatar-ink: #f2f2f4;
@@ -351,7 +375,6 @@
     flex-shrink: 0;
     border-radius: 9999px;
     background: var(--faint);
-    box-shadow: 0 0 0 2px var(--canvas);
   }
 
   .status-dot[data-state="synced"] {
@@ -368,10 +391,12 @@
     background: var(--faint);
   }
 
-  .device-avatar .status-dot {
+  /* Pinned to the avatar itself, so the badge stays on its corner at every touch size. */
+  .avatar .status-dot {
     position: absolute;
     right: -1px;
     bottom: -1px;
+    box-shadow: 0 0 0 2px var(--canvas);
   }
 
   .popover {
@@ -383,6 +408,9 @@
     z-index: 50;
     width: 19rem;
     max-width: calc(100vw - 2rem);
+    max-height: min(28rem, calc(100dvh - 5rem));
+    overflow-y: auto;
+    overscroll-behavior: contain;
     margin: 0;
     padding: 0.375rem;
     border: 1px solid var(--line);
@@ -431,13 +459,12 @@
     transform: none;
   }
 
-  .menu-label {
+  .menu-heading {
     padding: 0.5rem 0.625rem 0.25rem;
-    color: var(--faint);
-    font-size: 11px;
+    color: var(--muted);
+    font-size: 12px;
     font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
+    letter-spacing: 0;
   }
 
   .empty-state {
@@ -452,8 +479,11 @@
   .empty-mark {
     width: 4.5rem;
     height: 4.5rem;
-    color: var(--ink);
-    opacity: 0.18;
+    color: var(--line-strong);
+  }
+
+  .empty-mark .logo-secondary {
+    fill: var(--surface-disabled);
   }
 
   .btn {
@@ -522,9 +552,9 @@
   }
 
   .btn-send:disabled {
-    background: var(--surface-disabled);
-    border-color: transparent;
-    color: var(--ink-disabled);
+    background: var(--surface-subtle);
+    border-color: var(--line);
+    color: var(--faint);
     opacity: 1;
   }
 
@@ -604,7 +634,7 @@
     min-height: 1.75rem;
     padding: 0 0.75rem;
     border-radius: 9999px;
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 500;
     cursor: pointer;
     user-select: none;
@@ -639,8 +669,23 @@
 
   .field:focus {
     outline: none;
-    border-color: var(--focus);
+    border-color: var(--line-strong);
     box-shadow: 0 0 0 3px var(--focus-soft);
+  }
+
+  .field-search {
+    transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
+  }
+
+  .field-search:focus {
+    outline: none;
+    border-color: var(--line);
+    background: var(--surface);
+    box-shadow: 0 0 0 3px var(--focus-soft);
+  }
+
+  .show-all {
+    position: relative;
   }
 
   .safe-pad {
@@ -689,14 +734,17 @@
     }
   }
 
+  .toast[data-leaving="true"] {
+    opacity: 0;
+    transition: opacity 150ms ease;
+  }
+
   @media (hover: hover) and (pointer: fine) {
     .item-card {
-      transition: transform 180ms var(--ease-out), box-shadow 180ms var(--ease-out), border-color
-        180ms ease;
+      transition: box-shadow 180ms var(--ease-out), border-color 180ms ease;
     }
 
     .item-card:hover {
-      transform: translateY(-1px);
       border-color: var(--line-strong);
       box-shadow: var(--shadow-card-hover);
     }
@@ -743,34 +791,70 @@
     }
   }
 
+  /*
+   * Touch: keep the visible controls compact and grow only the hit area, so a phone
+   * never turns pills, send buttons or avatars into oversized blobs.
+   */
   @media (pointer: coarse) {
     .btn {
-      min-height: 2.75rem;
+      min-height: 2rem;
     }
 
     .btn-icon,
     .btn-send {
-      min-width: 2.75rem;
-      width: 2.75rem;
-      min-height: 2.75rem;
-      height: 2.75rem;
-    }
-
-    .device-avatar {
-      width: 2.75rem;
-      height: 2.75rem;
+      min-width: 2.25rem;
+      width: 2.25rem;
+      min-height: 2.25rem;
+      height: 2.25rem;
     }
 
     .menu-item {
       min-height: 2.75rem;
     }
 
-    .btn-action,
     .btn-pill,
+    .btn-action,
     .filter-chip,
-    .section-toggle,
+    .section-toggle {
+      min-height: 2rem;
+    }
+
+    .field,
     .field-search {
       min-height: 2.75rem;
+    }
+
+    .btn,
+    .btn-icon,
+    .btn-send,
+    .btn-pill,
+    .btn-action,
+    .filter-chip,
+    .section-toggle,
+    .device-avatar,
+    .show-all {
+      position: relative;
+    }
+
+    .btn::before,
+    .btn-pill::before,
+    .btn-action::before,
+    .filter-chip::before,
+    .section-toggle::before,
+    .device-avatar::before,
+    .show-all::before {
+      position: absolute;
+      inset: -0.375rem;
+      border-radius: inherit;
+      content: "";
+    }
+
+    .btn-icon::before,
+    .btn-send::before {
+      position: absolute;
+      inset: -0.25rem;
+      border-radius: inherit;
+      content: "";
     }
 
     .btn-action {
@@ -778,6 +862,7 @@
     }
 
     .card-actions {
+      gap: 0.5rem;
       margin-inline: -0.75rem;
     }
 
@@ -838,6 +923,10 @@
         opacity: 0;
         transform: none;
       }
+    }
+
+    .toast[data-leaving="true"] {
+      transition: none;
     }
   }
 

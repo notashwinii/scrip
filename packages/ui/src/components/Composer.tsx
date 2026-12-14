@@ -30,7 +30,7 @@ export function Composer({ onAdd, onAddFiles, inputRef }: ComposerProps) {
 
   return (
     <form
-      className="composer-surface flex items-end gap-2 px-4 py-3 transition-[border-color,box-shadow] duration-150 focus-within:border-accent focus-within:shadow-[0_0_0_3px_var(--link-soft)] has-[textarea:focus-visible]:outline-2 has-[textarea:focus-visible]:outline-offset-2 has-[textarea:focus-visible]:outline-accent"
+      className="composer-surface flex items-end gap-2 px-4 py-3 transition-[border-color,box-shadow] duration-150"
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
