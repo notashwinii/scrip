@@ -164,15 +164,15 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
   const startInvite = useRef(invite);
   startInvite.current = invite;
 
-  // Pairs that already exist skip the choose step: open straight into a fresh invite.
-  // Runs once per mount (and again after StrictMode's simulated remount, which starts a new
-  // session because the unmount cleanup cancels the previous one).
+  // Pairs that already exist skip the choose step: open straight into a fresh invite. Mount
+  // only, so a device that becomes paired from this dialog does not start another invite;
+  // StrictMode's simulated remount starts a new session because the cleanup cancels the first.
+  const startedPaired = useRef(paired);
   useEffect(() => {
-    if (!paired) {
-      return;
+    if (startedPaired.current) {
+      void startInvite.current();
     }
-    void startInvite.current();
-  }, [paired]);
+  }, []);
 
   function answer(approve: boolean) {
     const running = session.current;

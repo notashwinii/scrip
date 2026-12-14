@@ -217,6 +217,16 @@ describe("PairingDialog", () => {
     expect(await screen.findByRole("img", { name: "Invite as a QR code" })).toBeInTheDocument();
   });
 
+  it("does not start another invite when the device becomes paired while open", () => {
+    const m = manualApi();
+    const props = { onClose: vi.fn(), onPaired: vi.fn(), onCopy: vi.fn() };
+    const { rerender } = render(<PairingDialog api={m.api} paired={false} {...props} />);
+    expect(m.api.invite).not.toHaveBeenCalled();
+    rerender(<PairingDialog api={m.api} paired {...props} />);
+    expect(m.api.invite).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Show an invite" })).toBeInTheDocument();
+  });
+
   it("still starts an invite after StrictMode's simulated remount", async () => {
     const m = manualApi();
     render(
