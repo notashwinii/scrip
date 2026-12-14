@@ -1,5 +1,15 @@
 /** Text formatting that is specific to the guest page. */
 
+/** How urgent the room timer is: neutral, amber under five minutes, red under one. */
+export type TimerTone = "neutral" | "warn" | "critical";
+
+export function timerTone(secondsLeft: number): TimerTone {
+  if (!Number.isFinite(secondsLeft)) return "neutral";
+  if (secondsLeft < 60) return "critical";
+  if (secondsLeft < 5 * 60) return "warn";
+  return "neutral";
+}
+
 /** Time left as `H:MM:SS` or `M:SS`; `expired` at or below zero. */
 export function formatCountdown(secondsLeft: number): string {
   if (!Number.isFinite(secondsLeft) || secondsLeft <= 0) return "expired";

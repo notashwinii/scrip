@@ -12,7 +12,6 @@ import "./styles.css";
 import {
   age,
   avatarInitials,
-  avatarTone,
   domainInitial,
   fileBadgeLabel,
   fileBadgeTone,
@@ -31,6 +30,7 @@ import {
   formatCountdown,
   progressRingState,
   shouldSubmitOnEnter,
+  timerTone,
 } from "./format.js";
 import { deviceGlyph, loadingIcon, lockIcon } from "./icons.js";
 import { LinkError, parseLink } from "./link.js";
@@ -200,14 +200,14 @@ function start(): void {
     });
   }
 
-  /** The author chip: `Y` for your own items, a neutral device outline for anyone else. */
+  /** The author chip: the accent for your own items, a neutral device outline for anyone else. */
   function avatarFor(item: RoomItem): HTMLSpanElement {
     const avatar = h("span", {
       className: "avatar avatar-xs",
       attrs: { "aria-hidden": "true" },
     });
     if (item.mine) {
-      avatar.setAttribute("data-tone", avatarTone("You"));
+      avatar.setAttribute("data-tone", "accent");
       avatar.textContent = avatarInitials("You");
     } else {
       avatar.setAttribute("data-tone", "graphite");
@@ -255,7 +255,14 @@ function start(): void {
               },
             },
             [
-              text,
+              h("div", { className: "item-row" }, [
+                h("span", {
+                  className: "text-tile",
+                  text: "T",
+                  attrs: { "aria-hidden": "true", "data-tone": "text" },
+                }),
+                h("div", { className: "item-row-body" }, [text]),
+              ]),
               footerRow(item, createdMs, [copyButton(body.text, item.id, "text", "btn-pill")]),
             ],
           ),
@@ -295,7 +302,7 @@ function start(): void {
                 h("span", {
                   className: "link-monogram",
                   text: domainInitial(title),
-                  attrs: { "aria-hidden": "true" },
+                  attrs: { "aria-hidden": "true", "data-tone": "link" },
                 }),
                 h("div", { className: "item-row-body" }, [
                   h("p", { className: "item-title", text: title }),
@@ -515,7 +522,7 @@ function start(): void {
     }
     timer.textContent = formatCountdown(left);
     timerText.textContent = describeRemaining(left);
-    timer.classList.toggle("soon", left < 5 * 60);
+    timer.dataset.tone = timerTone(left);
   }
 
   const RING_CIRCUMFERENCE = 2 * Math.PI * 15;

@@ -4,6 +4,9 @@
 /*
  * The guest page uses the app's tokens and component classes. What is left here is only the
  * page shell (header lockup, column, feed spacing) and the guest-only transfer ring.
+ *
+ * No dividers and no shadows: the header sits on the canvas by spacing alone, the timer is
+ * plain tabular text, and Leave is a red text button.
  */
 
 * {
@@ -33,7 +36,7 @@ body {
 }
 
 ::selection {
-  background: var(--link-soft);
+  background: var(--selection);
 }
 
 .top {
@@ -41,7 +44,6 @@ body {
   top: var(--safe-top);
   z-index: 30;
   min-height: 3.4375rem;
-  border-bottom: 1px solid var(--line);
 }
 
 .top-inner {
@@ -68,13 +70,21 @@ h1 {
 .brand-lockup {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-1-5);
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.brand-text {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.125rem;
   min-width: 0;
 }
 
 .brand-mark {
-  width: 1.125rem;
-  height: 1.125rem;
+  width: 1.25rem;
+  height: 1.25rem;
   flex-shrink: 0;
   color: var(--ink);
 }
@@ -93,7 +103,7 @@ h1 {
 
 .brand-sub {
   color: var(--muted);
-  font-size: var(--text-13);
+  font-size: var(--text-12);
   font-weight: 500;
   letter-spacing: -0.01em;
   line-height: var(--leading-none);
@@ -102,7 +112,7 @@ h1 {
 .top-tools {
   display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-3);
   margin-left: auto;
 }
 
@@ -110,16 +120,32 @@ h1 {
   margin: 0;
 }
 
-.countdown-pill {
+.countdown-time {
   font-family: var(--font-stack-mono);
+  font-size: var(--text-13);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  cursor: default;
+  color: var(--muted);
+  letter-spacing: 0.01em;
 }
 
-.countdown-pill.soon {
-  background: var(--pin-soft);
-  box-shadow: none;
-  color: var(--pin);
+.countdown-time[data-tone="warn"] {
+  color: var(--warn);
+}
+
+.countdown-time[data-tone="critical"] {
+  color: var(--burn);
+}
+
+/* Leave is a red text button: no box, with the shared coarse-pointer hit area. */
+.leave-button {
+  color: var(--burn);
+  font-weight: 600;
+}
+
+.leave-button:hover:not(:disabled) {
+  color: var(--burn);
+  background: var(--burn-soft);
 }
 
 main {
@@ -176,10 +202,8 @@ main {
   align-items: center;
   gap: var(--space-3);
   padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   background: var(--surface);
-  box-shadow: var(--shadow-card);
 }
 
 .ring {
@@ -191,13 +215,13 @@ main {
 
 .ring-track {
   fill: none;
-  stroke: var(--line-strong);
+  stroke: var(--surface-disabled);
   stroke-width: 3;
 }
 
 .ring-fill {
   fill: none;
-  stroke: var(--ink);
+  stroke: var(--accent);
   stroke-width: 3;
   stroke-linecap: round;
   transition: stroke-dashoffset var(--duration-base) ease;
@@ -243,21 +267,21 @@ progress {
   border: 0;
   border-radius: var(--radius-pill);
   overflow: hidden;
-  background: var(--surface-subtle);
+  background: var(--control);
 }
 
 progress::-webkit-progress-bar {
-  background: var(--surface-subtle);
+  background: var(--control);
   border-radius: var(--radius-pill);
 }
 
 progress::-webkit-progress-value {
-  background: var(--ink);
+  background: var(--accent);
   border-radius: var(--radius-pill);
 }
 
 progress::-moz-progress-bar {
-  background: var(--ink);
+  background: var(--accent);
   border-radius: var(--radius-pill);
 }
 
@@ -282,6 +306,11 @@ progress::-moz-progress-bar {
 .avatar > svg {
   width: 0.75rem;
   height: 0.75rem;
+}
+
+.empty-mark > svg {
+  width: 100%;
+  height: 100%;
 }
 
 .foot {

@@ -33,11 +33,14 @@ export function scripMark(className: string): SVGSVGElement {
   return svg;
 }
 
-/** Mark plus wordmark and a trailing label, hidden from screen readers behind the `h1` text. */
+/** Mark plus a stacked wordmark and trailing label, hidden from screen readers behind the `h1`. */
 export function brandLockup(subtitle: string): HTMLSpanElement {
   const lockup = document.createElement("span");
   lockup.setAttribute("class", "brand-lockup");
   lockup.setAttribute("aria-hidden", "true");
+
+  const text = document.createElement("span");
+  text.setAttribute("class", "brand-text");
 
   const wordmark = document.createElement("span");
   wordmark.setAttribute("class", "brand-wordmark");
@@ -47,6 +50,7 @@ export function brandLockup(subtitle: string): HTMLSpanElement {
   label.setAttribute("class", "brand-sub");
   label.textContent = subtitle;
 
-  lockup.append(scripMark("brand-mark"), wordmark, label);
+  text.append(wordmark, label);
+  lockup.append(scripMark("brand-mark"), text);
   return lockup;
 }

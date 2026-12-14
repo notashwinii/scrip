@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
-import { fileBadgeLabel, formatSize, looksLikeCode } from "@scrip/ui/text";
+import { avatarTone, fileBadgeLabel, formatSize, looksLikeCode } from "@scrip/ui/text";
 import { describe, expect, it } from "vitest";
 import { base64urlDecode, base64urlEncode, fromHex } from "./bytes.js";
 import { CONTENT_SECURITY_POLICY } from "./csp.js";
@@ -10,6 +10,7 @@ import {
   oneLine,
   progressRingState,
   shouldSubmitOnEnter,
+  timerTone,
 } from "./format.js";
 import { type KeyValue, RoomMemory, wipeExpired } from "./storage.js";
 
@@ -32,6 +33,25 @@ describe("countdown", () => {
     expect(describeRemaining(3000)).toBe("50 minutes left.");
     expect(describeRemaining(3600)).toBe("1 hour left.");
     expect(describeRemaining(5460)).toBe("1 hour 31 minutes left.");
+  });
+
+  it("turns the timer amber under five minutes and red under one", () => {
+    expect(timerTone(600)).toBe("neutral");
+    expect(timerTone(5 * 60)).toBe("neutral");
+    expect(timerTone(5 * 60 - 1)).toBe("warn");
+    expect(timerTone(60)).toBe("warn");
+    expect(timerTone(59)).toBe("critical");
+    expect(timerTone(1)).toBe("critical");
+    expect(timerTone(0)).toBe("critical");
+    expect(timerTone(Number.NaN)).toBe("neutral");
+  });
+
+  it("picks the same avatar hue as the app for the same seed", () => {
+    // Shared helper, so a device or author looks the same in both surfaces.
+    expect(avatarTone("arch-laptop")).toBe("indigo");
+    expect(avatarTone("pixel-8")).toBe("teal");
+    expect(avatarTone("workstation")).toBe("amber");
+    expect(avatarTone("pixel-8")).toBe(avatarTone("pixel-8"));
   });
 
   it("formats sizes and one-line labels", () => {
@@ -200,5 +220,23 @@ describe("page hardening", () => {
     const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
     expect(html).toContain('name="referrer" content="no-referrer"');
     expect(html).not.toMatch(/<script(?![^>]*src="\/src\/main\.ts")/);
+    // The timer is plain tabular text (no box or pill) and Leave is a red text button.
+    expect(html).toContain('id="timer" class="countdown-time"');
+    expect(html).not.toContain("countdown-pill");
+    expect(html).toContain('id="leave" type="button" class="btn btn-quiet leave-button"');
+  });
+
+  it("keeps every surface flat: no dividers, no shadows", () => {
+    const read = (path: string): string => readFileSync(new URL(path, import.meta.url), "utf8");
+    const shared = read("../../../packages/ui/src/components.css");
+    const tokens = read("../../../packages/ui/src/tokens.css");
+    const guest = read("./styles.css");
+    for (const css of [shared, guest]) {
+      expect(css).not.toMatch(/box-shadow\s*:/);
+      expect(css).not.toMatch(/drop-shadow\s*\(/);
+      expect(css).not.toMatch(/border\s*:\s*[1-9]/);
+      expect(css).not.toMatch(/border-(?:top|right|bottom|left)\s*:\s*[1-9]/);
+    }
+    expect(tokens).not.toMatch(/--(?:line|shadow)-/);
   });
 });
