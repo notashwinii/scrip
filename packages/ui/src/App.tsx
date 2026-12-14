@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { type Item, type ScripApi, type Status, toApiError } from "./api.js";
+import { type Device, type Item, type ScripApi, type Status, toApiError } from "./api.js";
 import { Composer } from "./components/Composer.js";
 import { Dialog } from "./components/Dialog.js";
 import { Feed, describe } from "./components/Feed.js";
@@ -29,6 +29,7 @@ type Connection =
 export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) {
   const [connection, setConnection] = useState<Connection>({ state: "connecting" });
   const [status, setStatus] = useState<Status | null>(null);
+  const [devices, setDevices] = useState<readonly Device[] | null>(null);
   const [items, setItems] = useState<Item[] | null>(null);
   const [feedError, setFeedError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -42,6 +43,7 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
 
   const query$ = useRef(query);
   const feedSeq = useRef(0);
+  const composerInput = useRef<HTMLTextAreaElement>(null);
   /** Bumped around every scratchpad save, so a read that raced a save is discarded. */
   const padEpoch = useRef(0);
   const up = connection.state === "up";
@@ -64,6 +66,10 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
     },
     [lost, push],
   );
+
+  const openDevices = useCallback(() => {
+    api.devices().then(setDevices, lost);
+  }, [api, lost]);
 
   const loadFeed = useCallback(async () => {
     feedSeq.current += 1;
@@ -287,16 +293,20 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
         query={query}
         syncing={syncing}
         offline={connection.state === "down"}
+        devices={devices}
         onQuery={setQuery}
         onSync={() => void sync()}
         onPair={() => setDialog("pair")}
         onSettings={() => setDialog("settings")}
+        onOpenDevices={openDevices}
       />
       <main className="mx-auto flex max-w-[640px] flex-col gap-3 px-4 pt-4 pb-16">
         {connection.state === "connecting" && (
-          <p className="py-16 text-center text-[13px] text-muted" aria-busy="true">
-            {api.embedded === true ? "Starting Scrip…" : "Connecting to scripd…"}
-          </p>
+          <div className="flex flex-col items-center gap-4 py-16" aria-busy="true">
+            <p className="m-0 text-[13px] text-muted">
+              {api.embedded === true ? "Starting Scrip…" : "Connecting to scripd…"}
+            </p>
+          </div>
         )}
         {connection.state === "down" && (
           <Unreachable
@@ -307,7 +317,11 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
         )}
         {up && (
           <>
-            <Composer onAdd={add} onAddFiles={api.addFiles === undefined ? undefined : addFiles} />
+            <Composer
+              inputRef={composerInput}
+              onAdd={add}
+              onAddFiles={api.addFiles === undefined ? undefined : addFiles}
+            />
             <Scratchpad remote={pad} onSave={savePad} />
             <Feed
               items={items}
@@ -315,6 +329,7 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
               nowMs={nowMs}
               error={feedError}
               busy={busy}
+              onEmptyAction={() => composerInput.current?.focus()}
               onCopy={(text, what) => void copy(text, what)}
               onOpen={(url) => void open(url)}
               onSave={api.saveFile === undefined ? undefined : (item) => void save(item)}
@@ -327,7 +342,7 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
 
       {burning !== null && (
         <Dialog title="Burn this clip?" role="alertdialog" onClose={() => setBurning(null)}>
-          <p className="mb-1 text-[14px] font-medium break-words text-ink">{describe(burning)}</p>
+          <p className="mb-1 text-[15px] font-medium break-words text-ink">{describe(burning)}</p>
           <p className="mb-4 text-[13px] text-muted">Removed from every device permanently.</p>
           <div className="flex gap-2">
             <button type="button" className="btn btn-danger" onClick={() => void burn(burning)}>
@@ -361,6 +376,7 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
           status={status}
           nowMs={nowMs}
           onClose={() => setDialog(null)}
+          onCopy={(text, what) => void copy(text, what)}
           onChanged={(message) => {
             push(message);
             void refresh();

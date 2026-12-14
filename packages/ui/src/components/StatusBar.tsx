@@ -1,5 +1,7 @@
-import { useId } from "react";
-import type { Status } from "../api.js";
+import { type FocusEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
+import type { Device, Status } from "../api.js";
+import { avatarInitials } from "../format.js";
+import { DeviceGlyph, ScripLogo } from "./Logo.js";
 
 export interface StatusBarProps {
   readonly status: Status | null;
@@ -7,10 +9,29 @@ export interface StatusBarProps {
   readonly syncing: boolean;
   /** scripd did not answer. */
   readonly offline?: boolean;
+  /** The mesh's devices, loaded when the device menu opens. */
+  readonly devices?: readonly Device[] | null;
   readonly onQuery: (query: string) => void;
   readonly onSync: () => void;
   readonly onPair: () => void;
   readonly onSettings: () => void;
+  readonly onOpenDevices?: () => void;
+}
+
+/** What the avatar's status dot says: peers reached, alone, spool trouble, or no service. */
+export type MeshState = "synced" | "solo" | "warning" | "offline" | "connecting";
+
+export function meshState(status: Status | null, offline = false): MeshState {
+  if (offline) {
+    return "offline";
+  }
+  if (status === null) {
+    return "connecting";
+  }
+  if (status.spoolLast?.error !== undefined) {
+    return "warning";
+  }
+  return status.paired && status.devices > 1 ? "synced" : "solo";
 }
 
 export function meshLabel(status: Status | null, offline = false): string {
@@ -27,101 +48,166 @@ export function meshLabel(status: Status | null, offline = false): string {
   return others === 1 ? "1 other device" : `${others} other devices`;
 }
 
-/** Device name, real-state sync indicator, search, and device actions on one compact bar. */
+/** Spoken form of the status dot, e.g. `Synced with 1 other device`. */
+export function meshStateLabel(state: MeshState, status: Status | null): string {
+  switch (state) {
+    case "offline":
+      return "Not connected";
+    case "connecting":
+      return "Connecting…";
+    case "solo":
+      return "Only this device";
+    case "warning": {
+      const others = status === null ? 0 : Math.max(0, status.devices - 1);
+      return others === 1
+        ? "Spool warning, 1 other device"
+        : `Spool warning, ${others} other devices`;
+    }
+    case "synced": {
+      const others = status === null ? 0 : Math.max(0, status.devices - 1);
+      return others === 1 ? "Synced with 1 other device" : `Synced with ${others} other devices`;
+    }
+  }
+}
+
+const MENU_ITEM = "[data-menu-item]:not([disabled])";
+
+/** Brand, search, add-device, settings and the device menu on one compact bar. */
 export function StatusBar({
   status,
   query,
   syncing,
   offline = false,
+  devices = null,
   onQuery,
   onSync,
   onPair,
   onSettings,
+  onOpenDevices,
 }: StatusBarProps) {
   const searchId = useId();
-  const spoolError = status?.spoolLast?.error;
-  const others = status === null ? 0 : Math.max(0, status.devices - 1);
-  const dotColor = spoolError !== undefined ? "bg-pin" : "bg-ok";
+  const menuId = useId();
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDialogElement>(null);
+  const state = meshState(status, offline);
+  const stateLabel = meshStateLabel(state, status);
+  const name = status?.deviceName || "Scrip";
+  // No device yet: a neutral device outline says more than the app's own initials.
+  const initials = status === null ? "" : avatarInitials(name);
+
+  // No service, no menu: clear it rather than leave a stale aria-expanded behind.
+  useEffect(() => {
+    if (status === null) {
+      setOpen(false);
+    }
+  }, [status]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    menu.current?.querySelector<HTMLElement>(MENU_ITEM)?.focus();
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) {
+        return;
+      }
+      if (menu.current?.contains(target) || trigger.current?.contains(target)) {
+        return;
+      }
+      setOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => document.removeEventListener("pointerdown", onPointerDown);
+  }, [open]);
+
+  function closeMenu(returnFocus: boolean) {
+    setOpen(false);
+    if (returnFocus) {
+      trigger.current?.focus();
+    }
+  }
+
+  function onMenuKeyDown(event: KeyboardEvent<HTMLDialogElement>) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu(true);
+      return;
+    }
+    if (
+      event.key !== "ArrowDown" &&
+      event.key !== "ArrowUp" &&
+      event.key !== "Home" &&
+      event.key !== "End"
+    ) {
+      return;
+    }
+    const items = [...(menu.current?.querySelectorAll<HTMLElement>(MENU_ITEM) ?? [])];
+    if (items.length === 0) {
+      return;
+    }
+    event.preventDefault();
+    const current = items.indexOf(document.activeElement as HTMLElement);
+    let next = 0;
+    if (event.key === "End") {
+      next = items.length - 1;
+    } else if (event.key === "ArrowDown") {
+      next = current < 0 ? 0 : (current + 1) % items.length;
+    } else if (event.key === "ArrowUp") {
+      next = current <= 0 ? items.length - 1 : current - 1;
+    }
+    items[next]?.focus();
+  }
+
+  function onMenuBlur(event: FocusEvent<HTMLDialogElement>) {
+    const next = event.relatedTarget;
+    if (next instanceof Node && (menu.current?.contains(next) || trigger.current?.contains(next))) {
+      return;
+    }
+    setOpen(false);
+  }
 
   return (
-    <header className="sticky top-[var(--safe-top)] z-30 border-b border-line bg-canvas/90 backdrop-blur-md">
-      <div className="mx-auto flex max-w-[640px] items-center gap-2 px-4 py-2.5">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <h1 className="min-w-0 truncate text-[14px] font-semibold tracking-[-0.01em] text-ink">
-            {status?.deviceName || "Scrip"}
-          </h1>
-          {offline ? (
-            <span className="inline-flex shrink-0 items-center gap-1.5 text-[12px] text-muted">
-              <span aria-hidden="true" className="size-1.5 rounded-full bg-burn" />
-              Not connected
-            </span>
-          ) : status === null ? (
-            <span className="shrink-0 text-[12px] text-muted">Connecting…</span>
-          ) : status.paired ? (
-            <button
-              type="button"
-              className="btn-action shrink-0 gap-1.5 px-2 tabular-nums"
-              onClick={onSync}
-              disabled={syncing}
-              aria-label={`${meshLabel(status)}${
-                spoolError === undefined ? "" : ", the spool has a problem"
-              }. Sync now`}
-              title={spoolError === undefined ? "Sync now" : `Spool: ${spoolError}`}
-            >
-              <span
-                aria-hidden="true"
-                className={`size-1.5 shrink-0 rounded-full ${dotColor} ${syncing ? "animate-pulse" : ""}`}
-              />
-              {syncing ? (
-                <span>Syncing…</span>
-              ) : (
-                <>
-                  <span className="hidden sm:inline">
-                    {others === 1 ? "1 other" : `${others} others`}
-                  </span>
-                  <span className="sm:hidden" aria-hidden="true">
-                    {spoolError === undefined ? others : `${others}!`}
-                  </span>
-                </>
-              )}
-            </button>
-          ) : (
-            <span className="shrink-0 text-[12px] text-muted">{meshLabel(status)}</span>
-          )}
+    <header className="frosted-bar sticky top-[var(--safe-top)] z-30">
+      <div className="mx-auto flex max-w-[640px] flex-wrap items-center gap-x-2 gap-y-2 px-4 py-2.5 sm:flex-nowrap">
+        <h1 className="order-1 min-w-0 shrink-0">
+          <ScripLogo />
+        </h1>
+
+        <div className="order-3 relative w-full sm:order-2 sm:ml-auto sm:w-56">
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 16 16"
+            fill="none"
+            className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-faint"
+          >
+            <circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.4" />
+            <path
+              d="M10.5 10.5L13.5 13.5"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+            />
+          </svg>
+          <label htmlFor={searchId} className="sr-only">
+            Search clips
+          </label>
+          <input
+            id={searchId}
+            type="search"
+            className="field-search w-full rounded-full py-1.5 pr-3 pl-8 text-[13px] text-ink placeholder:text-faint"
+            placeholder="Search"
+            value={query}
+            onChange={(e) => onQuery(e.target.value)}
+          />
         </div>
 
-        <div className="-mr-2 flex shrink-0 items-center gap-1">
-          <div className="relative w-24 sm:w-52">
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 16 16"
-              fill="none"
-              className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint"
-            >
-              <circle cx="7" cy="7" r="4.5" stroke="currentColor" strokeWidth="1.4" />
-              <path
-                d="M10.5 10.5L13.5 13.5"
-                stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinecap="round"
-              />
-            </svg>
-            <label htmlFor={searchId} className="sr-only">
-              Search clips
-            </label>
-            <input
-              id={searchId}
-              type="search"
-              className="field-search w-full rounded-lg border border-transparent bg-surface-subtle py-1.5 pr-2.5 pl-8 text-[13px] text-ink placeholder:text-faint transition-[background-color,border-color,box-shadow] duration-150 focus:border-link focus:bg-surface focus:shadow-[0_0_0_3px_var(--link-soft)] focus:outline-none"
-              placeholder="Search"
-              value={query}
-              onChange={(e) => onQuery(e.target.value)}
-            />
-          </div>
-
+        <div className="order-2 ml-auto -mr-2 flex shrink-0 items-center gap-0.5 sm:order-3 sm:ml-0 sm:mr-0">
           <button
             type="button"
-            className="btn btn-quiet btn-icon shrink-0"
+            className="btn btn-primary hidden shrink-0 gap-1.5 rounded-full px-3 sm:inline-flex"
             onClick={onPair}
             disabled={status === null}
             aria-label="Add device"
@@ -135,11 +221,12 @@ export function StatusBar({
                 strokeLinecap="round"
               />
             </svg>
+            <span className="text-[12px]">Add device</span>
           </button>
 
           <button
             type="button"
-            className="btn btn-quiet btn-icon shrink-0"
+            className="btn btn-quiet btn-icon hidden shrink-0 sm:inline-flex"
             onClick={onSettings}
             disabled={status === null}
             aria-label="Settings"
@@ -155,6 +242,149 @@ export function StatusBar({
               <circle cx="10" cy="10" r="2.3" stroke="currentColor" strokeWidth="1.45" />
             </svg>
           </button>
+
+          <div className="relative shrink-0">
+            <button
+              ref={trigger}
+              type="button"
+              className="device-avatar"
+              onClick={() => {
+                if (open) {
+                  closeMenu(false);
+                } else {
+                  setOpen(true);
+                  onOpenDevices?.();
+                }
+              }}
+              disabled={status === null}
+              aria-label={`Device menu: ${name}, ${stateLabel}`}
+              aria-haspopup="dialog"
+              aria-expanded={open}
+              aria-controls={open ? menuId : undefined}
+              title="Device menu"
+            >
+              <span className="avatar" aria-hidden="true">
+                {initials === "" ? <DeviceGlyph className="size-4" /> : initials}
+                <span className="status-dot" data-state={state} aria-hidden="true" />
+              </span>
+            </button>
+
+            {open && status !== null && (
+              <dialog
+                ref={menu}
+                open
+                id={menuId}
+                aria-label="Device menu"
+                className="popover"
+                onKeyDown={onMenuKeyDown}
+                onBlur={onMenuBlur}
+              >
+                <div className="flex items-center gap-3 px-2.5 pt-2 pb-2">
+                  <span className="avatar avatar-lg" aria-hidden="true">
+                    {initials === "" ? <DeviceGlyph className="size-5" /> : initials}
+                  </span>
+                  <div className="min-w-0">
+                    <p className="truncate text-[15px] font-semibold tracking-[-0.01em] text-ink">
+                      {name}
+                    </p>
+                    <p className="flex items-center gap-1.5 text-[12px] text-muted">
+                      <span className="status-dot" data-state={state} aria-hidden="true" />
+                      {stateLabel}
+                    </p>
+                  </div>
+                </div>
+
+                {devices !== null && devices.length > 0 && (
+                  <div className="mt-1 pt-1">
+                    <p className="menu-heading">Devices</p>
+                    <ul aria-label="Paired devices" className="m-0 list-none p-0">
+                      {devices.map((device) => {
+                        const deviceInitials = avatarInitials(device.name);
+                        return (
+                          <li
+                            key={device.nodeId}
+                            className="flex items-center gap-2.5 px-2.5 py-1.5 text-[12px] text-ink"
+                          >
+                            <span className="avatar avatar-xs" aria-hidden="true">
+                              {deviceInitials === "" ? (
+                                <DeviceGlyph className="size-3" />
+                              ) : (
+                                deviceInitials
+                              )}
+                            </span>
+                            <span className="min-w-0 flex-1 truncate">{device.name}</span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
+
+                <div className="mt-1 pt-1">
+                  <button
+                    type="button"
+                    className="menu-item"
+                    data-menu-item
+                    onClick={() => {
+                      closeMenu(true);
+                      onSync();
+                    }}
+                    disabled={syncing}
+                  >
+                    <svg aria-hidden="true" viewBox="0 0 16 16" className="size-4" fill="none">
+                      <path
+                        d="M13 8a5 5 0 1 1-1.46-3.54M13 2.75V6h-3.25"
+                        stroke="currentColor"
+                        strokeWidth="1.5"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    {syncing ? "Syncing…" : "Sync now"}
+                  </button>
+                  <button
+                    type="button"
+                    className="menu-item"
+                    data-menu-item
+                    onClick={() => {
+                      closeMenu(true);
+                      onPair();
+                    }}
+                  >
+                    <svg aria-hidden="true" viewBox="0 0 16 16" className="size-4" fill="none">
+                      <path
+                        d="M8 3.25v9.5M3.25 8h9.5"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                    Add device
+                  </button>
+                  <button
+                    type="button"
+                    className="menu-item"
+                    data-menu-item
+                    onClick={() => {
+                      closeMenu(true);
+                      onSettings();
+                    }}
+                  >
+                    <svg aria-hidden="true" viewBox="0 0 20 20" className="size-4" fill="none">
+                      <path
+                        d="M8.6 2.5h2.8l.4 2.1 1.5.9 2-.7 1.4 2.4-1.6 1.4v1.8l1.6 1.4-1.4 2.4-2-.7-1.5.9-.4 2.1H8.6l-.4-2.1-1.5-.9-2 .7-1.4-2.4 1.6-1.4V9.1L3.3 7.7l1.4-2.4 2 .7 1.5-.9z"
+                        stroke="currentColor"
+                        strokeWidth="1.45"
+                        strokeLinejoin="round"
+                      />
+                      <circle cx="10" cy="10" r="2.3" stroke="currentColor" strokeWidth="1.45" />
+                    </svg>
+                    Settings
+                  </button>
+                </div>
+              </dialog>
+            )}
+          </div>
         </div>
       </div>
     </header>

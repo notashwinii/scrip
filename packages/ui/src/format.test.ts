@@ -1,6 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { ApiError, toApiError } from "./api.js";
-import { age, expiresIn, formatSize, sortFeed } from "./format.js";
+import {
+  INVITE_TTL_MS,
+  age,
+  avatarInitials,
+  domainInitial,
+  expiresIn,
+  fileBadgeLabel,
+  formatInviteCountdown,
+  formatSize,
+  looksLikeCode,
+  sortFeed,
+} from "./format.js";
 
 describe("sortFeed", () => {
   it("puts pinned items first, then newest first, ties by id", () => {
@@ -48,6 +59,92 @@ describe("expiresIn", () => {
   it("counts down to expiry", () => {
     expect(expiresIn(10 * 86_400_000, 4 * 86_400_000)).toBe("expires in 6d");
     expect(expiresIn(1000, 2000)).toBe("expiring");
+  });
+});
+
+describe("formatInviteCountdown", () => {
+  it("formats minutes and padded seconds and clamps non-positive values", () => {
+    expect(formatInviteCountdown(600)).toBe("10:00");
+    expect(formatInviteCountdown(119)).toBe("1:59");
+    expect(formatInviteCountdown(5.9)).toBe("0:05");
+    expect(formatInviteCountdown(0)).toBe("0:00");
+    expect(formatInviteCountdown(-5)).toBe("0:00");
+    expect(formatInviteCountdown(Number.NaN)).toBe("0:00");
+    expect(formatInviteCountdown(Number.POSITIVE_INFINITY)).toBe("0:00");
+  });
+});
+
+describe("fileBadgeLabel", () => {
+  it("extracts up to four alphanumeric uppercase chars or falls back to FILE", () => {
+    expect(fileBadgeLabel("report.pdf")).toBe("PDF");
+    expect(fileBadgeLabel("photo.jpeg")).toBe("JPEG");
+    expect(fileBadgeLabel("archive.tar.gz")).toBe("GZ");
+    expect(fileBadgeLabel("Makefile")).toBe("FILE");
+    expect(fileBadgeLabel(".hidden")).toBe("FILE");
+    expect(fileBadgeLabel("file.abcdef")).toBe("ABCD");
+  });
+});
+
+describe("avatarInitials", () => {
+  it("extracts one or two uppercase initials, or nothing for the caller's glyph", () => {
+    expect(avatarInitials("arch-laptop")).toBe("AL");
+    expect(avatarInitials("pixel-8")).toBe("P8");
+    expect(avatarInitials("Ashwini's MacBook")).toBe("AM");
+    expect(avatarInitials("iPhone")).toBe("IP");
+    expect(avatarInitials("x")).toBe("X");
+    expect(avatarInitials("  --- ")).toBe("");
+    expect(avatarInitials("")).toBe("");
+    expect(avatarInitials("手机")).toBe("手机");
+    expect(avatarInitials("Émile Zola")).toBe("ÉZ");
+  });
+});
+
+describe("looksLikeCode", () => {
+  it("treats indentation, braces, semicolons and shell prompts as code", () => {
+    expect(looksLikeCode("line one\n  indented two")).toBe(true);
+    expect(looksLikeCode("fn main() {\n  run();\n}")).toBe(true);
+    expect(looksLikeCode("const x = 1;")).toBe(true);
+    expect(looksLikeCode("$ cargo test")).toBe(true);
+    expect(looksLikeCode("  $ ls")).toBe(true);
+  });
+
+  it("recognises shell commands without a prompt", () => {
+    expect(
+      looksLikeCode(
+        "ssh -L 5432:localhost:5432 deploy@10.0.4.12\n# then: psql -h localhost -U app",
+      ),
+    ).toBe(true);
+    expect(looksLikeCode("git status")).toBe(true);
+    expect(looksLikeCode("sudo pacman -Syu")).toBe(true);
+    expect(looksLikeCode("cd ~/projects/me")).toBe(true);
+    expect(looksLikeCode("curl https://example.com")).toBe(true);
+  });
+
+  it("keeps ordinary prose in the sans face", () => {
+    expect(looksLikeCode("meet me at the station at nine")).toBe(false);
+    expect(looksLikeCode("wifi: fridge-5G / the password is on the fridge")).toBe(false);
+    expect(looksLikeCode("buy milk; lemons")).toBe(false);
+    expect(looksLikeCode("a; b")).toBe(false);
+    expect(looksLikeCode("cat food is on the shelf")).toBe(false);
+    expect(looksLikeCode("find the keys before you leave")).toBe(false);
+    expect(looksLikeCode("make dinner at seven")).toBe(false);
+    expect(looksLikeCode("")).toBe(false);
+  });
+});
+
+describe("INVITE_TTL_MS", () => {
+  it("matches the protocol's ten-minute ticket lifetime", () => {
+    expect(INVITE_TTL_MS).toBe(10 * 60_000);
+  });
+});
+
+describe("domainInitial", () => {
+  it("strips www and extracts the leading alphanumeric monogram", () => {
+    expect(domainInitial("rust-lang.org")).toBe("R");
+    expect(domainInitial("www.github.com")).toBe("G");
+    expect(domainInitial("10.0.4.12")).toBe("1");
+    expect(domainInitial("---")).toBe("W");
+    expect(domainInitial("")).toBe("W");
   });
 });
 

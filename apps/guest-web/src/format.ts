@@ -1,4 +1,14 @@
-/** Text formatting for the page. */
+/** Text formatting that is specific to the guest page. */
+
+/** How urgent the room timer is: neutral, amber under five minutes, red under one. */
+export type TimerTone = "neutral" | "warn" | "critical";
+
+export function timerTone(secondsLeft: number): TimerTone {
+  if (!Number.isFinite(secondsLeft)) return "neutral";
+  if (secondsLeft < 60) return "critical";
+  if (secondsLeft < 5 * 60) return "warn";
+  return "neutral";
+}
 
 /** Time left as `H:MM:SS` or `M:SS`; `expired` at or below zero. */
 export function formatCountdown(secondsLeft: number): string {
@@ -21,18 +31,6 @@ export function describeRemaining(secondsLeft: number): string {
   const rest = minutes % 60;
   const h = `${hours} hour${hours === 1 ? "" : "s"}`;
   return rest === 0 ? `${h} left.` : `${h} ${rest} minute${rest === 1 ? "" : "s"} left.`;
-}
-
-export function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KiB", "MiB", "GiB"];
-  let value = bytes / 1024;
-  let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
-    unit++;
-  }
-  return `${value.toFixed(1)} ${units[unit]}`;
 }
 
 /** One line of untrusted text for a label: controls and bidi/format characters removed. */
@@ -67,4 +65,25 @@ export function shouldSubmitOnEnter(event: EnterKeyEvent, coarse: boolean): bool
     return false;
   }
   return (!coarse && !event.shiftKey) || event.ctrlKey || event.metaKey;
+}
+
+/** Clamped 0..100 percentage and SVG stroke-dashoffset for the circular progress ring. */
+export function progressRingState(
+  done: number,
+  total: number,
+  circumference: number,
+): { readonly pct: number; readonly dashoffset: string } | null {
+  if (
+    !Number.isFinite(done) ||
+    !Number.isFinite(total) ||
+    !Number.isFinite(circumference) ||
+    total <= 0
+  ) {
+    return null;
+  }
+  const pct = Math.min(100, Math.max(0, Math.round((done / total) * 100)));
+  return {
+    pct,
+    dashoffset: (circumference * (1 - pct / 100)).toFixed(2),
+  };
 }

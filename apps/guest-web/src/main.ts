@@ -9,21 +9,36 @@
  */
 
 import "./styles.css";
+import {
+  age,
+  avatarInitials,
+  domainInitial,
+  fileBadgeLabel,
+  formatSize,
+  isoTime,
+  looksLikeCode,
+} from "@scrip/ui/text";
+import { brandLockup, scripMark } from "./brand.js";
 import { viewForBlob } from "./bytes.js";
 import { type GuestCard, MAX_CARD_FILE, MAX_CARD_TEXT, isValidMime, textCard } from "./card.js";
 import { CancelledError, type CryptoOps, inlineCrypto, workerCrypto } from "./crypto.js";
 import { describeCard, linkHost } from "./describe.js";
 import { byId, h } from "./dom.js";
-import { describeRemaining, formatCountdown, formatSize, shouldSubmitOnEnter } from "./format.js";
+import {
+  describeRemaining,
+  formatCountdown,
+  progressRingState,
+  shouldSubmitOnEnter,
+  timerTone,
+} from "./format.js";
+import { deviceGlyph, loadingIcon, lockIcon } from "./icons.js";
 import { LinkError, parseLink } from "./link.js";
 import { sanitizeFileName } from "./names.js";
 import { Room, type RoomItem } from "./room.js";
-import { SpoolError, type UploadStage, xhrPut } from "./spool.js";
+import { SpoolError, xhrPut } from "./spool.js";
 import { browserStorage, wipeExpired } from "./storage.js";
 
 const POLL_MS = 5000;
-/** How the page states the size cap (25 MiB minus a little room for the item's header). */
-const CAP_TEXT = "just under 25 MiB";
 
 function nowSecs(): number {
   return Math.floor(Date.now() / 1000);
@@ -72,6 +87,7 @@ function showOnly(id: Panel): void {
   for (const panel of ["room", "nolink", "expired", "closed"]) {
     byId(panel).hidden = panel !== id;
   }
+  byId("leave").hidden = id !== "room";
 }
 
 function dropFragment(): void {
@@ -81,14 +97,18 @@ function dropFragment(): void {
 const storage = browserStorage();
 wipeExpired(storage, nowSecs());
 
+byId("brand").append(brandLockup("Guest room"));
+byId("empty-mark").append(scripMark("empty-mark-svg"));
+
 function start(): void {
   if (location.hash.length <= 1) {
     showOnly("nolink");
     return;
   }
   const list = byId<HTMLUListElement>("items");
-  const empty = byId<HTMLParagraphElement>("empty");
+  const empty = byId<HTMLDivElement>("empty");
   const uploads = byId<HTMLUListElement>("uploads");
+  const ringTpl = document.getElementById("upload-ring-tpl");
   const timer = byId<HTMLSpanElement>("timer");
   const timerText = byId<HTMLSpanElement>("timer-text");
   const timers: ReturnType<typeof setInterval>[] = [];
@@ -118,7 +138,6 @@ function start(): void {
     return;
   }
   showOnly("room");
-  byId("spool").textContent = room.spool.audience;
 
   function stop(): void {
     stopped = true;
@@ -136,10 +155,15 @@ function start(): void {
     if (reason) byId("nolink-reason").textContent = reason;
   }
 
-  function copyButton(text: string, id: string, what: "text" | "link"): HTMLButtonElement {
+  function copyButton(
+    text: string,
+    id: string,
+    what: "text" | "link",
+    className: "btn-pill" | "btn-action" = "btn-action",
+  ): HTMLButtonElement {
     return h("button", {
       text: "Copy",
-      className: "inline-action",
+      className,
       attrs: { type: "button", "aria-label": `Copy ${what}`, "data-focus": `copy-${id}` },
       onClick: () => {
         navigator.clipboard.writeText(text).then(
@@ -165,7 +189,7 @@ function start(): void {
   function previewAction(item: RoomItem, bytes: Uint8Array, mime: string): HTMLElement {
     return h("button", {
       text: "Preview",
-      className: "inline-action",
+      className: "btn-action",
       attrs: { type: "button", "data-focus": `preview-${item.id}` },
       onClick: () => {
         previews.set(item.id, URL.createObjectURL(new Blob([viewForBlob(bytes)], { type: mime })));
@@ -175,38 +199,81 @@ function start(): void {
     });
   }
 
-  function footerRow(metaText: string, buttons: HTMLElement[]): HTMLDivElement {
+  /** The author chip: a neutral monogram for your own items, a device glyph for anyone else. */
+  function avatarFor(item: RoomItem): HTMLSpanElement {
+    const avatar = h("span", {
+      className: "avatar avatar-xs",
+      attrs: { "aria-hidden": "true" },
+    });
+    if (item.mine) {
+      avatar.textContent = avatarInitials("You");
+    } else {
+      avatar.append(deviceGlyph());
+    }
+    return avatar;
+  }
+
+  function timeNode(atMs: number): HTMLTimeElement {
+    const node = h("time", { text: age(Date.now() - atMs) });
+    const stamp = isoTime(atMs);
+    if (stamp !== undefined) node.setAttribute("datetime", stamp);
+    return node;
+  }
+
+  function footerRow(item: RoomItem, atMs: number, buttons: HTMLElement[]): HTMLDivElement {
+    const meta = h("div", { className: "item-meta" }, [avatarFor(item)]);
+    if (item.mine) {
+      meta.append(h("span", { className: "item-author", text: "You" }));
+      meta.append(h("span", { attrs: { "aria-hidden": "true" }, text: "·" }));
+    }
+    meta.append(timeNode(atMs));
     return h("div", { className: "item-foot" }, [
-      h("p", { className: "meta", text: metaText }),
-      buttons.length > 0 ? h("div", { className: "actions" }, buttons) : null,
+      meta,
+      buttons.length > 0 ? h("div", { className: "card-actions" }, buttons) : null,
     ]);
   }
 
   function itemNode(item: RoomItem): HTMLLIElement {
-    const li = h("li", { className: `item${item.mine ? " mine" : ""}` });
-    const who = item.mine ? "You" : "Someone with the link";
+    const li = h("li", {});
     if (item.state === "ready" && item.card) {
       const view = describeCard(item.card);
-      const when = new Date(item.card.createdMs).toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      });
-      const metaText = `${who} · ${when}`;
+      const createdMs = item.card.createdMs;
       const body = item.card.body;
       if (body.kind === "text") {
-        li.append(h("pre", { className: "text", text: body.text }));
-        li.append(footerRow(metaText, [copyButton(body.text, item.id, "text")]));
-      } else if (body.kind === "link") {
+        const text = h("pre", { className: "item-text item-text-scroll", text: body.text });
+        if (looksLikeCode(body.text)) text.setAttribute("data-code", "true");
+        li.append(
+          h(
+            "article",
+            {
+              className: "item-card",
+              attrs: {
+                "aria-label": `Text: ${view.title.length > 60 ? `${view.title.slice(0, 59)}…` : view.title}`,
+              },
+            },
+            [
+              h("div", { className: "item-row" }, [
+                h("span", {
+                  className: "text-tile",
+                  text: "T",
+                  attrs: { "aria-hidden": "true" },
+                }),
+                h("div", { className: "item-row-body" }, [text]),
+              ]),
+              footerRow(item, createdMs, [copyButton(body.text, item.id, "text", "btn-pill")]),
+            ],
+          ),
+        );
+        return li;
+      }
+      if (body.kind === "link") {
         const host = linkHost(body.url);
-        if (host !== "" && host !== body.url) {
-          li.append(h("p", { className: "link-title", text: host }));
-        }
-        li.append(h("p", { className: "link-url", text: body.url }));
-        const buttons: HTMLElement[] = [copyButton(body.url, item.id, "link")];
+        const title = host !== "" ? host : view.title;
+        const buttons: HTMLElement[] = [];
         if (view.href) {
-          buttons.unshift(
+          buttons.push(
             h("a", {
-              className: "inline-action",
+              className: "btn-pill",
               text: "Open",
               attrs: {
                 href: view.href,
@@ -215,83 +282,183 @@ function start(): void {
                 "data-focus": `open-${item.id}`,
               },
             }),
+            copyButton(body.url, item.id, "link"),
           );
+        } else {
+          buttons.push(copyButton(body.url, item.id, "link", "btn-pill"));
         }
-        li.append(footerRow(metaText, buttons));
-      } else if (body.kind === "file") {
         li.append(
-          h("div", { className: "file-row" }, [
-            h("p", { className: "file-name", text: view.title }),
-            h("p", { className: "detail", text: view.detail }),
-          ]),
-        );
-        const previewUrl = view.preview ? previews.get(item.id) : undefined;
-        if (previewUrl) {
-          const img = h("img", {
-            className: "preview",
-            attrs: {
-              src: previewUrl,
-              alt: `Preview of ${view.title}`,
-              tabindex: "-1",
-              "data-focus": `preview-${item.id}`,
+          h(
+            "article",
+            {
+              className: "item-card",
+              attrs: { "aria-label": `Link to ${title}` },
             },
-          });
-          img.addEventListener("error", () => img.remove(), { once: true });
-          li.append(img);
-        }
+            [
+              h("div", { className: "item-row" }, [
+                h("span", {
+                  className: "link-monogram",
+                  text: domainInitial(title),
+                  attrs: { "aria-hidden": "true" },
+                }),
+                h("div", { className: "item-row-body" }, [
+                  h("p", { className: "item-title", text: title }),
+                  h("p", {
+                    className: "item-detail item-detail-link",
+                    text: body.url,
+                    attrs: { title: body.url },
+                  }),
+                ]),
+              ]),
+              footerRow(item, createdMs, buttons),
+            ],
+          ),
+        );
+        return li;
+      }
+      if (body.kind === "file") {
         const buttons: HTMLElement[] = [
           h("button", {
             text: "Download",
-            className: "inline-action",
+            className: "btn-pill btn-pill-accent",
             attrs: { type: "button", "data-focus": `dl-${item.id}` },
             onClick: () => download(body.bytes, view.fileName ?? "file"),
           }),
         ];
+        const previewUrl = view.preview ? previews.get(item.id) : undefined;
         if (view.preview && !previewUrl) {
           buttons.push(previewAction(item, body.bytes, view.preview));
         }
-        li.append(footerRow(metaText, buttons));
+        const preview = previewUrl
+          ? h("img", {
+              className: "item-preview",
+              attrs: {
+                src: previewUrl,
+                alt: `Preview of ${view.title}`,
+                tabindex: "-1",
+                "data-focus": `preview-${item.id}`,
+              },
+            })
+          : null;
+        if (preview) {
+          preview.addEventListener("error", () => preview.remove(), { once: true });
+        }
+        li.append(
+          h(
+            "article",
+            {
+              className: "item-card",
+              attrs: { "aria-label": `File ${view.title}` },
+            },
+            [
+              h("div", { className: "item-row" }, [
+                h("span", {
+                  className: "file-badge",
+                  text: fileBadgeLabel(view.title),
+                  attrs: { "aria-hidden": "true" },
+                }),
+                h("div", { className: "item-row-body" }, [
+                  h("p", {
+                    className: "item-title",
+                    text: view.title,
+                    attrs: { title: view.title },
+                  }),
+                  h("p", { className: "item-detail", text: view.detail }),
+                ]),
+              ]),
+              preview,
+              footerRow(item, createdMs, buttons),
+            ],
+          ),
+        );
+        return li;
       }
       return li;
     }
 
     if (item.state === "large" || item.state === "waiting") {
+      const buttons = [
+        h("button", {
+          text: "Load",
+          className: "btn-pill btn-pill-accent",
+          attrs: { type: "button", "data-focus": `load-${item.id}` },
+          onClick: () => {
+            room.load(item.id).catch((e: unknown) => say(errorText(e)));
+          },
+        }),
+      ];
       li.append(
-        h("div", { className: "file-row" }, [
-          h("p", { className: "file-name", text: "Encrypted item" }),
-          h("p", { className: "detail", text: formatSize(item.size) }),
-        ]),
-      );
-      if (item.error) li.append(h("p", { className: "error", text: item.error }));
-      li.append(
-        footerRow(who, [
-          h("button", {
-            text: "Load",
-            className: "inline-action",
-            attrs: { type: "button", "data-focus": `load-${item.id}` },
-            onClick: () => {
-              room.load(item.id).catch((e: unknown) => say(errorText(e)));
-            },
-          }),
-        ]),
+        h(
+          "article",
+          {
+            className: "item-card",
+            attrs: { "aria-label": "Encrypted item" },
+          },
+          [
+            h("div", { className: "item-row" }, [
+              h(
+                "span",
+                {
+                  className: "file-badge",
+                  attrs: { role: "img", "aria-label": "Encrypted item" },
+                },
+                [lockIcon()],
+              ),
+              h("div", { className: "item-row-body" }, [
+                h("p", { className: "item-title", text: "Encrypted item" }),
+                h("p", { className: "item-detail", text: formatSize(item.size) }),
+              ]),
+            ]),
+            item.error ? h("p", { className: "error", text: item.error }) : null,
+            footerRow(item, item.seenAt, buttons),
+          ],
+        ),
       );
     } else if (item.state === "loading") {
       li.append(
-        h("div", { className: "file-row" }, [
-          h("p", { className: "file-name", text: "Loading item…" }),
-          h("p", { className: "detail", text: formatSize(item.size) }),
-        ]),
+        h(
+          "article",
+          {
+            className: "item-card",
+            attrs: { "aria-label": "Loading item" },
+          },
+          [
+            h("div", { className: "item-row" }, [
+              h(
+                "span",
+                {
+                  className: "file-badge",
+                  attrs: { role: "img", "aria-label": "Loading item" },
+                },
+                [loadingIcon()],
+              ),
+              h("div", { className: "item-row-body" }, [
+                h("p", { className: "item-title", text: "Loading item…" }),
+                h("p", { className: "item-detail", text: formatSize(item.size) }),
+              ]),
+            ]),
+            // Updated in place by `onProgress`, without re-rendering the list.
+            h("progress", {
+              attrs: { max: "100", value: "0", "data-item": item.id, "aria-label": "Loading" },
+            }),
+            footerRow(item, item.seenAt, []),
+          ],
+        ),
       );
-      // Updated in place by `onProgress`, without re-rendering the list.
-      li.append(
-        h("progress", {
-          attrs: { max: "100", value: "0", "data-item": item.id, "aria-label": "Loading" },
-        }),
-      );
-      li.append(footerRow(who, []));
     } else if (item.state === "refused") {
-      li.append(h("p", { className: "error", text: "This item could not be opened." }));
-      li.append(footerRow(who, []));
+      li.append(
+        h(
+          "article",
+          {
+            className: "item-card",
+            attrs: { "aria-label": "Item that could not be opened" },
+          },
+          [
+            h("p", { className: "error", text: "This item could not be opened." }),
+            footerRow(item, item.seenAt, []),
+          ],
+        ),
+      );
     }
     return li;
   }
@@ -313,6 +480,7 @@ function start(): void {
     const signature = JSON.stringify([
       items.map((i) => [i.id, i.state, i.error, i.mine]),
       [...previews.keys()],
+      Math.floor(Date.now() / 60_000),
     ]);
     if (signature === lastRender) return;
     lastRender = signature;
@@ -333,9 +501,9 @@ function start(): void {
       if (status.dataset.kind === "net") {
         say("");
       }
-    } catch (e) {
+    } catch {
       if (!stopped) {
-        say(`${errorText(e)} Retrying…`, { net: true });
+        say("Reconnecting…", { net: true });
       }
     } finally {
       refreshing = false;
@@ -351,53 +519,83 @@ function start(): void {
     }
     timer.textContent = formatCountdown(left);
     timerText.textContent = describeRemaining(left);
-    timer.classList.toggle("soon", left < 5 * 60);
+    timer.dataset.tone = timerTone(left);
   }
 
-  const STAGES: Record<UploadStage, string> = {
-    "proof-of-work": "Preparing room (may take a moment on slower phones)…",
-    uploading: "Sending…",
-  };
+  const RING_CIRCUMFERENCE = 2 * Math.PI * 15;
+  const INITIAL_DASH_OFFSET = (RING_CIRCUMFERENCE * 0.72).toFixed(2);
 
   async function send(card: GuestCard, label: string): Promise<void> {
     const cancel = new AbortController();
-    const stage = h("span", { className: "stage", text: "Encrypting…" });
-    const bar = h("progress", {
-      attrs: { max: "100", value: "0", "aria-label": `Sending ${label}` },
-    });
-    const row = h("li", {}, [
-      h("span", { text: label }),
-      stage,
-      bar,
-      h("button", {
-        text: "Cancel",
-        className: "inline-action",
-        attrs: { type: "button" },
-        onClick: () => cancel.abort(),
-      }),
-    ]);
-    uploads.append(row);
+    let row: HTMLLIElement | null = null;
     try {
+      let ring: SVGSVGElement | null = null;
+      let arc: SVGCircleElement | null = null;
+      if (ringTpl instanceof HTMLTemplateElement) {
+        const ringFragment = ringTpl.content.cloneNode(true) as DocumentFragment;
+        ring = ringFragment.querySelector<SVGSVGElement>("svg");
+        arc = ringFragment.querySelector<SVGCircleElement>(".ring-fill");
+        ring?.setAttribute("aria-label", `Sending ${label}`);
+      }
+
+      const stage = h("p", { className: "upload-stage", text: "Encrypting…" });
+      const sub = h("p", { className: "upload-sub", text: `${label} · Do not close this page` });
+      const meta = h("div", { className: "upload-meta" }, [stage, sub]);
+      const children: (HTMLElement | SVGElement)[] = [];
+      if (ring) children.push(ring);
+      children.push(
+        meta,
+        h("button", {
+          text: "Cancel",
+          className: "btn-action",
+          attrs: { type: "button", "aria-label": `Cancel sending ${label}` },
+          onClick: () => cancel.abort(),
+        }),
+      );
+      row = h("li", { className: "upload-card" }, []);
+      row.append(...children);
+      uploads.append(row);
+
       await room.send(card, {
         signal: cancel.signal,
         onStage: (s) => {
-          stage.textContent = STAGES[s];
+          ring?.classList.add("indeterminate");
+          ring?.removeAttribute("aria-valuenow");
+          arc?.setAttribute("stroke-dashoffset", INITIAL_DASH_OFFSET);
+          if (s === "proof-of-work") {
+            stage.textContent = "Preparing room…";
+            sub.textContent = `${label} · May take a moment on slower phones`;
+          } else {
+            stage.textContent = "Sending…";
+            sub.textContent = `${label} · Do not close this page`;
+          }
         },
         onProgress: (done, total) => {
-          bar.value = total > 0 ? Math.round((done / total) * 100) : 0;
+          const state = progressRingState(done, total, RING_CIRCUMFERENCE);
+          if (!state) return;
+          ring?.classList.remove("indeterminate");
+          ring?.setAttribute("aria-valuenow", String(state.pct));
+          arc?.setAttribute("stroke-dashoffset", state.dashoffset);
+          stage.textContent = `Sending… ${state.pct}%`;
         },
       });
       say(`Sent ${label}`, { transient: true });
     } catch (e) {
       if (!stopped) say(`Could not send ${label}: ${errorText(e)}`);
     } finally {
-      row.remove();
+      row?.remove();
       render();
     }
   }
 
   const textInput = byId<HTMLTextAreaElement>("text");
+  const sendBtn = byId<HTMLButtonElement>("send-btn");
   const sendForm = byId<HTMLFormElement>("send-form");
+  const syncSendButton = (): void => {
+    sendBtn.disabled = textInput.value.trim() === "";
+  };
+  syncSendButton();
+  textInput.addEventListener("input", syncSendButton);
   textInput.addEventListener("keydown", (event) => {
     const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
     if (shouldSubmitOnEnter(event, coarse)) {
@@ -425,6 +623,7 @@ function start(): void {
       return;
     }
     textInput.value = "";
+    syncSendButton();
     void send(card, card.body.kind === "link" ? "link" : "text");
   });
 
@@ -433,7 +632,7 @@ function start(): void {
       if (stopped) return;
       const name = sanitizeFileName(file.name);
       if (file.size > MAX_CARD_FILE) {
-        say(`${name} is too large: max ${CAP_TEXT} (${MAX_CARD_FILE} bytes).`);
+        say(`${name} is too large; the limit is 25 MiB.`);
         continue;
       }
       const bytes = new Uint8Array(await file.arrayBuffer());

@@ -1,4 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
+import { fileBadgeLabel, formatSize, looksLikeCode } from "@scrip/ui/text";
 import { describe, expect, it } from "vitest";
 import { base64urlDecode, base64urlEncode, fromHex } from "./bytes.js";
 import { CONTENT_SECURITY_POLICY } from "./csp.js";
@@ -6,9 +7,10 @@ import { linkHost } from "./describe.js";
 import {
   describeRemaining,
   formatCountdown,
-  formatSize,
   oneLine,
+  progressRingState,
   shouldSubmitOnEnter,
+  timerTone,
 } from "./format.js";
 import { type KeyValue, RoomMemory, wipeExpired } from "./storage.js";
 
@@ -33,12 +35,31 @@ describe("countdown", () => {
     expect(describeRemaining(5460)).toBe("1 hour 31 minutes left.");
   });
 
+  it("turns the timer amber under five minutes and red under one", () => {
+    expect(timerTone(600)).toBe("neutral");
+    expect(timerTone(5 * 60)).toBe("neutral");
+    expect(timerTone(5 * 60 - 1)).toBe("warn");
+    expect(timerTone(60)).toBe("warn");
+    expect(timerTone(59)).toBe("critical");
+    expect(timerTone(1)).toBe("critical");
+    expect(timerTone(0)).toBe("critical");
+    expect(timerTone(Number.NaN)).toBe("neutral");
+  });
+
   it("formats sizes and one-line labels", () => {
     expect(formatSize(0)).toBe("0 B");
     expect(formatSize(1536)).toBe("1.5 KiB");
     expect(formatSize(25 * 1024 * 1024)).toBe("25.0 MiB");
     expect(oneLine("a\n\tb", 10)).toBe("a b");
     expect(oneLine("abcdef", 4)).toBe("abc…");
+  });
+
+  it("reserves the monospace face for text that reads as code", () => {
+    expect(looksLikeCode("line one\n  indented two")).toBe(true);
+    expect(looksLikeCode("fn main() {\n  run();\n}")).toBe(true);
+    expect(looksLikeCode("$ cargo test")).toBe(true);
+    expect(looksLikeCode("meet me at the station")).toBe(false);
+    expect(looksLikeCode("buy milk; lemons")).toBe(false);
   });
 
   it("extracts display hosts safely without echoing invalid URLs", () => {
@@ -65,6 +86,32 @@ describe("countdown", () => {
     expect(shouldSubmitOnEnter({ ...base, ctrlKey: true }, true)).toBe(true);
     expect(shouldSubmitOnEnter({ ...base, metaKey: true }, true)).toBe(true);
     expect(shouldSubmitOnEnter({ ...base, key: "a" }, false)).toBe(false);
+  });
+});
+
+describe("fileBadgeLabel", () => {
+  it("formats uppercase extensions and falls back cleanly", () => {
+    expect(fileBadgeLabel("report.pdf")).toBe("PDF");
+    expect(fileBadgeLabel("photo.jpeg")).toBe("JPEG");
+    expect(fileBadgeLabel("archive.tar.gz")).toBe("GZ");
+    expect(fileBadgeLabel("Makefile")).toBe("FILE");
+    expect(fileBadgeLabel(".hidden")).toBe("FILE");
+    expect(fileBadgeLabel("file.abcdef")).toBe("ABCD");
+    expect(fileBadgeLabel("notes.txt!")).toBe("TXT");
+  });
+});
+
+describe("progressRingState", () => {
+  it("computes clamped percentages, SVG dashoffsets, and guards invalid inputs", () => {
+    expect(progressRingState(0, 100, 100)).toEqual({ pct: 0, dashoffset: "100.00" });
+    expect(progressRingState(50, 100, 100)).toEqual({ pct: 50, dashoffset: "50.00" });
+    expect(progressRingState(100, 100, 100)).toEqual({ pct: 100, dashoffset: "0.00" });
+    expect(progressRingState(-5, 100, 100)).toEqual({ pct: 0, dashoffset: "100.00" });
+    expect(progressRingState(150, 100, 100)).toEqual({ pct: 100, dashoffset: "0.00" });
+    expect(progressRingState(Number.NaN, 100, 100)).toBeNull();
+    expect(progressRingState(10, 0, 100)).toBeNull();
+    expect(progressRingState(10, -1, 100)).toBeNull();
+    expect(progressRingState(10, 100, Number.NaN)).toBeNull();
   });
 });
 
@@ -140,6 +187,15 @@ describe("page hardening", () => {
     }
   });
 
+  it("renders from the app's shared tokens and component classes", () => {
+    const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+    expect(css).toContain('@import "@scrip/ui/tokens.css"');
+    expect(css).toContain('@import "@scrip/ui/components.css"');
+    // No local copies of the tokens: colour, type and radius values live in packages/ui.
+    expect(css).not.toMatch(/--(?:canvas|surface|ink|muted|line|accent|focus)\s*:/);
+    expect(css).not.toMatch(/--text-\d+\s*:/);
+  });
+
   it("never parses room content as HTML and makes no third-party requests", () => {
     const dir = new URL(".", import.meta.url);
     for (const name of readdirSync(dir)) {
@@ -156,5 +212,23 @@ describe("page hardening", () => {
     const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
     expect(html).toContain('name="referrer" content="no-referrer"');
     expect(html).not.toMatch(/<script(?![^>]*src="\/src\/main\.ts")/);
+    // The timer is plain tabular text (no box or pill) and Leave is a red text button.
+    expect(html).toContain('id="timer" class="countdown-time"');
+    expect(html).not.toContain("countdown-pill");
+    expect(html).toContain('id="leave" type="button" class="btn btn-quiet leave-button"');
+  });
+
+  it("keeps every surface flat: no dividers, no shadows", () => {
+    const read = (path: string): string => readFileSync(new URL(path, import.meta.url), "utf8");
+    const shared = read("../../../packages/ui/src/components.css");
+    const tokens = read("../../../packages/ui/src/tokens.css");
+    const guest = read("./styles.css");
+    for (const css of [shared, guest]) {
+      expect(css).not.toMatch(/box-shadow\s*:/);
+      expect(css).not.toMatch(/drop-shadow\s*\(/);
+      expect(css).not.toMatch(/border\s*:\s*[1-9]/);
+      expect(css).not.toMatch(/border-(?:top|right|bottom|left)\s*:\s*[1-9]/);
+    }
+    expect(tokens).not.toMatch(/--(?:line|shadow)-/);
   });
 });

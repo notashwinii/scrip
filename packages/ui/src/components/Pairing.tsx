@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { type PairingCode, type ScripApi, newSessionId, toApiError } from "../api.js";
+import { INVITE_TTL_MS, formatInviteCountdown } from "../format.js";
 import { Dialog } from "./Dialog.js";
 import { QrCode } from "./QrCode.js";
 
@@ -28,8 +29,14 @@ export interface PairingDialogProps {
  * it. Both then show a six-digit code, and the person confirms on each that the codes match.
  */
 export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: PairingDialogProps) {
-  const [step, setStep] = useState<Step>({ at: "choose" });
+  // An already-paired device cannot join, so the invite starts straight away.
+  const [step, setStep] = useState<Step>(() =>
+    paired ? { at: "inviting", ticket: null } : { at: "choose" },
+  );
   const [ticketInput, setTicketInput] = useState("");
+  const [showCode, setShowCode] = useState(false);
+  const [expiresAtMs, setExpiresAtMs] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState(Date.now);
   /** The running pairing session, if any. */
   const session = useRef<string | null>(null);
   const live = useRef(true);
@@ -47,6 +54,24 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
     };
   }, [api]);
 
+  const showInviteCountdown =
+    step.at === "inviting" && step.ticket !== null && expiresAtMs !== null;
+  const remainingSecs =
+    expiresAtMs === null ? 600 : Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000));
+  const inviteExpired = showInviteCountdown && remainingSecs <= 0;
+
+  useEffect(() => {
+    if (!showInviteCountdown || inviteExpired) {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (live.current) {
+        setNowMs(Date.now());
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [showInviteCountdown, inviteExpired]);
+
   function show(next: Step) {
     if (live.current) {
       setStep(next);
@@ -60,6 +85,11 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
     const handlers = {
       onTicket: (ticket: string) => {
         if (session.current === id) {
+          if (live.current) {
+            const now = Date.now();
+            setNowMs(now);
+            setExpiresAtMs(now + INVITE_TTL_MS);
+          }
           show({ at: "inviting", ticket });
         }
       },
@@ -81,6 +111,8 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
   }
 
   async function invite() {
+    setShowCode(false);
+    setExpiresAtMs(null);
     show({ at: "inviting", ticket: null });
     const { id, handlers } = start("invite");
     try {
@@ -129,6 +161,19 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
     }
   }
 
+  const startInvite = useRef(invite);
+  startInvite.current = invite;
+
+  // Pairs that already exist skip the choose step: open straight into a fresh invite. Mount
+  // only, so a device that becomes paired from this dialog does not start another invite;
+  // StrictMode's simulated remount starts a new session because the cleanup cancels the first.
+  const startedPaired = useRef(paired);
+  useEffect(() => {
+    if (startedPaired.current) {
+      void startInvite.current();
+    }
+  }, []);
+
   function answer(approve: boolean) {
     const running = session.current;
     if (running === null) {
@@ -165,26 +210,26 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
       title={title}
       onClose={close}
       role={step.at === "confirm" ? "alertdialog" : "dialog"}
-      focusKey={step.at === "inviting" && step.ticket !== null ? "ticket" : step.at}
+      focusKey={
+        step.at === "inviting" && step.ticket !== null
+          ? inviteExpired
+            ? "invite-expired"
+            : "ticket"
+          : step.at
+      }
     >
       {step.at === "choose" && (
         <div className="flex flex-col gap-2.5">
           <button type="button" className="btn btn-primary w-full" onClick={invite} data-autofocus>
             Show an invite
           </button>
-          {paired ? (
-            <p className="pt-1 text-[12.5px] text-muted">
-              Already in a mesh; this device can only invite.
-            </p>
-          ) : (
-            <button
-              type="button"
-              className="btn w-full"
-              onClick={() => show({ at: "join-form", error: null })}
-            >
-              Join with an invite
-            </button>
-          )}
+          <button
+            type="button"
+            className="btn w-full"
+            onClick={() => show({ at: "join-form", error: null })}
+          >
+            Join with an invite
+          </button>
           <div className="flex pt-1">{cancelButton}</div>
         </div>
       )}
@@ -198,29 +243,59 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
               </p>
               <div className="flex w-full">{cancelButton}</div>
             </>
-          ) : (
-            <>
-              <div className="rounded-xl border border-line bg-white p-2.5">
-                <QrCode text={step.ticket} label="Invite as a QR code" />
-              </div>
-              <p className="w-full rounded-lg bg-surface-subtle px-3 py-2 font-mono text-[11.5px] break-all select-all text-ink">
-                {step.ticket}
+          ) : inviteExpired ? (
+            <div className="flex w-full flex-col gap-3">
+              <p role="alert" className="text-[13px] font-medium text-ink">
+                This invite expired.
               </p>
-              <div className="flex w-full gap-2">
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  data-autofocus
-                  onClick={() => step.ticket !== null && onCopy(step.ticket, "Invite")}
-                >
-                  Copy invite
+              <p className="text-[13px] text-muted">
+                Create a new invite when the other device is ready.
+              </p>
+              <div className="flex gap-2">
+                <button type="button" className="btn btn-primary" data-autofocus onClick={invite}>
+                  New invite
                 </button>
                 {cancelButton}
               </div>
-              <p className="self-start text-[12px] text-muted" aria-live="polite">
-                Scan or paste on the other device · single use, 10 min
-              </p>
-            </>
+            </div>
+          ) : (
+            (() => {
+              const countdownTone = remainingSecs < 120 ? "text-warn" : "text-muted";
+              return (
+                <>
+                  <p className="w-full text-[13px] text-muted">
+                    Scan this QR code on your other device.
+                  </p>
+                  <div className="rounded-2xl bg-white p-4">
+                    <QrCode text={step.ticket} label="Invite as a QR code" />
+                  </div>
+                  <p className={`text-[12px] tabular-nums ${countdownTone}`} aria-live="off">
+                    Expires in {formatInviteCountdown(remainingSecs)} · single use
+                  </p>
+                  <button
+                    type="button"
+                    className="btn btn-quiet text-[13px] text-ink underline decoration-line-strong underline-offset-2 hover:decoration-ink"
+                    onClick={() => setShowCode(!showCode)}
+                  >
+                    {showCode ? "Hide invite code" : "View invite code"}
+                  </button>
+                  {showCode && (
+                    <p className="w-full rounded-xl bg-surface-subtle px-3 py-2 font-mono text-[12px] break-all select-all text-ink">
+                      {step.ticket}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-primary w-full"
+                    data-autofocus
+                    onClick={() => step.ticket !== null && onCopy(step.ticket, "Invite")}
+                  >
+                    Copy invite
+                  </button>
+                  <div className="flex w-full pt-0.5">{cancelButton}</div>
+                </>
+              );
+            })()
           )}
         </div>
       )}
@@ -249,7 +324,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
             onChange={(e) => setTicketInput(e.target.value)}
           />
           {step.error !== null && (
-            <p id={`${inputId}-error`} role="alert" className="text-[13px] text-burn">
+            <p id={`${inputId}-error`} role="alert" className="text-[13px] text-ink">
               {step.error}
             </p>
           )}
@@ -276,12 +351,12 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
 
       {step.at === "confirm" && (
         <div className="flex flex-col gap-3">
-          <p className="text-[13.5px] text-muted">
+          <p className="text-[13px] text-muted">
             {step.role === "join"
               ? "Continue only if the inviting device shows this exact code."
               : `${step.code.peerName || "A device"} wants to join. Approve only if it shows this exact code.`}
           </p>
-          <p className="rounded-xl bg-surface-subtle py-3 text-center font-mono text-[32px] font-semibold tracking-[0.14em] tabular-nums text-ink">
+          <p className="rounded-xl bg-surface-subtle py-3 text-center font-mono text-[28px] font-semibold tracking-[0.14em] tabular-nums text-ink">
             <span aria-hidden="true">{step.code.code}</span>
             <span className="sr-only">
               Code{" "}
@@ -293,7 +368,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
           </p>
           {step.code.native === true ? (
             <>
-              <p className="rounded-lg bg-pin-soft px-3 py-2 text-[12.5px] text-ink">
+              <p className="rounded-lg bg-surface-subtle px-3 py-2 text-[12px] text-ink">
                 Answer in the system dialog Scrip opened. Choose “They differ” if they do not match.
               </p>
               <div className="flex">{cancelButton}</div>
@@ -332,7 +407,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
 
       {step.at === "done" && (
         <div className="flex flex-col gap-3">
-          <p className="text-[13.5px] text-ink">{step.message}</p>
+          <p className="text-[13px] text-ink">{step.message}</p>
           <button
             type="button"
             className="btn btn-primary self-start"
@@ -346,7 +421,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
 
       {step.at === "failed" && (
         <div className="flex flex-col gap-3">
-          <p role="alert" className="text-[13.5px] text-burn">
+          <p role="alert" className="text-[13px] text-ink">
             Pairing stopped: {step.message}
           </p>
           <div className="flex gap-2">

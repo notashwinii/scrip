@@ -3,8 +3,9 @@
  * HTML), with untrusted names sanitized and links checked before they become clickable.
  */
 
+import { formatSize } from "@scrip/ui/text";
 import type { GuestCard } from "./card.js";
-import { formatSize, oneLine } from "./format.js";
+import { oneLine } from "./format.js";
 import { sanitizeFileName } from "./names.js";
 
 /** Picture types the page previews (decoded as images only; never scripts or documents). */

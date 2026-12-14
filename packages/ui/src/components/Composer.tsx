@@ -1,13 +1,15 @@
-import { useId, useState } from "react";
+import { type RefObject, useId, useState } from "react";
 
 export interface ComposerProps {
   readonly onAdd: (text: string) => Promise<boolean>;
   /** Absent where files cannot be picked. */
   readonly onAddFiles?: (() => void) | undefined;
+  /** Lets the empty state put the cursor in the box. */
+  readonly inputRef?: RefObject<HTMLTextAreaElement | null> | undefined;
 }
 
 /** Adds a clip: Enter adds, Shift+Enter starts a new line. */
-export function Composer({ onAdd, onAddFiles }: ComposerProps) {
+export function Composer({ onAdd, onAddFiles, inputRef }: ComposerProps) {
   const id = useId();
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -28,7 +30,7 @@ export function Composer({ onAdd, onAddFiles }: ComposerProps) {
 
   return (
     <form
-      className="card flex items-end gap-1.5 px-3 py-2 transition-[border-color,box-shadow] duration-150 focus-within:border-link focus-within:shadow-[0_0_0_3px_var(--link-soft)] has-[textarea:focus-visible]:outline-2 has-[textarea:focus-visible]:outline-offset-2 has-[textarea:focus-visible]:outline-link"
+      className="composer-surface"
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
@@ -39,10 +41,11 @@ export function Composer({ onAdd, onAddFiles }: ComposerProps) {
       </label>
       <textarea
         id={id}
+        ref={inputRef}
         rows={1}
         value={text}
         placeholder="Add a clip or link…"
-        className="max-h-40 min-h-8 flex-1 resize-none border-0 bg-transparent py-1 text-[14px] leading-[1.45] text-ink placeholder:text-faint [field-sizing:content] focus:outline-none"
+        className="composer-textarea"
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
           const coarse =
@@ -80,10 +83,20 @@ export function Composer({ onAdd, onAddFiles }: ComposerProps) {
       )}
       <button
         type="submit"
-        className="btn btn-primary shrink-0 disabled:opacity-35"
+        className="btn btn-send shrink-0"
         disabled={busy || text.trim() === ""}
+        aria-label="Add clip"
+        title="Add clip"
       >
-        Add
+        <svg aria-hidden="true" viewBox="0 0 16 16" className="size-4" fill="none">
+          <path
+            d="M8 12.25V3.75M4.5 7.25L8 3.75l3.5 3.5"
+            stroke="currentColor"
+            strokeWidth="1.8"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
       </button>
     </form>
   );
