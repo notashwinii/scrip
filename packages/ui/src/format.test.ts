@@ -2,8 +2,12 @@ import { describe, expect, it } from "vitest";
 import { ApiError, toApiError } from "./api.js";
 import {
   age,
+  avatarInitials,
+  avatarTone,
+  domainInitial,
   expiresIn,
   fileBadgeLabel,
+  fileBadgeTone,
   formatInviteCountdown,
   formatSize,
   sortFeed,
@@ -78,6 +82,54 @@ describe("fileBadgeLabel", () => {
     expect(fileBadgeLabel("Makefile")).toBe("FILE");
     expect(fileBadgeLabel(".hidden")).toBe("FILE");
     expect(fileBadgeLabel("file.abcdef")).toBe("ABCD");
+  });
+});
+
+describe("fileBadgeTone", () => {
+  it("maps known file extensions to semantic badge tones", () => {
+    expect(fileBadgeTone("boarding-pass.pdf")).toBe("pdf");
+    expect(fileBadgeTone("shot.PNG")).toBe("image");
+    expect(fileBadgeTone("backup.tar.gz")).toBe("archive");
+    expect(fileBadgeTone("main.rs")).toBe("code");
+    expect(fileBadgeTone("Cargo.toml")).toBe("code");
+    expect(fileBadgeTone("README")).toBe("neutral");
+  });
+});
+
+describe("avatarInitials", () => {
+  it("extracts one or two uppercase initials or falls back to SC", () => {
+    expect(avatarInitials("arch-laptop")).toBe("AL");
+    expect(avatarInitials("pixel-8")).toBe("P8");
+    expect(avatarInitials("Ashwini's MacBook")).toBe("AM");
+    expect(avatarInitials("iPhone")).toBe("IP");
+    expect(avatarInitials("x")).toBe("X");
+    expect(avatarInitials("  --- ")).toBe("SC");
+    expect(avatarInitials("")).toBe("SC");
+    expect(avatarInitials("手机")).toBe("手机");
+    expect(avatarInitials("Émile Zola")).toBe("ÉZ");
+  });
+});
+
+describe("avatarTone", () => {
+  it("hashes seeds deterministically into graphite shades", () => {
+    expect(avatarTone("")).toBe("graphite");
+    const a = avatarTone("arch-laptop");
+    expect(avatarTone("arch-laptop")).toBe(a);
+    expect(["graphite", "ash", "slate", "stone"]).toContain(a);
+    const seen = new Set(
+      ["arch-laptop", "pixel-8", "iphone", "workstation", "server", "ipad"].map(avatarTone),
+    );
+    expect(seen.size).toBeGreaterThan(1);
+  });
+});
+
+describe("domainInitial", () => {
+  it("strips www and extracts the leading alphanumeric monogram", () => {
+    expect(domainInitial("rust-lang.org")).toBe("R");
+    expect(domainInitial("www.github.com")).toBe("G");
+    expect(domainInitial("10.0.4.12")).toBe("1");
+    expect(domainInitial("---")).toBe("W");
+    expect(domainInitial("")).toBe("W");
   });
 });
 

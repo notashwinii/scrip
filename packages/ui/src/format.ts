@@ -85,6 +85,11 @@ export function formatInviteCountdown(seconds: number): string {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
+/** Monochrome graphite shades for device and author avatars (never a rainbow). */
+export type AvatarTone = "graphite" | "ash" | "slate" | "stone";
+
+const AVATAR_TONES: readonly AvatarTone[] = ["graphite", "ash", "slate", "stone"];
+
 /** Short uppercase extension label for a file icon badge (`PDF`, `PNG`, else `FILE`). */
 export function fileBadgeLabel(name: string): string {
   const dot = name.lastIndexOf(".");
@@ -99,4 +104,98 @@ export function fileBadgeLabel(name: string): string {
     return ext.length > 4 ? ext.slice(0, 4) : "FILE";
   }
   return ext;
+}
+
+/** Graphite category for a file-extension tile; the stylesheet keeps every category monochrome. */
+export function fileBadgeTone(name: string): "pdf" | "image" | "code" | "archive" | "neutral" {
+  const label = fileBadgeLabel(name);
+  if (label === "PDF") {
+    return "pdf";
+  }
+  if (
+    label === "PNG" ||
+    label === "JPG" ||
+    label === "JPEG" ||
+    label === "GIF" ||
+    label === "WEBP" ||
+    label === "AVIF" ||
+    label === "HEIC" ||
+    label === "SVG"
+  ) {
+    return "image";
+  }
+  if (
+    label === "ZIP" ||
+    label === "TAR" ||
+    label === "GZ" ||
+    label === "TGZ" ||
+    label === "7Z" ||
+    label === "RAR" ||
+    label === "BZ2" ||
+    label === "XZ"
+  ) {
+    return "archive";
+  }
+  if (
+    label === "RS" ||
+    label === "TS" ||
+    label === "TSX" ||
+    label === "JS" ||
+    label === "JSX" ||
+    label === "JSON" ||
+    label === "MD" ||
+    label === "SH" ||
+    label === "PY" ||
+    label === "GO" ||
+    label === "TOML" ||
+    label === "YAML" ||
+    label === "YML" ||
+    label === "SQL" ||
+    label === "CSS" ||
+    label === "HTML"
+  ) {
+    return "code";
+  }
+  return "neutral";
+}
+
+/** Deterministic 1-2 character uppercase initials for a device or author monogram. */
+export function avatarInitials(name: string): string {
+  const tokens = name
+    .trim()
+    .split(/[\s._-]+/)
+    .filter((token) => /^[\p{L}\p{N}]/u.test(token));
+  if (tokens.length >= 2) {
+    const first = [...(tokens[0] ?? "")][0] ?? "";
+    const second = [...(tokens[1] ?? "")][0] ?? "";
+    const pair = `${first}${second}`.toUpperCase();
+    return pair || "SC";
+  }
+  if (tokens.length === 1) {
+    const clean = [...(tokens[0] ?? "").replace(/[^\p{L}\p{N}]/gu, "")].slice(0, 2).join("");
+    if (clean.length > 0) {
+      return clean.toUpperCase();
+    }
+  }
+  return "SC";
+}
+
+/** Deterministic graphite tone computed from an identity seed via 32-bit FNV-1a. */
+export function avatarTone(seed: string): AvatarTone {
+  if (seed === "") {
+    return "graphite";
+  }
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return AVATAR_TONES[(hash >>> 0) % AVATAR_TONES.length] ?? "graphite";
+}
+
+/** Leading uppercase domain monogram (`rust-lang.org` -> `R`, fallback `W`). */
+export function domainInitial(domain: string): string {
+  const stripped = domain.trim().replace(/^www\./i, "");
+  const match = /[a-zA-Z0-9]/.exec(stripped);
+  return match?.[0]?.toUpperCase() ?? "W";
 }
