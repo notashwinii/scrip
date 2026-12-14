@@ -1,0 +1,27 @@
+{
+	email you@example.com
+	servers {
+		# HTTP/3 is off: the firewall only opens TCP 80 and 443.
+		protocols h1 h2
+		# Slow clients cannot hold connections open. Upload and download bodies are capped by
+		# the spool at about 26 MiB, which these deadlines allow at its 128 KiB/s minimum rate.
+		timeouts {
+			read_header 10s
+			read_body 5m
+			write 5m
+			idle 2m
+		}
+	}
+}
+
+spool.example.com {
+	encode zstd gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		-Server
+	}
+	reverse_proxy 127.0.0.1:8787 {
+		flush_interval -1
+	}
+}

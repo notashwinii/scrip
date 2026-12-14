@@ -1,0 +1,42 @@
+#!/usr/sbin/nft -f
+# Per-IP limits in front of Caddy: at most 64 open connections and 20 new connections a second
+# (bursts of 60) per address on ports 80 and 443. Excess connections are refused before they
+# reach Caddy. Loading this file replaces the table, so it can be applied repeatedly.
+
+table inet scrip_spool
+delete table inet scrip_spool
+
+table inet scrip_spool {
+	set conns4 {
+		type ipv4_addr
+		size 65535
+		flags dynamic
+	}
+	set conns6 {
+		type ipv6_addr
+		size 65535
+		flags dynamic
+	}
+	set rate4 {
+		type ipv4_addr
+		size 65535
+		flags dynamic,timeout
+		timeout 1m
+	}
+	set rate6 {
+		type ipv6_addr
+		size 65535
+		flags dynamic,timeout
+		timeout 1m
+	}
+
+	chain input {
+		type filter hook input priority filter - 1; policy accept;
+		tcp dport != { 80, 443 } accept
+		ct state != new accept
+		meta nfproto ipv4 add @conns4 { ip saddr ct count over 64 } reject with tcp reset
+		meta nfproto ipv6 add @conns6 { ip6 saddr ct count over 64 } reject with tcp reset
+		meta nfproto ipv4 update @rate4 { ip saddr limit rate over 20/second burst 60 packets } reject with tcp reset
+		meta nfproto ipv6 update @rate6 { ip6 saddr limit rate over 20/second burst 60 packets } reject with tcp reset
+	}
+}
