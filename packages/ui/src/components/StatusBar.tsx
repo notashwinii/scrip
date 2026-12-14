@@ -1,7 +1,7 @@
 import { type FocusEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import type { Device, Status } from "../api.js";
 import { avatarInitials, avatarTone } from "../format.js";
-import { ScripLogo } from "./Logo.js";
+import { DeviceGlyph, ScripLogo } from "./Logo.js";
 
 export interface StatusBarProps {
   readonly status: Status | null;
@@ -15,7 +15,6 @@ export interface StatusBarProps {
   readonly onSync: () => void;
   readonly onPair: () => void;
   readonly onSettings: () => void;
-  readonly onCopy: (text: string, what: string) => void;
   readonly onOpenDevices?: () => void;
 }
 
@@ -84,7 +83,6 @@ export function StatusBar({
   onSync,
   onPair,
   onSettings,
-  onCopy,
   onOpenDevices,
 }: StatusBarProps) {
   const searchId = useId();
@@ -96,7 +94,15 @@ export function StatusBar({
   const stateLabel = meshStateLabel(state, status);
   const name = status?.deviceName || "Scrip";
   const tone = avatarTone(name);
-  const shortId = status === null ? "" : status.nodeId.slice(0, 8);
+  // No device yet: a neutral device outline says more than the app's own initials.
+  const initials = status === null ? "" : avatarInitials(name);
+
+  // No service, no menu: clear it rather than leave a stale aria-expanded behind.
+  useEffect(() => {
+    if (status === null) {
+      setOpen(false);
+    }
+  }, [status]);
 
   useEffect(() => {
     if (!open) {
@@ -192,17 +198,17 @@ export function StatusBar({
           <input
             id={searchId}
             type="search"
-            className="field-search w-full rounded-full border border-transparent bg-surface-subtle py-1.5 pr-3 pl-8 text-[13px] text-ink placeholder:text-faint transition-[background-color,border-color,box-shadow] duration-150 focus:border-accent focus:bg-surface focus:shadow-[0_0_0_3px_var(--link-soft)] focus:outline-none"
+            className="field-search w-full rounded-full border border-transparent bg-surface-subtle py-1.5 pr-3 pl-8 text-[13px] text-ink placeholder:text-faint"
             placeholder="Search"
             value={query}
             onChange={(e) => onQuery(e.target.value)}
           />
         </div>
 
-        <div className="order-2 -mr-2 flex shrink-0 items-center gap-0.5 sm:order-3 sm:mr-0">
+        <div className="order-2 ml-auto -mr-2 flex shrink-0 items-center gap-0.5 sm:order-3 sm:ml-0 sm:mr-0">
           <button
             type="button"
-            className="btn btn-quiet shrink-0 gap-1.5 px-2 sm:px-2.5"
+            className="btn btn-quiet hidden shrink-0 gap-1.5 px-2 sm:inline-flex sm:px-2.5"
             onClick={onPair}
             disabled={status === null}
             aria-label="Add device"
@@ -216,12 +222,12 @@ export function StatusBar({
                 strokeLinecap="round"
               />
             </svg>
-            <span className="text-[12.5px]">Add device</span>
+            <span className="text-[12px]">Add device</span>
           </button>
 
           <button
             type="button"
-            className="btn btn-quiet btn-icon shrink-0"
+            className="btn btn-quiet btn-icon hidden shrink-0 sm:inline-flex"
             onClick={onSettings}
             disabled={status === null}
             aria-label="Settings"
@@ -259,9 +265,9 @@ export function StatusBar({
               title="Device menu"
             >
               <span className="avatar" data-tone={tone} aria-hidden="true">
-                {avatarInitials(name)}
+                {initials === "" ? <DeviceGlyph className="size-4" /> : initials}
+                <span className="status-dot" data-state={state} aria-hidden="true" />
               </span>
-              <span className="status-dot" data-state={state} aria-hidden="true" />
             </button>
 
             {open && status !== null && (
@@ -274,58 +280,47 @@ export function StatusBar({
                 onKeyDown={onMenuKeyDown}
                 onBlur={onMenuBlur}
               >
-                <div className="flex items-center gap-3 px-2.5 pt-2 pb-3">
+                <div className="flex items-center gap-3 px-2.5 pt-2 pb-2">
                   <span className="avatar avatar-lg" data-tone={tone} aria-hidden="true">
-                    {avatarInitials(name)}
+                    {initials === "" ? <DeviceGlyph className="size-5" /> : initials}
                   </span>
                   <div className="min-w-0">
-                    <p className="truncate text-[14px] font-semibold tracking-[-0.01em] text-ink">
+                    <p className="truncate text-[15px] font-semibold tracking-[-0.01em] text-ink">
                       {name}
                     </p>
-                    <p className="text-[12px] text-muted">This device</p>
+                    <p className="flex items-center gap-1.5 text-[12px] text-muted">
+                      <span className="status-dot" data-state={state} aria-hidden="true" />
+                      {stateLabel}
+                    </p>
                   </div>
                 </div>
 
-                <div className="mb-1 flex items-center gap-2 px-2.5">
-                  <span className="font-mono text-[11.5px] text-muted">{shortId}</span>
-                  <button
-                    type="button"
-                    className="btn-action"
-                    data-menu-item
-                    onClick={() => onCopy(status.nodeId, "Device id")}
-                    aria-label="Copy device id"
-                  >
-                    Copy
-                  </button>
-                </div>
-
-                <p className="flex items-center gap-2 px-2.5 py-1.5 text-[12px] text-muted">
-                  <span className="status-dot" data-state={state} aria-hidden="true" />
-                  {stateLabel}
-                </p>
-
                 {devices !== null && devices.length > 0 && (
                   <div className="mt-1 border-t border-line pt-1">
-                    <p className="menu-label">Devices</p>
+                    <p className="menu-heading">Devices</p>
                     <ul aria-label="Paired devices" className="m-0 list-none p-0">
-                      {devices.map((device) => (
-                        <li
-                          key={device.nodeId}
-                          className="flex items-center gap-2.5 px-2.5 py-1.5 text-[12.5px] text-ink"
-                        >
-                          <span
-                            className="avatar avatar-xs"
-                            data-tone={avatarTone(device.name)}
-                            aria-hidden="true"
+                      {devices.map((device) => {
+                        const deviceInitials = avatarInitials(device.name);
+                        return (
+                          <li
+                            key={device.nodeId}
+                            className="flex items-center gap-2.5 px-2.5 py-1.5 text-[12px] text-ink"
                           >
-                            {avatarInitials(device.name)}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate">{device.name}</span>
-                          {device.thisDevice && (
-                            <span className="shrink-0 text-[11px] text-muted">This device</span>
-                          )}
-                        </li>
-                      ))}
+                            <span
+                              className="avatar avatar-xs"
+                              data-tone={avatarTone(device.name)}
+                              aria-hidden="true"
+                            >
+                              {deviceInitials === "" ? (
+                                <DeviceGlyph className="size-3" />
+                              ) : (
+                                deviceInitials
+                              )}
+                            </span>
+                            <span className="min-w-0 flex-1 truncate">{device.name}</span>
+                          </li>
+                        );
+                      })}
                     </ul>
                   </div>
                 )}
@@ -336,7 +331,7 @@ export function StatusBar({
                     className="menu-item"
                     data-menu-item
                     onClick={() => {
-                      closeMenu(false);
+                      closeMenu(true);
                       onSync();
                     }}
                     disabled={syncing}
@@ -357,7 +352,7 @@ export function StatusBar({
                     className="menu-item"
                     data-menu-item
                     onClick={() => {
-                      closeMenu(false);
+                      closeMenu(true);
                       onPair();
                     }}
                   >
@@ -376,7 +371,7 @@ export function StatusBar({
                     className="menu-item"
                     data-menu-item
                     onClick={() => {
-                      closeMenu(false);
+                      closeMenu(true);
                       onSettings();
                     }}
                   >

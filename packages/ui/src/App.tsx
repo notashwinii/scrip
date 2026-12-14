@@ -3,7 +3,6 @@ import { type Device, type Item, type ScripApi, type Status, toApiError } from "
 import { Composer } from "./components/Composer.js";
 import { Dialog } from "./components/Dialog.js";
 import { Feed, describe } from "./components/Feed.js";
-import { ScripMark } from "./components/Logo.js";
 import { NoticeStack, useNotices } from "./components/Notices.js";
 import { PairingDialog } from "./components/Pairing.js";
 import { Scratchpad } from "./components/Scratchpad.js";
@@ -299,13 +298,11 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
         onSync={() => void sync()}
         onPair={() => setDialog("pair")}
         onSettings={() => setDialog("settings")}
-        onCopy={(text, what) => void copy(text, what)}
         onOpenDevices={openDevices}
       />
       <main className="mx-auto flex max-w-[640px] flex-col gap-3 px-4 pt-4 pb-16">
         {connection.state === "connecting" && (
           <div className="flex flex-col items-center gap-4 py-16" aria-busy="true">
-            <ScripMark className="size-10 text-faint" />
             <p className="m-0 text-[13px] text-muted">
               {api.embedded === true ? "Starting Scrip…" : "Connecting to scripd…"}
             </p>
@@ -345,7 +342,7 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
 
       {burning !== null && (
         <Dialog title="Burn this clip?" role="alertdialog" onClose={() => setBurning(null)}>
-          <p className="mb-1 text-[14px] font-medium break-words text-ink">{describe(burning)}</p>
+          <p className="mb-1 text-[15px] font-medium break-words text-ink">{describe(burning)}</p>
           <p className="mb-4 text-[13px] text-muted">Removed from every device permanently.</p>
           <div className="flex gap-2">
             <button type="button" className="btn btn-danger" onClick={() => void burn(burning)}>
@@ -379,6 +376,7 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
           status={status}
           nowMs={nowMs}
           onClose={() => setDialog(null)}
+          onCopy={(text, what) => void copy(text, what)}
           onChanged={(message) => {
             push(message);
             void refresh();
@@ -399,7 +397,6 @@ function Unreachable({
   if (embedded) {
     return (
       <section role="alert" className="card mt-6 p-5">
-        <ScripMark className="mb-4 size-9 text-faint" />
         <h2 className="mb-2 text-[15px] font-semibold text-ink">Scrip couldn’t open your clips</h2>
         <p className="mb-4 rounded-lg bg-surface-subtle px-3 py-2 font-mono text-[12px] break-words text-ink">
           {message}
@@ -412,7 +409,6 @@ function Unreachable({
   }
   return (
     <section role="alert" className="card mt-6 p-5">
-      <ScripMark className="mb-4 size-9 text-faint" />
       <h2 className="mb-2 text-[15px] font-semibold text-ink">Scrip can’t reach scripd</h2>
       <p className="mb-3 rounded-lg bg-surface-subtle px-3 py-2 font-mono text-[12px] break-words text-ink">
         {message}

@@ -20,8 +20,11 @@ describe("ScripApp", () => {
     const list = await clips();
     expect(screen.getByRole("heading", { name: "Scrip" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Synced with 1 other device/ })).toBeInTheDocument();
-    const cards = list.getAllByRole("article");
-    expect(cards[0]).toHaveTextContent("Pinned");
+    expect(screen.getByRole("button", { name: /^Pinned/ })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(list.getByText("Recent")).toBeInTheDocument();
     expect(await screen.findByDisplayValue(/groceries/)).toBeInTheDocument();
   });
 
@@ -89,11 +92,8 @@ describe("ScripApp", () => {
     await user.click(within(link).getByRole("button", { name: "Pin" }));
     expect(pin).toHaveBeenCalledWith(expect.any(String), true);
     await waitFor(async () => {
-      const pinned = (await clips())
-        .getAllByRole("article")
-        .filter((a) => within(a).queryByText("Pinned") !== null)
-        .map((a) => a.getAttribute("aria-label"));
-      expect(pinned).toContain("Link to rust-lang.org");
+      const first = (await clips()).getAllByRole("article")[0];
+      expect(first).toHaveAccessibleName("Link to rust-lang.org");
     });
   });
 
@@ -251,6 +251,47 @@ describe("ScripApp", () => {
     await user.click(within(dialog).getByRole("button", { name: "Save spool" }));
     expect(await screen.findByText("Spool set for every device")).toBeInTheDocument();
     expect((await api.status()).spoolUrl).toBe("https://spool.example");
+  });
+
+  it("returns focus to the avatar after a dialog opened from the device menu closes", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi({ seed: true });
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    await clips();
+    const avatar = screen.getByRole("button", { name: /^Device menu:/ });
+
+    await user.click(avatar);
+    await user.click(
+      within(screen.getByRole("dialog", { name: "Device menu" })).getByRole("button", {
+        name: "Settings",
+      }),
+    );
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    await user.click(within(settings).getByRole("button", { name: "Close" }));
+    expect(avatar).toHaveFocus();
+
+    await user.click(avatar);
+    await user.click(
+      within(screen.getByRole("dialog", { name: "Device menu" })).getByRole("button", {
+        name: "Add device",
+      }),
+    );
+    const pairing = await screen.findByRole("dialog", { name: "Add device" });
+    await user.click(within(pairing).getByRole("button", { name: "Cancel" }));
+    expect(avatar).toHaveFocus();
+  });
+
+  it("copies the device id from settings", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi({ seed: true });
+    const copy = vi.spyOn(api, "copyText");
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    await clips();
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    await user.click(within(settings).getByRole("button", { name: "Copy device id" }));
+    expect(copy).toHaveBeenCalledWith((await api.status()).nodeId);
+    expect(await screen.findByText("Device id copied")).toBeInTheDocument();
   });
 
   it("adds files when the Add files button is activated", async () => {

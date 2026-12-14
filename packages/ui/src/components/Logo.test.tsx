@@ -6,7 +6,8 @@ describe("ScripMark", () => {
   it("renders the two quarters with an accessible name when given a title", () => {
     const { container } = render(<ScripMark className="size-8" title="Scrip" />);
     const svg = screen.getByRole("img", { name: "Scrip" });
-    expect(svg).toHaveAttribute("viewBox", "0 0 256 256");
+    // Interface marks crop to the ink; icons and favicons keep the full square.
+    expect(svg).toHaveAttribute("viewBox", "39 39 178 178");
     const paths = container.querySelectorAll("path");
     expect(paths).toHaveLength(2);
     expect(paths[0]).toHaveAttribute("fill", "currentColor");

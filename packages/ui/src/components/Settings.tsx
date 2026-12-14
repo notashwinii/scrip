@@ -8,11 +8,19 @@ export interface SettingsDialogProps {
   readonly status: Status;
   readonly nowMs: number;
   readonly onClose: () => void;
+  readonly onCopy: (text: string, what: string) => void;
   readonly onChanged: (message: string) => void;
 }
 
 /** This device, the mesh's devices, and the mesh-wide spool. */
-export function SettingsDialog({ api, status, nowMs, onClose, onChanged }: SettingsDialogProps) {
+export function SettingsDialog({
+  api,
+  status,
+  nowMs,
+  onClose,
+  onCopy,
+  onChanged,
+}: SettingsDialogProps) {
   const id = useId();
   const [url, setUrl] = useState(status.spoolUrl ?? "");
   const [busy, setBusy] = useState(false);
@@ -71,15 +79,34 @@ export function SettingsDialog({ api, status, nowMs, onClose, onChanged }: Setti
               <li key={d.nodeId} className="flex items-baseline gap-2 py-2 text-[13px]">
                 <span className="min-w-0 truncate text-ink">{d.name || "Unnamed device"}</span>
                 {d.thisDevice && (
-                  <span className="shrink-0 text-[11.5px] text-muted">this device</span>
+                  <span className="shrink-0 text-[12px] text-muted">this device</span>
                 )}
-                <span className="ml-auto shrink-0 font-mono text-[11.5px] tabular-nums text-muted">
+                <span className="ml-auto shrink-0 font-mono text-[12px] tabular-nums text-muted">
                   {d.nodeId.slice(-8)}
                 </span>
               </li>
             ))}
           </ul>
         )}
+      </section>
+
+      <section aria-labelledby={`${id}-id`} className="mb-5">
+        <h3 id={`${id}-id`} className="mb-2 text-[13px] font-semibold text-ink">
+          Device id
+        </h3>
+        <div className="flex items-center gap-2 rounded-xl border border-line bg-surface-subtle/50 px-3.5 py-2">
+          <span className="min-w-0 flex-1 truncate font-mono text-[12px] tabular-nums text-muted">
+            {status.nodeId}
+          </span>
+          <button
+            type="button"
+            className="btn-action shrink-0"
+            onClick={() => onCopy(status.nodeId, "Device id")}
+            aria-label="Copy device id"
+          >
+            Copy
+          </button>
+        </div>
       </section>
 
       <section aria-labelledby={`${id}-spool`}>
@@ -100,7 +127,7 @@ export function SettingsDialog({ api, status, nowMs, onClose, onChanged }: Setti
           </p>
           <input
             id={`${id}-url`}
-            className="field font-mono text-[12.5px]"
+            className="field font-mono text-[12px]"
             type="url"
             inputMode="url"
             placeholder="https://spool.example.com"
