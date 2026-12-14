@@ -32,6 +32,10 @@ Graphite, monochrome. Only burn, synced and warnings carry colour.
 
 Primary actions are ink on light and white on dark. There is no blue in the brand.
 
+The muted quarter (`#9a9aa1` on white, `#6e6e76` on dark) is a decorative logo colour. Logos
+are exempt from WCAG text-contrast rules, so it keeps that value rather than being darkened to
+meet 4.5:1.
+
 ## Geometry
 
 View box `256`:
