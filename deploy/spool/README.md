@@ -8,6 +8,14 @@ These files run `scrip-spool-server` on a small Linux server (Ubuntu 24.04 teste
 | `scrip-spool.service` | `/etc/systemd/system/scrip-spool.service` |
 | `scrip-spool.env.example` | `/etc/scrip-spool.env` (edit it first) |
 | `Caddyfile` | `/etc/caddy/Caddyfile` (edit it first) |
+| `scrip-spool.nft` | `/etc/scrip-spool.nft` |
+| `scrip-spool-firewall.service` | `/etc/systemd/system/scrip-spool-firewall.service` |
+
+The spool expects its proxy to stop slow and abusive clients. Caddy's timeouts in `Caddyfile`
+handle slow ones: 10 seconds to send headers, 5 minutes for a body, and 2 minutes idle. The
+nftables rules in `scrip-spool.nft` handle floods: each IP address gets at most 64 open
+connections and 20 new connections a second (bursts of 60). The spool itself adds proof of work
+for new mailboxes, signed requests and its own transfer slots.
 
 The server needs very little: about 50 MB of memory and almost no CPU. The smallest VM from any
 provider is enough. Disk use is capped by `SCRIP_SPOOL_TOTAL_MIB`, and everything is deleted
@@ -54,8 +62,10 @@ then put your host name and email address in `Caddyfile` and install it:
 
 ```sh
 sudo install -m 0644 Caddyfile /etc/caddy/Caddyfile
+sudo install -m 0644 scrip-spool.nft /etc/scrip-spool.nft
+sudo install -m 0644 scrip-spool-firewall.service /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now scrip-spool
+sudo systemctl enable --now scrip-spool-firewall scrip-spool
 sudo systemctl reload caddy
 ```
 
@@ -63,7 +73,8 @@ sudo systemctl reload caddy
 
 ```sh
 curl https://spool.example.com/healthz      # ok
-systemctl status scrip-spool caddy
+systemctl status scrip-spool scrip-spool-firewall caddy
+sudo nft list table inet scrip_spool
 journalctl -u scrip-spool -f
 ```
 

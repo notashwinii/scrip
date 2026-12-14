@@ -1,0 +1,13 @@
+[Unit]
+Description=Per-IP connection limits for the Scrip spool
+Before=network-pre.target caddy.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/scrip-spool.nft
+ExecStop=/usr/sbin/nft delete table inet scrip_spool
+
+[Install]
+WantedBy=multi-user.target
