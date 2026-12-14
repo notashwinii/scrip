@@ -1,0 +1,46 @@
+[Unit]
+Description=Scrip blind spool
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=scrip-spool
+Group=scrip-spool
+EnvironmentFile=/etc/scrip-spool.env
+ExecStart=/usr/local/bin/scrip-spool-server
+# The server shuts down gracefully on SIGINT.
+KillSignal=SIGINT
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=2
+StateDirectory=scrip-spool
+StateDirectoryMode=0700
+MemoryMax=600M
+LimitNOFILE=65536
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
