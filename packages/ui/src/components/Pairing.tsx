@@ -260,13 +260,13 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
             </div>
           ) : (
             (() => {
-              const countdownTone = remainingSecs < 120 ? "text-pin" : "text-muted";
+              const countdownTone = remainingSecs < 120 ? "text-warn" : "text-muted";
               return (
                 <>
                   <p className="w-full text-[13px] text-muted">
                     Scan this QR code on your other device.
                   </p>
-                  <div className="rounded-2xl border border-line bg-white p-4 shadow-xs">
+                  <div className="rounded-2xl bg-white p-4">
                     <QrCode text={step.ticket} label="Invite as a QR code" />
                   </div>
                   <p className={`text-[12px] tabular-nums ${countdownTone}`} aria-live="off">

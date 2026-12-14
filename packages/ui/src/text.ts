@@ -99,7 +99,7 @@ export function fileBadgeLabel(name: string): string {
 
 export type FileBadgeTone = "pdf" | "image" | "code" | "archive" | "neutral";
 
-/** Graphite category for a file-extension tile; the stylesheet keeps every category monochrome. */
+/** Category for a file-extension tile; each category has one purposeful tint in the stylesheet. */
 export function fileBadgeTone(name: string): FileBadgeTone {
   const label = fileBadgeLabel(name);
   if (label === "PDF") {
@@ -152,10 +152,27 @@ export function fileBadgeTone(name: string): FileBadgeTone {
   return "neutral";
 }
 
-/** Monochrome graphite shades for device and author avatars (never a rainbow). */
-export type AvatarTone = "graphite" | "ash" | "slate" | "stone";
+/** A curated soft hue for device and author avatars: eight colours, never a full rainbow. */
+export type AvatarTone =
+  | "indigo"
+  | "blue"
+  | "teal"
+  | "green"
+  | "amber"
+  | "orange"
+  | "pink"
+  | "purple";
 
-const AVATAR_TONES: readonly AvatarTone[] = ["graphite", "ash", "slate", "stone"];
+const AVATAR_TONES: readonly AvatarTone[] = [
+  "indigo",
+  "blue",
+  "teal",
+  "green",
+  "amber",
+  "orange",
+  "pink",
+  "purple",
+];
 
 /**
  * Deterministic 1-2 character uppercase initials for a device or author monogram. Empty when
@@ -180,17 +197,21 @@ export function avatarInitials(name: string): string {
   return "";
 }
 
-/** Deterministic graphite tone computed from an identity seed via 32-bit FNV-1a. */
+/**
+ * Deterministic soft hue computed from an identity seed via 32-bit FNV-1a. The same name gets
+ * the same hue in the app and on the guest page. An empty seed has no identity, so it falls back
+ * to neutral indigo.
+ */
 export function avatarTone(seed: string): AvatarTone {
   if (seed === "") {
-    return "graphite";
+    return "indigo";
   }
   let hash = 0x811c9dc5;
   for (let i = 0; i < seed.length; i += 1) {
     hash ^= seed.charCodeAt(i);
     hash = Math.imul(hash, 0x01000193);
   }
-  return AVATAR_TONES[(hash >>> 0) % AVATAR_TONES.length] ?? "graphite";
+  return AVATAR_TONES[(hash >>> 0) % AVATAR_TONES.length] ?? "indigo";
 }
 
 /** Leading uppercase domain monogram (`rust-lang.org` -> `R`, fallback `W`). */

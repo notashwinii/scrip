@@ -1,61 +1,102 @@
 /*
- * Scrip design tokens: graphite monochrome on pure white (light) and near-black (dark).
- * Primary actions are ink on light and white on dark; only burn, synced and warnings carry
- * colour. Every text token meets WCAG AA against its surface in both modes.
+ * Scrip design tokens: a flat, grouped Apple-style surface system with purposeful colour.
+ *
+ * There are no hairlines and no shadows anywhere. A surface is separated from its neighbours
+ * by fill colour and spacing alone, so the canvas stays white (or near-black) and only cards,
+ * controls and floating panels carry a tint. Colour is reserved for meaning:
+ *
+ *   indigo  primary interaction (send, add device, selection, focus, progress)
+ *   blue    links and the web
+ *   amber   notes, pinned items and warnings
+ *   red     destructive actions, leaving and urgency
+ *   green   synced / success
+ *
+ * Every text token meets WCAG AA against the surfaces it is used on; the tile and avatar
+ * foregrounds also meet AA on their soft tints. `contrast.test.ts` enforces this.
  *
  * This file is the single source of truth for the desktop app and the zero-install guest page.
  * It is plain CSS (no Tailwind directives) so both builds can import it as-is.
  */
 :root {
+  /* Surfaces: white canvas, soft grouped cards, darker controls, a distinct floating fill. */
   --canvas: #ffffff;
-  --surface: #ffffff;
-  --surface-grouped: #f6f6f7;
-  --surface-subtle: #f0f0f1;
+  --surface: #f4f4f6;
+  --surface-subtle: #ececf0;
+  --surface-hover: #e9e9ee;
+  --surface-elevated: #e8e8ee;
   --surface-disabled: #e7e7e9;
-  --ink-disabled: #8a8a91;
-  --segment-active: #ffffff;
+  --control: #e7e7ec;
+  --control-hover: #dedee4;
+
+  /* Text */
   --ink: #0b0b0d;
+  --ink-disabled: #8a8a91;
   --muted: #5f5f66;
-  --faint: #6b6b72;
-  --line: rgba(11, 11, 13, 0.1);
-  --line-strong: rgba(11, 11, 13, 0.18);
-  --accent: #0b0b0d;
-  --accent-hover: #26262a;
+  --faint: #67676e;
+
+  /* Accent: indigo for the primary action and focus. White text passes AA on this shade. */
+  --accent: #5e5ce6;
+  --accent-hover: #4f4ddb;
+  --accent-soft: rgba(94, 92, 230, 0.12);
   --on-accent: #ffffff;
-  --link: #0b0b0d;
-  --link-soft: rgba(11, 11, 13, 0.08);
-  --focus: #0b0b0d;
-  /* ≥3:1 against white and the grouped surfaces, so the ring is never the only faint cue. */
-  --focus-soft: rgba(11, 11, 13, 0.45);
+  --focus: #5e5ce6;
+  --selection: rgba(94, 92, 230, 0.22);
   --logo-secondary: #9a9aa1;
-  --pin: #8a5300;
-  --pin-soft: rgba(180, 110, 0, 0.12);
+
+  /* Links in running text: the web, blue. */
+  --link: #0057b8;
+
+  /* Semantic states. */
+  --ok: #1a7f37;
   --warn: #8a5300;
   --burn: #b3261e;
   --burn-fill: #b3261e;
   --burn-soft: rgba(179, 38, 30, 0.1);
   --on-burn: #ffffff;
-  --avatar-ring: inset 0 0 0 0.5px rgba(11, 11, 13, 0.08);
+  --pin: #8a5300;
+
+  /* Content-kind tiles: a soft tint with a saturated glyph, never a large saturated area. */
+  --tone-link-bg: #e3f0ff;
+  --tone-link-ink: #0057b8;
+  --tone-text-bg: #fff1d6;
+  --tone-text-ink: #8a5300;
+  --tone-pdf-bg: #ffe6e2;
+  --tone-pdf-ink: #b3261e;
+  --tone-image-bg: #f6e6ff;
+  --tone-image-ink: #8e2bbf;
+  --tone-code-bg: #dff5e6;
+  --tone-code-ink: #146c43;
+  --tone-archive-bg: #f2e9dc;
+  --tone-archive-ink: #7a5a34;
+  --tone-neutral-bg: #ececef;
+  --tone-neutral-ink: #2b2b30;
+
+  /* Avatars: a deterministic soft hue per device or author. */
+  --avatar-indigo-bg: #e7e6ff;
+  --avatar-indigo-ink: #4338ca;
+  --avatar-blue-bg: #e3f0ff;
+  --avatar-blue-ink: #0057b8;
+  --avatar-teal-bg: #d9f4f2;
+  --avatar-teal-ink: #0f6f69;
+  --avatar-green-bg: #dff5e6;
+  --avatar-green-ink: #146c43;
+  --avatar-amber-bg: #fff1d6;
+  --avatar-amber-ink: #8a5300;
+  --avatar-orange-bg: #ffe9dc;
+  --avatar-orange-ink: #a33d00;
+  --avatar-pink-bg: #ffe4ef;
+  --avatar-pink-ink: #b31356;
+  --avatar-purple-bg: #f3e8ff;
+  --avatar-purple-ink: #7a1fbf;
+  --avatar-accent-bg: #e7e6ff;
+  --avatar-accent-ink: #4f46e5;
   --avatar-graphite-bg: #ececef;
   --avatar-graphite-ink: #2b2b30;
-  --avatar-ash-bg: #e2e2e6;
-  --avatar-ash-ink: #333338;
-  --avatar-slate-bg: #d8d8dd;
-  --avatar-slate-ink: #3a3a40;
-  --avatar-stone-bg: #cfcfd5;
-  --avatar-stone-ink: #242428;
-  --ok: #1a7f37;
+
+  /* Floating layers */
   --toast-bg: #0b0b0d;
   --toast-ink: #ffffff;
   --backdrop: rgba(11, 11, 13, 0.32);
-  --shadow-card: 0 1px 2px rgba(11, 11, 13, 0.04), 0 2px 6px -2px rgba(11, 11, 13, 0.05);
-  --shadow-card-hover: 0 2px 4px rgba(11, 11, 13, 0.04), 0 10px 22px -10px rgba(11, 11, 13, 0.16);
-  --shadow-composer: 0 0 0 1px rgba(11, 11, 13, 0.06), 0 2px 6px rgba(11, 11, 13, 0.04), 0 12px 28px
-    -8px rgba(11, 11, 13, 0.08);
-  --shadow-pill: 0 1px 2px rgba(11, 11, 13, 0.06), 0 0 0 1px rgba(11, 11, 13, 0.05);
-  --shadow-dialog: 0 24px 54px -12px rgba(11, 11, 13, 0.24);
-  --shadow-popover: 0 16px 36px -12px rgba(11, 11, 13, 0.22);
-  --shadow-toast: 0 10px 28px -6px rgba(11, 11, 13, 0.28);
 
   /* Radii */
   --radius-xs: 8px;
@@ -100,10 +141,9 @@
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
 
-  /* Focus ring */
+  /* Focus ring: a 2px accent outline, offset, never a border. */
   --focus-ring-width: 2px;
   --focus-ring-offset: 2px;
-  --focus-halo: 3px;
 
   /* Font stacks */
   --font-stack-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Inter",
@@ -125,53 +165,76 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --canvas: #0b0b0d;
-    --surface: #17171a;
-    --surface-grouped: #101012;
+    --surface: #18181b;
     --surface-subtle: #202024;
+    --surface-hover: #26262b;
+    --surface-elevated: #232327;
     --surface-disabled: #2b2b2f;
-    --ink-disabled: #6e6e76;
-    --segment-active: #35353a;
+    --control: #2a2a2f;
+    --control-hover: #303036;
+
     --ink: #ffffff;
+    --ink-disabled: #6e6e76;
     --muted: #a5a5ad;
-    --faint: #8a8a92;
-    --line: rgba(255, 255, 255, 0.1);
-    --line-strong: rgba(255, 255, 255, 0.2);
-    --accent: #ffffff;
-    --accent-hover: #e7e7e9;
+    --faint: #90909a;
+
+    --accent: #7d7aff;
+    --accent-hover: #8f8dff;
+    --accent-soft: rgba(125, 122, 255, 0.16);
     --on-accent: #0b0b0d;
-    --link: #ffffff;
-    --link-soft: rgba(255, 255, 255, 0.14);
-    --focus: #ffffff;
-    --focus-soft: rgba(255, 255, 255, 0.45);
+    --focus: #7d7aff;
+    --selection: rgba(125, 122, 255, 0.3);
     --logo-secondary: #6e6e76;
-    --pin: #f5b544;
-    --pin-soft: rgba(245, 181, 68, 0.14);
+
+    --link: #64b5ff;
+
+    --ok: #4ade80;
     --warn: #f5b544;
     --burn: #ff6b63;
     --burn-fill: #c8352c;
     --burn-soft: rgba(255, 107, 99, 0.14);
-    --avatar-ring: inset 0 0 0 0.5px rgba(255, 255, 255, 0.12);
+    --on-burn: #ffffff;
+    --pin: #f5b544;
+
+    --tone-link-bg: #10243d;
+    --tone-link-ink: #64b5ff;
+    --tone-text-bg: #3a2a0c;
+    --tone-text-ink: #ffb84d;
+    --tone-pdf-bg: #3d1715;
+    --tone-pdf-ink: #ff8a7a;
+    --tone-image-bg: #2f1738;
+    --tone-image-ink: #d99cff;
+    --tone-code-bg: #0f2e1d;
+    --tone-code-ink: #5ee08a;
+    --tone-archive-bg: #2c2318;
+    --tone-archive-ink: #cfae86;
+    --tone-neutral-bg: #26262a;
+    --tone-neutral-ink: #f2f2f4;
+
+    --avatar-indigo-bg: #2a2a55;
+    --avatar-indigo-ink: #a5b4fc;
+    --avatar-blue-bg: #10243d;
+    --avatar-blue-ink: #64b5ff;
+    --avatar-teal-bg: #0f2e2c;
+    --avatar-teal-ink: #4fd1c5;
+    --avatar-green-bg: #0f2e1d;
+    --avatar-green-ink: #5ee08a;
+    --avatar-amber-bg: #3a2a0c;
+    --avatar-amber-ink: #ffb84d;
+    --avatar-orange-bg: #3a2010;
+    --avatar-orange-ink: #ff9d66;
+    --avatar-pink-bg: #3a1428;
+    --avatar-pink-ink: #ff8fc0;
+    --avatar-purple-bg: #2f1738;
+    --avatar-purple-ink: #d99cff;
+    --avatar-accent-bg: #2a2a55;
+    --avatar-accent-ink: #b4b2ff;
     --avatar-graphite-bg: #26262a;
     --avatar-graphite-ink: #f2f2f4;
-    --avatar-ash-bg: #2d2d32;
-    --avatar-ash-ink: #e9e9ed;
-    --avatar-slate-bg: #212125;
-    --avatar-slate-ink: #f7f7f9;
-    --avatar-stone-bg: #333338;
-    --avatar-stone-ink: #ededf0;
-    --ok: #4ade80;
+
     --toast-bg: #f5f5f7;
     --toast-ink: #0b0b0d;
     --backdrop: rgba(0, 0, 0, 0.68);
-    --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 1px 2px rgba(0, 0, 0, 0.4);
-    --shadow-card-hover: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 10px 24px -12px
-      rgba(0, 0, 0, 0.7);
-    --shadow-composer: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 1px rgba(255, 255, 255, 0.09),
-      0 14px 32px -10px rgba(0, 0, 0, 0.65);
-    --shadow-pill: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.35);
-    --shadow-dialog: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 28px 64px -12px rgba(0, 0, 0, 0.78);
-    --shadow-popover: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 20px 44px -12px rgba(0, 0, 0, 0.72);
-    --shadow-toast: 0 12px 32px -6px rgba(0, 0, 0, 0.65);
     color-scheme: dark;
   }
 }

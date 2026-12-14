@@ -152,14 +152,21 @@ describe("INVITE_TTL_MS", () => {
 });
 
 describe("avatarTone", () => {
-  it("hashes seeds deterministically into graphite shades", () => {
-    expect(avatarTone("")).toBe("graphite");
-    const a = avatarTone("arch-laptop");
-    expect(avatarTone("arch-laptop")).toBe(a);
-    expect(["graphite", "ash", "slate", "stone"]).toContain(a);
+  it("hashes seeds deterministically into a curated hue set", () => {
+    expect(avatarTone("")).toBe("indigo");
+    expect(avatarTone("arch-laptop")).toBe("indigo");
+    expect(avatarTone("pixel-8")).toBe("teal");
+    expect(avatarTone("workstation")).toBe("amber");
+    expect(avatarTone("ipad")).toBe("blue");
+    // The same seed always gets the same hue; no random or time-based choice.
+    expect(avatarTone("pixel-8")).toBe(avatarTone("pixel-8"));
+    const hues = ["indigo", "blue", "teal", "green", "amber", "orange", "pink", "purple"];
     const seen = new Set(
       ["arch-laptop", "pixel-8", "iphone", "workstation", "server", "ipad"].map(avatarTone),
     );
+    for (const hue of seen) {
+      expect(hues).toContain(hue);
+    }
     expect(seen.size).toBeGreaterThan(1);
   });
 });

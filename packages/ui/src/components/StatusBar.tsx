@@ -171,7 +171,7 @@ export function StatusBar({
   }
 
   return (
-    <header className="frosted-bar sticky top-[var(--safe-top)] z-30 border-b border-line">
+    <header className="frosted-bar sticky top-[var(--safe-top)] z-30">
       <div className="mx-auto flex max-w-[640px] flex-wrap items-center gap-x-2 gap-y-2 px-4 py-2.5 sm:flex-nowrap">
         <h1 className="order-1 min-w-0 shrink-0">
           <ScripLogo />
@@ -198,7 +198,7 @@ export function StatusBar({
           <input
             id={searchId}
             type="search"
-            className="field-search w-full rounded-full border border-transparent bg-surface-subtle py-1.5 pr-3 pl-8 text-[13px] text-ink placeholder:text-faint"
+            className="field-search w-full rounded-full py-1.5 pr-3 pl-8 text-[13px] text-ink placeholder:text-faint"
             placeholder="Search"
             value={query}
             onChange={(e) => onQuery(e.target.value)}
@@ -208,7 +208,7 @@ export function StatusBar({
         <div className="order-2 ml-auto -mr-2 flex shrink-0 items-center gap-0.5 sm:order-3 sm:ml-0 sm:mr-0">
           <button
             type="button"
-            className="btn btn-quiet hidden shrink-0 gap-1.5 px-2 sm:inline-flex sm:px-2.5"
+            className="btn btn-primary hidden shrink-0 gap-1.5 rounded-full px-3 sm:inline-flex"
             onClick={onPair}
             disabled={status === null}
             aria-label="Add device"
@@ -296,7 +296,7 @@ export function StatusBar({
                 </div>
 
                 {devices !== null && devices.length > 0 && (
-                  <div className="mt-1 border-t border-line pt-1">
+                  <div className="mt-1 pt-1">
                     <p className="menu-heading">Devices</p>
                     <ul aria-label="Paired devices" className="m-0 list-none p-0">
                       {devices.map((device) => {
@@ -325,7 +325,7 @@ export function StatusBar({
                   </div>
                 )}
 
-                <div className="mt-1 border-t border-line pt-1">
+                <div className="mt-1 pt-1">
                   <button
                     type="button"
                     className="menu-item"

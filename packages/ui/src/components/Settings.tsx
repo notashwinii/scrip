@@ -74,7 +74,7 @@ export function SettingsDialog({
           </p>
         )}
         {devices !== null && (
-          <ul className="divide-y divide-line rounded-xl border border-line bg-surface-subtle/50 px-3.5">
+          <ul className="m-0 list-none rounded-xl bg-surface-subtle px-3.5 py-1">
             {devices.map((d) => (
               <li key={d.nodeId} className="flex items-baseline gap-2 py-2 text-[13px]">
                 <span className="min-w-0 truncate text-ink">{d.name || "Unnamed device"}</span>
@@ -94,7 +94,7 @@ export function SettingsDialog({
         <h3 id={`${id}-id`} className="mb-2 text-[13px] font-semibold text-ink">
           Device id
         </h3>
-        <div className="flex items-center gap-2 rounded-xl border border-line bg-surface-subtle/50 px-3.5 py-2">
+        <div className="flex items-center gap-2 rounded-xl bg-surface-subtle px-3.5 py-2">
           <span className="min-w-0 flex-1 truncate font-mono text-[12px] tabular-nums text-muted">
             {status.nodeId}
           </span>

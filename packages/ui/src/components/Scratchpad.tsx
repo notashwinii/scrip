@@ -284,7 +284,7 @@ export function Scratchpad({
   return (
     <section
       aria-labelledby={`${id}-title`}
-      className="pad-surface overflow-hidden transition-[border-color,box-shadow] duration-150"
+      className="pad-surface overflow-hidden transition-[background-color] duration-150"
     >
       <div className="flex items-center gap-2 px-4 pt-3 pb-1.5">
         <h2 id={`${id}-title`} className="m-0 text-[13px] font-semibold tracking-[-0.01em]">

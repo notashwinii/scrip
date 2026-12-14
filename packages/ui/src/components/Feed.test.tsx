@@ -133,7 +133,8 @@ describe("ItemCard", () => {
     expect(a.onPin).toHaveBeenCalledWith(unpinned, true);
     const pinned = { ...unpinned, pinned: true };
     rerender(<ItemCard item={pinned} nowMs={NOW} busy={false} {...a} />);
-    expect(screen.getByText("Pinned")).toBeInTheDocument();
+    // Pinned is marked by the amber section header, not a chip inside each card.
+    expect(screen.queryByText("Pinned")).toBeNull();
     await user.click(screen.getByRole("button", { name: "Unpin" }));
     expect(a.onPin).toHaveBeenLastCalledWith(pinned, false);
     await user.click(screen.getByRole("button", { name: "Burn" }));
@@ -262,8 +263,9 @@ describe("Feed", () => {
     ).toEqual(["Text: a note", "Link to x.example", "File f.txt"]);
   });
 
-  it("gives link and file cards a graphite monogram tile", () => {
+  it("leads every card with a tone tile for its kind", () => {
     const items = [
+      item({ id: "t", kind: "text", text: "a memo" }),
       item({
         id: "l",
         kind: "link",
@@ -276,8 +278,12 @@ describe("Feed", () => {
       item({ id: "f", kind: "file", file: { name: "report.pdf", size: 10, downloaded: true } }),
     ];
     render(<Feed items={items} {...empty} {...actions()} />);
+    const text = screen.getByRole("article", { name: "Text: a memo" });
+    expect(within(text).getByText("T")).toHaveClass("text-tile");
+    expect(within(text).getByText("T")).toHaveAttribute("data-tone", "text");
     const link = screen.getByRole("article", { name: "Link to rust-lang.org" });
     expect(within(link).getByText("R")).toHaveClass("link-monogram");
+    expect(within(link).getByText("R")).toHaveAttribute("data-tone", "link");
     const file = screen.getByRole("article", { name: "File report.pdf" });
     expect(within(file).getByText("PDF")).toHaveAttribute("data-tone", "pdf");
     expect(within(file).getByText("PDF")).toHaveClass("file-badge");

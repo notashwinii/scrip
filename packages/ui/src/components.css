@@ -3,6 +3,9 @@
  *
  * Everything here is plain CSS built from `tokens.css`. Both builds import this file, so a card,
  * pill, avatar or badge renders the same in the app and in a zero-install guest room.
+ *
+ * There are no borders and no shadows: surfaces differ by fill colour and spacing only. Hover
+ * on a fine pointer darkens the fill by one step. Focus is a 2px accent outline with an offset.
  */
 @layer components {
   .logo-secondary {
@@ -11,25 +14,19 @@
 
   .card {
     background: var(--surface);
-    border: 1px solid var(--line);
     border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-card);
   }
 
   .item-card {
-    padding: var(--space-4) var(--space-4) var(--space-3);
+    padding: var(--space-4);
     background: var(--surface);
-    border: 1px solid var(--line);
     border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-card);
   }
 
   .composer-surface,
   .pad-surface {
     background: var(--surface);
-    border: 1px solid transparent;
-    border-radius: var(--radius-xl);
-    box-shadow: var(--shadow-composer);
+    border-radius: var(--radius-lg);
   }
 
   .composer-surface {
@@ -37,27 +34,13 @@
     align-items: flex-end;
     gap: var(--space-2);
     padding: var(--space-3) var(--space-4);
-    transition: border-color var(--duration-fast) ease, box-shadow var(--duration-fast) ease;
+    transition: background-color var(--duration-fast) ease;
   }
 
-  /*
-   * One focus cue for every text container: the normal edge plus a single soft ring.
-   * No border-to-ink and no extra outline, so a focused box is never drawn twice.
-   */
   .composer-surface:focus-within,
   .pad-surface:focus-within {
-    border-color: var(--line);
-    box-shadow: 0 0 0 var(--focus-halo) var(--focus-soft), var(--shadow-composer);
-  }
-
-  .pad-surface {
-    border-radius: var(--radius-lg);
-    border-color: var(--line);
-    box-shadow: var(--shadow-card);
-  }
-
-  .pad-surface:focus-within {
-    box-shadow: 0 0 0 var(--focus-halo) var(--focus-soft), var(--shadow-card);
+    outline: var(--focus-ring-width) solid var(--focus);
+    outline-offset: var(--focus-ring-offset);
   }
 
   .composer-textarea {
@@ -85,22 +68,42 @@
     outline: none;
   }
 
-  .file-badge {
+  /*
+   * Every card leads with one tone tile: a link monogram, a file extension or a text glyph.
+   * The tile is a soft tint with a saturated glyph, never a large saturated area.
+   */
+  .file-badge,
+  .link-monogram,
+  .text-tile {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 2.375rem;
-    height: 2.375rem;
+    width: 2.5rem;
+    height: 2.5rem;
     flex-shrink: 0;
     border-radius: var(--radius-md);
-    border: 1px solid color-mix(in srgb, var(--ink) 12%, transparent);
-    background: color-mix(in srgb, var(--ink) 4%, var(--surface));
-    color: var(--muted);
+    background: var(--tone-neutral-bg);
+    color: var(--tone-neutral-ink);
+    user-select: none;
+  }
+
+  .file-badge {
     font-family: var(--font-stack-mono);
     font-size: var(--text-11);
     font-weight: 700;
     letter-spacing: 0.04em;
-    user-select: none;
+  }
+
+  .link-monogram {
+    font-size: var(--text-17);
+    font-weight: 600;
+    letter-spacing: -0.02em;
+  }
+
+  .text-tile {
+    font-family: var(--font-stack-sans);
+    font-size: var(--text-17);
+    font-weight: 600;
   }
 
   .file-badge > svg {
@@ -108,40 +111,41 @@
     height: var(--space-4);
   }
 
+  .file-badge[data-tone="link"],
+  .link-monogram[data-tone="link"] {
+    background: var(--tone-link-bg);
+    color: var(--tone-link-ink);
+  }
+
+  .file-badge[data-tone="text"],
+  .text-tile[data-tone="text"] {
+    background: var(--tone-text-bg);
+    color: var(--tone-text-ink);
+  }
+
   .file-badge[data-tone="pdf"] {
-    background: color-mix(in srgb, var(--ink) 14%, var(--surface));
-    color: var(--ink);
-  }
-
-  .file-badge[data-tone="archive"] {
-    background: color-mix(in srgb, var(--ink) 10%, var(--surface));
-    color: var(--ink);
-  }
-
-  .file-badge[data-tone="code"] {
-    background: color-mix(in srgb, var(--ink) 7%, var(--surface));
-    color: var(--ink);
+    background: var(--tone-pdf-bg);
+    color: var(--tone-pdf-ink);
   }
 
   .file-badge[data-tone="image"] {
-    background: color-mix(in srgb, var(--ink) 5%, var(--surface));
+    background: var(--tone-image-bg);
+    color: var(--tone-image-ink);
   }
 
-  .link-monogram {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 2.375rem;
-    height: 2.375rem;
-    flex-shrink: 0;
-    border-radius: var(--radius-md);
-    border: 1px solid color-mix(in srgb, var(--ink) 12%, transparent);
-    background: color-mix(in srgb, var(--ink) 5%, var(--surface));
-    color: var(--ink);
-    font-size: var(--text-15);
-    font-weight: 600;
-    letter-spacing: -0.02em;
-    user-select: none;
+  .file-badge[data-tone="code"] {
+    background: var(--tone-code-bg);
+    color: var(--tone-code-ink);
+  }
+
+  .file-badge[data-tone="archive"] {
+    background: var(--tone-archive-bg);
+    color: var(--tone-archive-ink);
+  }
+
+  .file-badge[data-tone="neutral"] {
+    background: var(--tone-neutral-bg);
+    color: var(--tone-neutral-ink);
   }
 
   .avatar {
@@ -156,7 +160,6 @@
     flex-shrink: 0;
     border-radius: var(--radius-pill);
     background: var(--avatar-bg);
-    box-shadow: var(--avatar-ring);
     color: var(--avatar-ink);
     font-size: var(--text-11);
     font-weight: 600;
@@ -164,24 +167,54 @@
     user-select: none;
   }
 
+  .avatar[data-tone="indigo"] {
+    --avatar-bg: var(--avatar-indigo-bg);
+    --avatar-ink: var(--avatar-indigo-ink);
+  }
+
+  .avatar[data-tone="blue"] {
+    --avatar-bg: var(--avatar-blue-bg);
+    --avatar-ink: var(--avatar-blue-ink);
+  }
+
+  .avatar[data-tone="teal"] {
+    --avatar-bg: var(--avatar-teal-bg);
+    --avatar-ink: var(--avatar-teal-ink);
+  }
+
+  .avatar[data-tone="green"] {
+    --avatar-bg: var(--avatar-green-bg);
+    --avatar-ink: var(--avatar-green-ink);
+  }
+
+  .avatar[data-tone="amber"] {
+    --avatar-bg: var(--avatar-amber-bg);
+    --avatar-ink: var(--avatar-amber-ink);
+  }
+
+  .avatar[data-tone="orange"] {
+    --avatar-bg: var(--avatar-orange-bg);
+    --avatar-ink: var(--avatar-orange-ink);
+  }
+
+  .avatar[data-tone="pink"] {
+    --avatar-bg: var(--avatar-pink-bg);
+    --avatar-ink: var(--avatar-pink-ink);
+  }
+
+  .avatar[data-tone="purple"] {
+    --avatar-bg: var(--avatar-purple-bg);
+    --avatar-ink: var(--avatar-purple-ink);
+  }
+
+  .avatar[data-tone="accent"] {
+    --avatar-bg: var(--avatar-accent-bg);
+    --avatar-ink: var(--avatar-accent-ink);
+  }
+
   .avatar[data-tone="graphite"] {
     --avatar-bg: var(--avatar-graphite-bg);
     --avatar-ink: var(--avatar-graphite-ink);
-  }
-
-  .avatar[data-tone="ash"] {
-    --avatar-bg: var(--avatar-ash-bg);
-    --avatar-ink: var(--avatar-ash-ink);
-  }
-
-  .avatar[data-tone="slate"] {
-    --avatar-bg: var(--avatar-slate-bg);
-    --avatar-ink: var(--avatar-slate-ink);
-  }
-
-  .avatar[data-tone="stone"] {
-    --avatar-bg: var(--avatar-stone-bg);
-    --avatar-ink: var(--avatar-stone-ink);
   }
 
   .avatar-xs {
@@ -244,12 +277,13 @@
     background: var(--faint);
   }
 
-  /* Pinned to the avatar itself, so the badge stays on its corner at every touch size. */
+  /* Pinned to the avatar itself, cut out of it with a canvas-coloured outline (not a shadow). */
   .avatar .status-dot {
     position: absolute;
     right: -1px;
     bottom: -1px;
-    box-shadow: 0 0 0 2px var(--canvas);
+    outline: 2px solid var(--canvas);
+    outline-offset: 0;
   }
 
   .popover {
@@ -266,11 +300,9 @@
     overscroll-behavior: contain;
     margin: 0;
     padding: 0.375rem;
-    border: 1px solid var(--line);
     border-radius: var(--radius-lg);
-    background: var(--surface);
+    background: var(--surface-elevated);
     color: var(--ink);
-    box-shadow: var(--shadow-popover);
     transform-origin: top right;
     opacity: 1;
     transform: scale(1);
@@ -339,7 +371,7 @@
   .empty-mark {
     width: 4.5rem;
     height: 4.5rem;
-    color: var(--line-strong);
+    color: var(--surface-disabled);
   }
 
   .empty-mark .logo-secondary {
@@ -354,8 +386,8 @@
     min-height: 2rem;
     padding: 0 var(--space-3);
     border-radius: var(--radius-sm);
-    border: 1px solid var(--line);
-    background: var(--surface);
+    border: 0;
+    background: var(--control);
     color: var(--ink);
     font: inherit;
     font-weight: 500;
@@ -364,10 +396,8 @@
     cursor: pointer;
     user-select: none;
     margin: 0;
-    transition:
-      background-color var(--duration-fast) ease, border-color var(--duration-fast) ease,
-      color var(--duration-fast) ease, opacity var(--duration-fast) ease,
-      transform var(--duration-fast) var(--ease-out);
+    transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease, opacity
+      var(--duration-fast) ease, transform var(--duration-fast) var(--ease-out);
   }
 
   .btn:active:not(:disabled) {
@@ -382,12 +412,10 @@
 
   .btn-primary {
     background: var(--accent);
-    border-color: var(--accent);
     color: var(--on-accent);
   }
 
   .btn-quiet {
-    border-color: transparent;
     background: transparent;
     color: var(--muted);
   }
@@ -408,20 +436,17 @@
     padding: 0;
     border-radius: var(--radius-pill);
     background: var(--accent);
-    border-color: var(--accent);
     color: var(--on-accent);
   }
 
   .btn-send:disabled {
-    background: var(--surface-subtle);
-    border-color: var(--line);
+    background: var(--surface-disabled);
     color: var(--faint);
     opacity: 1;
   }
 
   .btn-danger {
     background: var(--burn-fill);
-    border-color: var(--burn-fill);
     color: var(--on-burn);
   }
 
@@ -433,9 +458,8 @@
     padding: 0 var(--space-3);
     border-radius: var(--radius-pill);
     border: 0;
-    background: var(--surface);
-    box-shadow: var(--shadow-pill);
-    color: var(--ink);
+    background: var(--accent);
+    color: var(--on-accent);
     font: inherit;
     font-size: var(--text-12);
     font-weight: 500;
@@ -464,7 +488,7 @@
     min-height: 1.75rem;
     padding: 0 var(--space-2-5);
     border-radius: var(--radius-pill);
-    border: 1px solid transparent;
+    border: 0;
     background: transparent;
     color: var(--muted);
     font: inherit;
@@ -486,6 +510,11 @@
     opacity: 0.45;
     cursor: default;
     transform: none;
+  }
+
+  /* Destructive text carries colour at rest, not only on hover. */
+  .btn-action-danger {
+    color: var(--burn);
   }
 
   .card-actions {
@@ -510,14 +539,18 @@
     border-radius: var(--radius-pill);
     border: 0;
     background: transparent;
-    color: inherit;
+    color: var(--muted);
     font: inherit;
     font-size: var(--text-12);
     font-weight: 500;
     cursor: pointer;
     user-select: none;
-    transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease,
-      box-shadow var(--duration-fast) ease;
+    transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
+  }
+
+  .filter-chip[aria-pressed="true"] {
+    background: var(--accent);
+    color: var(--on-accent);
   }
 
   .section-toggle {
@@ -535,16 +568,22 @@
     user-select: none;
   }
 
+  .pin-glyph {
+    width: 0.875rem;
+    height: 0.875rem;
+    flex-shrink: 0;
+    color: var(--pin);
+  }
+
   .field {
     width: 100%;
-    border: 1px solid var(--line);
+    border: 0;
     border-radius: var(--radius-sm);
-    background: var(--surface);
+    background: var(--control);
     color: var(--ink);
     padding: var(--space-2) var(--space-3);
     font: inherit;
-    transition: border-color var(--duration-fast) ease, box-shadow var(--duration-fast) ease,
-      background-color var(--duration-fast) ease;
+    transition: background-color var(--duration-fast) ease;
   }
 
   .field::placeholder {
@@ -552,21 +591,19 @@
   }
 
   .field:focus {
-    outline: none;
-    border-color: var(--line-strong);
-    box-shadow: 0 0 0 var(--focus-halo) var(--focus-soft);
+    outline: var(--focus-ring-width) solid var(--focus);
+    outline-offset: var(--focus-ring-offset);
   }
 
   .field-search {
-    transition: background-color var(--duration-fast) ease, border-color var(--duration-fast) ease,
-      box-shadow var(--duration-fast) ease;
+    background: var(--surface-subtle);
+    transition: background-color var(--duration-fast) ease;
   }
 
   .field-search:focus {
-    outline: none;
-    border-color: var(--line);
-    background: var(--surface);
-    box-shadow: 0 0 0 var(--focus-halo) var(--focus-soft);
+    outline: var(--focus-ring-width) solid var(--focus);
+    outline-offset: var(--focus-ring-offset);
+    background: var(--surface-subtle);
   }
 
   .show-all {
@@ -595,10 +632,10 @@
   }
 
   .dialog-panel {
+    background: var(--surface-elevated);
     transform-origin: center;
     opacity: 1;
     transform: scale(1);
-    box-shadow: var(--shadow-dialog);
     transition: opacity var(--duration-base) var(--ease-out), transform var(--duration-base)
       var(--ease-out);
 
@@ -691,12 +728,18 @@
     font-family: var(--font-stack-mono);
   }
 
+  .item-text a {
+    color: var(--accent);
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 2px;
+  }
+
   .item-preview {
     display: block;
     max-width: 100%;
     max-height: 16rem;
     margin-top: var(--space-2-5);
-    border: 1px solid var(--line);
     border-radius: var(--radius-md);
   }
 
@@ -709,7 +752,6 @@
     color: var(--toast-ink);
     font-size: var(--text-13);
     font-weight: 500;
-    box-shadow: var(--shadow-toast);
     opacity: 1;
     transform: translateY(0) scale(1);
     transition: opacity var(--duration-slow) ease, transform var(--duration-enter) var(--ease-out);
@@ -732,45 +774,36 @@
 
   @media (hover: hover) and (pointer: fine) {
     .item-card {
-      transition: box-shadow var(--duration-base) var(--ease-out), border-color var(--duration-base)
-        ease;
+      transition: background-color var(--duration-base) var(--ease-out);
     }
 
     .item-card:hover {
-      border-color: var(--line-strong);
-      box-shadow: var(--shadow-card-hover);
+      background: var(--surface-hover);
     }
 
     .btn:hover:not(:disabled) {
-      border-color: var(--line-strong);
+      background: var(--control-hover);
     }
 
     .btn-primary:hover:not(:disabled),
-    .btn-send:hover:not(:disabled) {
+    .btn-pill:hover:not(:disabled),
+    .btn-pill:hover {
       background: var(--accent-hover);
-      border-color: var(--accent-hover);
       opacity: 1;
     }
 
     .btn-quiet:hover:not(:disabled) {
       color: var(--ink);
-      border-color: transparent;
-      background: var(--surface-subtle);
+      background: var(--control-hover);
     }
 
     .btn-danger:hover:not(:disabled) {
-      border-color: var(--burn-fill);
       opacity: 0.9;
-    }
-
-    .btn-pill:hover:not(:disabled) {
-      color: var(--ink);
-      background: var(--surface-subtle);
     }
 
     .btn-action:hover:not(:disabled) {
       color: var(--ink);
-      background: var(--surface-subtle);
+      background: var(--control-hover);
     }
 
     .btn-action-danger:hover:not(:disabled) {
@@ -779,7 +812,16 @@
     }
 
     .menu-item:hover:not(:disabled) {
-      background: var(--surface-subtle);
+      background: var(--control-hover);
+    }
+
+    .filter-chip[aria-pressed="false"]:hover {
+      color: var(--ink);
+      background: var(--control-hover);
+    }
+
+    .field-search:hover {
+      background: var(--control-hover);
     }
   }
 
@@ -874,10 +916,6 @@
     .field,
     .composer-surface {
       transition: none;
-    }
-
-    .item-card:hover {
-      transform: none;
     }
 
     .btn:active:not(:disabled),

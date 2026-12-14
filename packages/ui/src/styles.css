@@ -6,22 +6,21 @@
 @theme inline {
   --color-canvas: var(--canvas);
   --color-surface: var(--surface);
-  --color-surface-grouped: var(--surface-grouped);
   --color-surface-subtle: var(--surface-subtle);
-  --color-segment-active: var(--segment-active);
+  --color-surface-hover: var(--surface-hover);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-control: var(--control);
+  --color-control-hover: var(--control-hover);
   --color-ink: var(--ink);
   --color-muted: var(--muted);
   --color-faint: var(--faint);
-  --color-line: var(--line);
-  --color-line-strong: var(--line-strong);
   --color-accent: var(--accent);
   --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
   --color-on-accent: var(--on-accent);
   --color-link: var(--link);
-  --color-link-soft: var(--link-soft);
   --color-focus: var(--focus);
   --color-pin: var(--pin);
-  --color-pin-soft: var(--pin-soft);
   --color-warn: var(--warn);
   --color-burn: var(--burn);
   --color-burn-fill: var(--burn-fill);
@@ -59,6 +58,6 @@
   }
 
   ::selection {
-    background: var(--link-soft);
+    background: var(--selection);
   }
 }

@@ -172,9 +172,7 @@ export function Feed({ items, query, nowMs, error, busy, onEmptyAction, ...actio
                   type="button"
                   aria-pressed={selected}
                   onClick={() => setFilter(opt.kind)}
-                  className={`filter-chip ${
-                    selected ? "bg-segment-active text-ink shadow-xs" : "text-muted hover:text-ink"
-                  }`}
+                  className="filter-chip"
                 >
                   {opt.label}
                 </button>
@@ -198,6 +196,20 @@ export function Feed({ items, query, nowMs, error, busy, onEmptyAction, ...actio
                     onClick={() => setPinsOpen(!pinsOpen)}
                     className="section-toggle text-[13px] font-semibold tracking-[-0.01em] text-ink transition-colors duration-150 hover:text-muted"
                   >
+                    <svg aria-hidden="true" viewBox="0 0 16 16" className="pin-glyph" fill="none">
+                      <path
+                        d="M6 2.75h4l-.75 3.5 2 2.25h-6.5l2-2.25z"
+                        stroke="currentColor"
+                        strokeWidth="1.4"
+                        strokeLinejoin="round"
+                      />
+                      <path
+                        d="M8 8.5v4.75"
+                        stroke="currentColor"
+                        strokeWidth="1.4"
+                        strokeLinecap="round"
+                      />
+                    </svg>
                     <span>Pinned</span>
                     {!pinsOpen && (
                       <span className="font-normal tabular-nums text-muted">
@@ -236,13 +248,7 @@ export function Feed({ items, query, nowMs, error, busy, onEmptyAction, ...actio
           }
           return (
             <li key={row.item.id} className="pb-2.5">
-              <ItemCard
-                item={row.item}
-                nowMs={nowMs}
-                busy={busy.has(row.item.id)}
-                showPinnedBadge={!splitSections}
-                {...actions}
-              />
+              <ItemCard item={row.item} nowMs={nowMs} busy={busy.has(row.item.id)} {...actions} />
             </li>
           );
         })}
@@ -257,11 +263,9 @@ export interface ItemCardProps extends ItemActions {
   readonly item: Item;
   readonly nowMs: number;
   readonly busy: boolean;
-  /** Hidden inside a Pinned section, where the heading already says it. */
-  readonly showPinnedBadge?: boolean;
 }
 
-export function ItemCard({ item, nowMs, busy, showPinnedBadge = true, ...actions }: ItemCardProps) {
+export function ItemCard({ item, nowMs, busy, ...actions }: ItemCardProps) {
   const label = describe(item);
   const initials = avatarInitials(item.author);
 
@@ -273,11 +277,6 @@ export function ItemCard({ item, nowMs, busy, showPinnedBadge = true, ...actions
 
       <div className="item-foot">
         <div className="item-meta">
-          {item.pinned && showPinnedBadge && (
-            <span className="shrink-0 rounded-full bg-pin-soft px-2 py-0.5 text-[11px] font-semibold text-pin">
-              Pinned
-            </span>
-          )}
           {item.author !== "" && (
             <>
               <span
@@ -353,7 +352,7 @@ function Body({ item }: { readonly item: Item }) {
     const { link } = item;
     return (
       <div className="item-row">
-        <span aria-hidden="true" className="link-monogram">
+        <span aria-hidden="true" className="link-monogram" data-tone="link">
           {domainInitial(link.domain)}
         </span>
         <div className="item-row-body">
@@ -384,7 +383,16 @@ function Body({ item }: { readonly item: Item }) {
       </div>
     );
   }
-  return <TextBody text={item.text ?? ""} />;
+  return (
+    <div className="item-row">
+      <span aria-hidden="true" className="text-tile" data-tone="text">
+        T
+      </span>
+      <div className="item-row-body">
+        <TextBody text={item.text ?? ""} />
+      </div>
+    </div>
+  );
 }
 
 function TextBody({ text }: { readonly text: string }) {

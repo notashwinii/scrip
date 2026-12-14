@@ -294,7 +294,7 @@ describe("PairingDialog", () => {
         vi.advanceTimersByTime(8 * 60_000);
       });
       const urgent = screen.getByText("Expires in 1:59 · single use");
-      expect(urgent).toHaveClass("text-pin");
+      expect(urgent).toHaveClass("text-warn");
 
       const clearsBeforeExpiry = clearSpy.mock.calls.length;
       act(() => {

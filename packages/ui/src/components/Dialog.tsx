@@ -74,7 +74,7 @@ export function Dialog({ title, onClose, children, role = "dialog", focusKey }: 
         aria-labelledby={titleId}
         tabIndex={-1}
         onKeyDown={onKeyDown}
-        className="dialog-panel max-h-[90dvh] w-full max-w-[420px] overflow-y-auto rounded-[20px] border border-line bg-surface p-5"
+        className="dialog-panel max-h-[90dvh] w-full max-w-[420px] overflow-y-auto rounded-[20px] p-5"
       >
         <h2 id={titleId} className="mb-3.5 text-[17px] font-semibold tracking-[-0.02em] text-ink">
           {title}
