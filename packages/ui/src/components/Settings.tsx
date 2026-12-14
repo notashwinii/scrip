@@ -69,7 +69,7 @@ export function SettingsDialog({
           <p className="text-[13px] text-muted">Loading…</p>
         )}
         {devicesError !== null && (
-          <p role="alert" className="text-[13px] text-burn">
+          <p role="alert" className="text-[13px] text-ink">
             {devicesError}
           </p>
         )}
@@ -138,7 +138,7 @@ export function SettingsDialog({
             onChange={(e) => setUrl(e.target.value)}
           />
           {error !== null && (
-            <p id={`${id}-error`} role="alert" className="mt-1.5 text-[13px] text-burn">
+            <p id={`${id}-error`} role="alert" className="mt-1.5 text-[13px] text-ink">
               {error}
             </p>
           )}

@@ -4,8 +4,11 @@
  * Everything here is plain CSS built from `tokens.css`. Both builds import this file, so a card,
  * pill, avatar or badge renders the same in the app and in a zero-install guest room.
  *
- * There are no borders and no shadows: surfaces differ by fill colour and spacing only. Hover
- * on a fine pointer darkens the fill by one step. Focus is a 2px accent outline with an offset.
+ * The interface is monochrome. Every element uses a graphite/neutral token; the only hue is the
+ * single signal orange, and it appears solely on the primary action of a view, the selected
+ * filter, and small indicators (focus, pin, progress, selection). There are no borders and no
+ * shadows: surfaces differ by fill colour and spacing only. Hover on a fine pointer darkens the
+ * fill by one step. Focus is a 2px accent outline with an offset.
  */
 @layer components {
   .logo-secondary {
@@ -39,7 +42,7 @@
 
   .composer-surface:focus-within,
   .pad-surface:focus-within {
-    outline: var(--focus-ring-width) solid var(--focus);
+    outline: var(--focus-ring-width) solid var(--accent);
     outline-offset: var(--focus-ring-offset);
   }
 
@@ -69,8 +72,8 @@
   }
 
   /*
-   * Every card leads with one tone tile: a link monogram, a file extension or a text glyph.
-   * The tile is a soft tint with a saturated glyph, never a large saturated area.
+   * Every card leads with one tile: a link monogram, a file extension or a text glyph. The tile
+   * is monochrome, a neutral fill with an ink glyph; the letter or extension says what it is.
    */
   .file-badge,
   .link-monogram,
@@ -111,46 +114,7 @@
     height: var(--space-4);
   }
 
-  .file-badge[data-tone="link"],
-  .link-monogram[data-tone="link"] {
-    background: var(--tone-link-bg);
-    color: var(--tone-link-ink);
-  }
-
-  .file-badge[data-tone="text"],
-  .text-tile[data-tone="text"] {
-    background: var(--tone-text-bg);
-    color: var(--tone-text-ink);
-  }
-
-  .file-badge[data-tone="pdf"] {
-    background: var(--tone-pdf-bg);
-    color: var(--tone-pdf-ink);
-  }
-
-  .file-badge[data-tone="image"] {
-    background: var(--tone-image-bg);
-    color: var(--tone-image-ink);
-  }
-
-  .file-badge[data-tone="code"] {
-    background: var(--tone-code-bg);
-    color: var(--tone-code-ink);
-  }
-
-  .file-badge[data-tone="archive"] {
-    background: var(--tone-archive-bg);
-    color: var(--tone-archive-ink);
-  }
-
-  .file-badge[data-tone="neutral"] {
-    background: var(--tone-neutral-bg);
-    color: var(--tone-neutral-ink);
-  }
-
   .avatar {
-    --avatar-bg: var(--avatar-graphite-bg);
-    --avatar-ink: var(--avatar-graphite-ink);
     position: relative;
     display: inline-flex;
     align-items: center;
@@ -159,62 +123,12 @@
     height: 2rem;
     flex-shrink: 0;
     border-radius: var(--radius-pill);
-    background: var(--avatar-bg);
-    color: var(--avatar-ink);
+    background: var(--tone-neutral-bg);
+    color: var(--tone-neutral-ink);
     font-size: var(--text-11);
     font-weight: 600;
     letter-spacing: 0.01em;
     user-select: none;
-  }
-
-  .avatar[data-tone="indigo"] {
-    --avatar-bg: var(--avatar-indigo-bg);
-    --avatar-ink: var(--avatar-indigo-ink);
-  }
-
-  .avatar[data-tone="blue"] {
-    --avatar-bg: var(--avatar-blue-bg);
-    --avatar-ink: var(--avatar-blue-ink);
-  }
-
-  .avatar[data-tone="teal"] {
-    --avatar-bg: var(--avatar-teal-bg);
-    --avatar-ink: var(--avatar-teal-ink);
-  }
-
-  .avatar[data-tone="green"] {
-    --avatar-bg: var(--avatar-green-bg);
-    --avatar-ink: var(--avatar-green-ink);
-  }
-
-  .avatar[data-tone="amber"] {
-    --avatar-bg: var(--avatar-amber-bg);
-    --avatar-ink: var(--avatar-amber-ink);
-  }
-
-  .avatar[data-tone="orange"] {
-    --avatar-bg: var(--avatar-orange-bg);
-    --avatar-ink: var(--avatar-orange-ink);
-  }
-
-  .avatar[data-tone="pink"] {
-    --avatar-bg: var(--avatar-pink-bg);
-    --avatar-ink: var(--avatar-pink-ink);
-  }
-
-  .avatar[data-tone="purple"] {
-    --avatar-bg: var(--avatar-purple-bg);
-    --avatar-ink: var(--avatar-purple-ink);
-  }
-
-  .avatar[data-tone="accent"] {
-    --avatar-bg: var(--avatar-accent-bg);
-    --avatar-ink: var(--avatar-accent-ink);
-  }
-
-  .avatar[data-tone="graphite"] {
-    --avatar-bg: var(--avatar-graphite-bg);
-    --avatar-ink: var(--avatar-graphite-ink);
   }
 
   .avatar-xs {
@@ -411,7 +325,7 @@
   }
 
   .btn-primary {
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
   }
 
@@ -435,7 +349,7 @@
     min-height: 2rem;
     padding: 0;
     border-radius: var(--radius-pill);
-    background: var(--accent);
+    background: var(--accent-fill);
     color: var(--on-accent);
   }
 
@@ -450,6 +364,7 @@
     color: var(--on-burn);
   }
 
+  /* Neutral filled pill for a card's main action (Open, Save, Copy): ink on canvas. */
   .btn-pill {
     display: inline-flex;
     align-items: center;
@@ -458,8 +373,8 @@
     padding: 0 var(--space-3);
     border-radius: var(--radius-pill);
     border: 0;
-    background: var(--accent);
-    color: var(--on-accent);
+    background: var(--ink);
+    color: var(--canvas);
     font: inherit;
     font-size: var(--text-12);
     font-weight: 500;
@@ -467,8 +382,8 @@
     cursor: pointer;
     user-select: none;
     margin: 0;
-    transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease,
-      transform var(--duration-fast) var(--ease-out);
+    transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease, opacity
+      var(--duration-fast) ease, transform var(--duration-fast) var(--ease-out);
   }
 
   .btn-pill:active:not(:disabled) {
@@ -479,6 +394,12 @@
     opacity: 0.45;
     cursor: default;
     transform: none;
+  }
+
+  /* The guest room's Load/Download primary action is the one accent-filled pill. */
+  .btn-pill-accent {
+    background: var(--accent-fill);
+    color: var(--on-accent);
   }
 
   .btn-action {
@@ -512,11 +433,7 @@
     transform: none;
   }
 
-  /* Destructive text carries colour at rest, not only on hover. */
-  .btn-action-danger {
-    color: var(--burn);
-  }
-
+  /* Card actions are quiet text buttons; Burn is neutral until the confirm dialog. */
   .card-actions {
     display: flex;
     min-width: 0;
@@ -548,9 +465,10 @@
     transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease;
   }
 
+  /* The selected filter is an ink fill, keeping the one hue for real primary actions. */
   .filter-chip[aria-pressed="true"] {
-    background: var(--accent);
-    color: var(--on-accent);
+    background: var(--ink);
+    color: var(--canvas);
   }
 
   .section-toggle {
@@ -572,7 +490,7 @@
     width: 0.875rem;
     height: 0.875rem;
     flex-shrink: 0;
-    color: var(--pin);
+    color: var(--accent);
   }
 
   .field {
@@ -591,7 +509,7 @@
   }
 
   .field:focus {
-    outline: var(--focus-ring-width) solid var(--focus);
+    outline: var(--focus-ring-width) solid var(--accent);
     outline-offset: var(--focus-ring-offset);
   }
 
@@ -601,7 +519,7 @@
   }
 
   .field-search:focus {
-    outline: var(--focus-ring-width) solid var(--focus);
+    outline: var(--focus-ring-width) solid var(--accent);
     outline-offset: var(--focus-ring-offset);
     background: var(--surface-subtle);
   }
@@ -729,7 +647,7 @@
   }
 
   .item-text a {
-    color: var(--accent);
+    color: var(--ink);
     text-decoration: underline;
     text-decoration-thickness: 1px;
     text-underline-offset: 2px;
@@ -762,11 +680,6 @@
     }
   }
 
-  .toast[data-tone="error"] {
-    background: var(--burn-fill);
-    color: var(--on-burn);
-  }
-
   .toast[data-leaving="true"] {
     opacity: 0;
     transition: opacity var(--duration-fast) ease;
@@ -786,10 +699,13 @@
     }
 
     .btn-primary:hover:not(:disabled),
-    .btn-pill:hover:not(:disabled),
-    .btn-pill:hover {
+    .btn-pill-accent:hover:not(:disabled) {
       background: var(--accent-hover);
       opacity: 1;
+    }
+
+    .btn-pill:hover:not(:disabled) {
+      opacity: 0.88;
     }
 
     .btn-quiet:hover:not(:disabled) {
@@ -804,11 +720,6 @@
     .btn-action:hover:not(:disabled) {
       color: var(--ink);
       background: var(--control-hover);
-    }
-
-    .btn-action-danger:hover:not(:disabled) {
-      color: var(--burn);
-      background: var(--burn-soft);
     }
 
     .menu-item:hover:not(:disabled) {

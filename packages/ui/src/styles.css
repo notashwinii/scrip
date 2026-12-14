@@ -15,12 +15,9 @@
   --color-muted: var(--muted);
   --color-faint: var(--faint);
   --color-accent: var(--accent);
+  --color-accent-fill: var(--accent-fill);
   --color-accent-hover: var(--accent-hover);
-  --color-accent-soft: var(--accent-soft);
   --color-on-accent: var(--on-accent);
-  --color-link: var(--link);
-  --color-focus: var(--focus);
-  --color-pin: var(--pin);
   --color-warn: var(--warn);
   --color-burn: var(--burn);
   --color-burn-fill: var(--burn-fill);
@@ -53,7 +50,7 @@
   }
 
   :focus-visible {
-    outline: var(--focus-ring-width) solid var(--focus);
+    outline: var(--focus-ring-width) solid var(--accent);
     outline-offset: var(--focus-ring-offset);
   }
 

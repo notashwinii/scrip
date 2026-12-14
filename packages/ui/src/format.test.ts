@@ -4,11 +4,9 @@ import {
   INVITE_TTL_MS,
   age,
   avatarInitials,
-  avatarTone,
   domainInitial,
   expiresIn,
   fileBadgeLabel,
-  fileBadgeTone,
   formatInviteCountdown,
   formatSize,
   looksLikeCode,
@@ -87,17 +85,6 @@ describe("fileBadgeLabel", () => {
   });
 });
 
-describe("fileBadgeTone", () => {
-  it("maps known file extensions to semantic badge tones", () => {
-    expect(fileBadgeTone("boarding-pass.pdf")).toBe("pdf");
-    expect(fileBadgeTone("shot.PNG")).toBe("image");
-    expect(fileBadgeTone("backup.tar.gz")).toBe("archive");
-    expect(fileBadgeTone("main.rs")).toBe("code");
-    expect(fileBadgeTone("Cargo.toml")).toBe("code");
-    expect(fileBadgeTone("README")).toBe("neutral");
-  });
-});
-
 describe("avatarInitials", () => {
   it("extracts one or two uppercase initials, or nothing for the caller's glyph", () => {
     expect(avatarInitials("arch-laptop")).toBe("AL");
@@ -148,26 +135,6 @@ describe("looksLikeCode", () => {
 describe("INVITE_TTL_MS", () => {
   it("matches the protocol's ten-minute ticket lifetime", () => {
     expect(INVITE_TTL_MS).toBe(10 * 60_000);
-  });
-});
-
-describe("avatarTone", () => {
-  it("hashes seeds deterministically into a curated hue set", () => {
-    expect(avatarTone("")).toBe("indigo");
-    expect(avatarTone("arch-laptop")).toBe("indigo");
-    expect(avatarTone("pixel-8")).toBe("teal");
-    expect(avatarTone("workstation")).toBe("amber");
-    expect(avatarTone("ipad")).toBe("blue");
-    // The same seed always gets the same hue; no random or time-based choice.
-    expect(avatarTone("pixel-8")).toBe(avatarTone("pixel-8"));
-    const hues = ["indigo", "blue", "teal", "green", "amber", "orange", "pink", "purple"];
-    const seen = new Set(
-      ["arch-laptop", "pixel-8", "iphone", "workstation", "server", "ipad"].map(avatarTone),
-    );
-    for (const hue of seen) {
-      expect(hues).toContain(hue);
-    }
-    expect(seen.size).toBeGreaterThan(1);
   });
 });
 

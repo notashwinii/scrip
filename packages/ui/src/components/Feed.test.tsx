@@ -280,13 +280,13 @@ describe("Feed", () => {
     render(<Feed items={items} {...empty} {...actions()} />);
     const text = screen.getByRole("article", { name: "Text: a memo" });
     expect(within(text).getByText("T")).toHaveClass("text-tile");
-    expect(within(text).getByText("T")).toHaveAttribute("data-tone", "text");
+    expect(within(text).getByText("T")).not.toHaveAttribute("data-tone");
     const link = screen.getByRole("article", { name: "Link to rust-lang.org" });
     expect(within(link).getByText("R")).toHaveClass("link-monogram");
-    expect(within(link).getByText("R")).toHaveAttribute("data-tone", "link");
+    expect(within(link).getByText("R")).not.toHaveAttribute("data-tone");
     const file = screen.getByRole("article", { name: "File report.pdf" });
-    expect(within(file).getByText("PDF")).toHaveAttribute("data-tone", "pdf");
     expect(within(file).getByText("PDF")).toHaveClass("file-badge");
+    expect(within(file).getByText("PDF")).not.toHaveAttribute("data-tone");
   });
 
   it("groups pinned items into a collapsible section and splits Recent below", async () => {

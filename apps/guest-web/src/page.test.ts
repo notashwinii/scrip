@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
-import { avatarTone, fileBadgeLabel, formatSize, looksLikeCode } from "@scrip/ui/text";
+import { fileBadgeLabel, formatSize, looksLikeCode } from "@scrip/ui/text";
 import { describe, expect, it } from "vitest";
 import { base64urlDecode, base64urlEncode, fromHex } from "./bytes.js";
 import { CONTENT_SECURITY_POLICY } from "./csp.js";
@@ -44,14 +44,6 @@ describe("countdown", () => {
     expect(timerTone(1)).toBe("critical");
     expect(timerTone(0)).toBe("critical");
     expect(timerTone(Number.NaN)).toBe("neutral");
-  });
-
-  it("picks the same avatar hue as the app for the same seed", () => {
-    // Shared helper, so a device or author looks the same in both surfaces.
-    expect(avatarTone("arch-laptop")).toBe("indigo");
-    expect(avatarTone("pixel-8")).toBe("teal");
-    expect(avatarTone("workstation")).toBe("amber");
-    expect(avatarTone("pixel-8")).toBe(avatarTone("pixel-8"));
   });
 
   it("formats sizes and one-line labels", () => {

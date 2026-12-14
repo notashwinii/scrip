@@ -1,18 +1,20 @@
 /*
- * Scrip design tokens: a flat, grouped Apple-style surface system with purposeful colour.
+ * Scrip design tokens: a flat, grouped Apple-style surface system that is monochrome plus one
+ * accent colour.
  *
  * There are no hairlines and no shadows anywhere. A surface is separated from its neighbours
  * by fill colour and spacing alone, so the canvas stays white (or near-black) and only cards,
- * controls and floating panels carry a tint. Colour is reserved for meaning:
+ * controls and floating panels carry a tint. Text, tiles, avatars and card actions are all
+ * graphite/neutral. One signal orange, `--accent`, is the only hue in the interface, and it is
+ * used sparingly: the primary action in a view, the selected filter, and small indicators such
+ * as the focus ring, pin glyph, progress ring and text selection.
  *
- *   indigo  primary interaction (send, add device, selection, focus, progress)
- *   blue    links and the web
- *   amber   notes, pinned items and warnings
- *   red     destructive actions, leaving and urgency
- *   green   synced / success
+ * Semantic colour survives only as a tiny signal: green for a synced status dot, amber for the
+ * guest timer under five minutes, and red only for a destructive confirmation.
  *
- * Every text token meets WCAG AA against the surfaces it is used on; the tile and avatar
- * foregrounds also meet AA on their soft tints. `contrast.test.ts` enforces this.
+ * Every text token meets WCAG AA against the surfaces it is used on; `--accent` meets 3:1
+ * against the canvas and card fills, and white text on `--accent-fill` meets AA.
+ * `contrast.test.ts` enforces this.
  *
  * This file is the single source of truth for the desktop app and the zero-install guest page.
  * It is plain CSS (no Tailwind directives) so both builds can import it as-is.
@@ -34,64 +36,32 @@
   --muted: #5f5f66;
   --faint: #67676e;
 
-  /* Accent: indigo for the primary action and focus. White text passes AA on this shade. */
-  --accent: #5e5ce6;
-  --accent-hover: #4f4ddb;
-  --accent-soft: rgba(94, 92, 230, 0.12);
+  /*
+   * The one hue: a signal orange. `--accent` is the bright signal for dots, glyphs, the focus
+   * ring and the progress ring; the fill and hover are darkened mixes of the same value so
+   * white label text clears AA on a button. Change `--accent` to swap the whole system.
+   */
+  --accent: #ea4c14;
+  --accent-fill: color-mix(in srgb, var(--accent) 76%, #000000);
+  --accent-hover: color-mix(in srgb, var(--accent) 66%, #000000);
   --on-accent: #ffffff;
-  --focus: #5e5ce6;
-  --selection: rgba(94, 92, 230, 0.22);
+  --selection: color-mix(in srgb, var(--accent) 24%, transparent);
   --logo-secondary: #9a9aa1;
 
-  /* Links in running text: the web, blue. */
-  --link: #0057b8;
-
-  /* Semantic states. */
+  /* Semantic states: tiny signals only. */
   --ok: #1a7f37;
   --warn: #8a5300;
   --burn: #b3261e;
   --burn-fill: #b3261e;
   --burn-soft: rgba(179, 38, 30, 0.1);
   --on-burn: #ffffff;
-  --pin: #8a5300;
 
-  /* Content-kind tiles: a soft tint with a saturated glyph, never a large saturated area. */
-  --tone-link-bg: #e3f0ff;
-  --tone-link-ink: #0057b8;
-  --tone-text-bg: #fff1d6;
-  --tone-text-ink: #8a5300;
-  --tone-pdf-bg: #ffe6e2;
-  --tone-pdf-ink: #b3261e;
-  --tone-image-bg: #f6e6ff;
-  --tone-image-ink: #8e2bbf;
-  --tone-code-bg: #dff5e6;
-  --tone-code-ink: #146c43;
-  --tone-archive-bg: #f2e9dc;
-  --tone-archive-ink: #7a5a34;
+  /*
+   * One kind tile: a neutral fill with an ink glyph. The letter or extension carries the type,
+   * so no content category gets its own colour.
+   */
   --tone-neutral-bg: #ececef;
   --tone-neutral-ink: #2b2b30;
-
-  /* Avatars: a deterministic soft hue per device or author. */
-  --avatar-indigo-bg: #e7e6ff;
-  --avatar-indigo-ink: #4338ca;
-  --avatar-blue-bg: #e3f0ff;
-  --avatar-blue-ink: #0057b8;
-  --avatar-teal-bg: #d9f4f2;
-  --avatar-teal-ink: #0f6f69;
-  --avatar-green-bg: #dff5e6;
-  --avatar-green-ink: #146c43;
-  --avatar-amber-bg: #fff1d6;
-  --avatar-amber-ink: #8a5300;
-  --avatar-orange-bg: #ffe9dc;
-  --avatar-orange-ink: #a33d00;
-  --avatar-pink-bg: #ffe4ef;
-  --avatar-pink-ink: #b31356;
-  --avatar-purple-bg: #f3e8ff;
-  --avatar-purple-ink: #7a1fbf;
-  --avatar-accent-bg: #e7e6ff;
-  --avatar-accent-ink: #4f46e5;
-  --avatar-graphite-bg: #ececef;
-  --avatar-graphite-ink: #2b2b30;
 
   /* Floating layers */
   --toast-bg: #0b0b0d;
@@ -178,15 +148,12 @@
     --muted: #a5a5ad;
     --faint: #90909a;
 
-    --accent: #7d7aff;
-    --accent-hover: #8f8dff;
-    --accent-soft: rgba(125, 122, 255, 0.16);
-    --on-accent: #0b0b0d;
-    --focus: #7d7aff;
-    --selection: rgba(125, 122, 255, 0.3);
+    --accent: #ff6a2b;
+    --accent-fill: color-mix(in srgb, var(--accent) 70%, #000000);
+    --accent-hover: color-mix(in srgb, var(--accent) 60%, #000000);
+    --on-accent: #ffffff;
+    --selection: color-mix(in srgb, var(--accent) 30%, transparent);
     --logo-secondary: #6e6e76;
-
-    --link: #64b5ff;
 
     --ok: #4ade80;
     --warn: #f5b544;
@@ -194,43 +161,9 @@
     --burn-fill: #c8352c;
     --burn-soft: rgba(255, 107, 99, 0.14);
     --on-burn: #ffffff;
-    --pin: #f5b544;
 
-    --tone-link-bg: #10243d;
-    --tone-link-ink: #64b5ff;
-    --tone-text-bg: #3a2a0c;
-    --tone-text-ink: #ffb84d;
-    --tone-pdf-bg: #3d1715;
-    --tone-pdf-ink: #ff8a7a;
-    --tone-image-bg: #2f1738;
-    --tone-image-ink: #d99cff;
-    --tone-code-bg: #0f2e1d;
-    --tone-code-ink: #5ee08a;
-    --tone-archive-bg: #2c2318;
-    --tone-archive-ink: #cfae86;
     --tone-neutral-bg: #26262a;
     --tone-neutral-ink: #f2f2f4;
-
-    --avatar-indigo-bg: #2a2a55;
-    --avatar-indigo-ink: #a5b4fc;
-    --avatar-blue-bg: #10243d;
-    --avatar-blue-ink: #64b5ff;
-    --avatar-teal-bg: #0f2e2c;
-    --avatar-teal-ink: #4fd1c5;
-    --avatar-green-bg: #0f2e1d;
-    --avatar-green-ink: #5ee08a;
-    --avatar-amber-bg: #3a2a0c;
-    --avatar-amber-ink: #ffb84d;
-    --avatar-orange-bg: #3a2010;
-    --avatar-orange-ink: #ff9d66;
-    --avatar-pink-bg: #3a1428;
-    --avatar-pink-ink: #ff8fc0;
-    --avatar-purple-bg: #2f1738;
-    --avatar-purple-ink: #d99cff;
-    --avatar-accent-bg: #2a2a55;
-    --avatar-accent-ink: #b4b2ff;
-    --avatar-graphite-bg: #26262a;
-    --avatar-graphite-ink: #f2f2f4;
 
     --toast-bg: #f5f5f7;
     --toast-ink: #0b0b0d;

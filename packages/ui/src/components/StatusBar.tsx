@@ -1,6 +1,6 @@
 import { type FocusEvent, type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import type { Device, Status } from "../api.js";
-import { avatarInitials, avatarTone } from "../format.js";
+import { avatarInitials } from "../format.js";
 import { DeviceGlyph, ScripLogo } from "./Logo.js";
 
 export interface StatusBarProps {
@@ -93,7 +93,6 @@ export function StatusBar({
   const state = meshState(status, offline);
   const stateLabel = meshStateLabel(state, status);
   const name = status?.deviceName || "Scrip";
-  const tone = avatarTone(name);
   // No device yet: a neutral device outline says more than the app's own initials.
   const initials = status === null ? "" : avatarInitials(name);
 
@@ -264,7 +263,7 @@ export function StatusBar({
               aria-controls={open ? menuId : undefined}
               title="Device menu"
             >
-              <span className="avatar" data-tone={tone} aria-hidden="true">
+              <span className="avatar" aria-hidden="true">
                 {initials === "" ? <DeviceGlyph className="size-4" /> : initials}
                 <span className="status-dot" data-state={state} aria-hidden="true" />
               </span>
@@ -281,7 +280,7 @@ export function StatusBar({
                 onBlur={onMenuBlur}
               >
                 <div className="flex items-center gap-3 px-2.5 pt-2 pb-2">
-                  <span className="avatar avatar-lg" data-tone={tone} aria-hidden="true">
+                  <span className="avatar avatar-lg" aria-hidden="true">
                     {initials === "" ? <DeviceGlyph className="size-5" /> : initials}
                   </span>
                   <div className="min-w-0">
@@ -306,11 +305,7 @@ export function StatusBar({
                             key={device.nodeId}
                             className="flex items-center gap-2.5 px-2.5 py-1.5 text-[12px] text-ink"
                           >
-                            <span
-                              className="avatar avatar-xs"
-                              data-tone={avatarTone(device.name)}
-                              aria-hidden="true"
-                            >
+                            <span className="avatar avatar-xs" aria-hidden="true">
                               {deviceInitials === "" ? (
                                 <DeviceGlyph className="size-3" />
                               ) : (

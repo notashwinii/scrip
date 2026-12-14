@@ -97,83 +97,6 @@ export function fileBadgeLabel(name: string): string {
   return ext;
 }
 
-export type FileBadgeTone = "pdf" | "image" | "code" | "archive" | "neutral";
-
-/** Category for a file-extension tile; each category has one purposeful tint in the stylesheet. */
-export function fileBadgeTone(name: string): FileBadgeTone {
-  const label = fileBadgeLabel(name);
-  if (label === "PDF") {
-    return "pdf";
-  }
-  if (
-    label === "PNG" ||
-    label === "JPG" ||
-    label === "JPEG" ||
-    label === "GIF" ||
-    label === "WEBP" ||
-    label === "AVIF" ||
-    label === "HEIC" ||
-    label === "SVG"
-  ) {
-    return "image";
-  }
-  if (
-    label === "ZIP" ||
-    label === "TAR" ||
-    label === "GZ" ||
-    label === "TGZ" ||
-    label === "7Z" ||
-    label === "RAR" ||
-    label === "BZ2" ||
-    label === "XZ"
-  ) {
-    return "archive";
-  }
-  if (
-    label === "RS" ||
-    label === "TS" ||
-    label === "TSX" ||
-    label === "JS" ||
-    label === "JSX" ||
-    label === "JSON" ||
-    label === "MD" ||
-    label === "SH" ||
-    label === "PY" ||
-    label === "GO" ||
-    label === "TOML" ||
-    label === "YAML" ||
-    label === "YML" ||
-    label === "SQL" ||
-    label === "CSS" ||
-    label === "HTML"
-  ) {
-    return "code";
-  }
-  return "neutral";
-}
-
-/** A curated soft hue for device and author avatars: eight colours, never a full rainbow. */
-export type AvatarTone =
-  | "indigo"
-  | "blue"
-  | "teal"
-  | "green"
-  | "amber"
-  | "orange"
-  | "pink"
-  | "purple";
-
-const AVATAR_TONES: readonly AvatarTone[] = [
-  "indigo",
-  "blue",
-  "teal",
-  "green",
-  "amber",
-  "orange",
-  "pink",
-  "purple",
-];
-
 /**
  * Deterministic 1-2 character uppercase initials for a device or author monogram. Empty when
  * the name has no usable letters or numbers, so the caller can show a device glyph instead.
@@ -195,23 +118,6 @@ export function avatarInitials(name: string): string {
     }
   }
   return "";
-}
-
-/**
- * Deterministic soft hue computed from an identity seed via 32-bit FNV-1a. The same name gets
- * the same hue in the app and on the guest page. An empty seed has no identity, so it falls back
- * to neutral indigo.
- */
-export function avatarTone(seed: string): AvatarTone {
-  if (seed === "") {
-    return "indigo";
-  }
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < seed.length; i += 1) {
-    hash ^= seed.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return AVATAR_TONES[(hash >>> 0) % AVATAR_TONES.length] ?? "indigo";
 }
 
 /** Leading uppercase domain monogram (`rust-lang.org` -> `R`, fallback `W`). */

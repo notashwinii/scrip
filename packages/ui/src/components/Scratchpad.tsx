@@ -316,7 +316,7 @@ export function Scratchpad({
         </h2>
         <span
           className={`ml-auto text-right text-[12px] tabular-nums ${
-            state === "error" || state === "conflict" ? "text-burn" : "text-muted"
+            state === "error" || state === "conflict" ? "text-ink" : "text-muted"
           }`}
           aria-live="polite"
         >
@@ -325,7 +325,7 @@ export function Scratchpad({
       </div>
       <div id={`${id}-body`} hidden={!open} className="px-4 pt-0.5 pb-3.5">
         {changedElsewhere && (
-          <div className="mb-2.5 flex flex-wrap items-center gap-2 rounded-xl bg-pin-soft px-3 py-2 text-[12px] text-ink">
+          <div className="mb-2.5 flex flex-wrap items-center gap-2 rounded-xl bg-surface-subtle px-3 py-2 text-[12px] text-ink">
             <span className="flex-1">
               Changed on another device. Your edits are kept until you choose.
             </span>

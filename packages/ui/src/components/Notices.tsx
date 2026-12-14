@@ -57,12 +57,7 @@ export function NoticeStack({ notices }: { readonly notices: readonly Notice[] }
       className="pointer-events-none fixed inset-x-0 bottom-[calc(0.75rem_+_var(--safe-bottom))] z-50 flex flex-col items-center gap-2 px-4"
     >
       {notices.map((n) => (
-        <span
-          key={n.id}
-          data-leaving={n.leaving === true ? "true" : undefined}
-          data-tone={n.tone === "error" ? "error" : undefined}
-          className="toast"
-        >
+        <span key={n.id} data-leaving={n.leaving === true ? "true" : undefined} className="toast">
           {n.text}
         </span>
       ))}

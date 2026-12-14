@@ -245,7 +245,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
             </>
           ) : inviteExpired ? (
             <div className="flex w-full flex-col gap-3">
-              <p role="alert" className="text-[13px] font-medium text-burn">
+              <p role="alert" className="text-[13px] font-medium text-ink">
                 This invite expired.
               </p>
               <p className="text-[13px] text-muted">
@@ -324,7 +324,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
             onChange={(e) => setTicketInput(e.target.value)}
           />
           {step.error !== null && (
-            <p id={`${inputId}-error`} role="alert" className="text-[13px] text-burn">
+            <p id={`${inputId}-error`} role="alert" className="text-[13px] text-ink">
               {step.error}
             </p>
           )}
@@ -368,7 +368,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
           </p>
           {step.code.native === true ? (
             <>
-              <p className="rounded-lg bg-pin-soft px-3 py-2 text-[12px] text-ink">
+              <p className="rounded-lg bg-surface-subtle px-3 py-2 text-[12px] text-ink">
                 Answer in the system dialog Scrip opened. Choose “They differ” if they do not match.
               </p>
               <div className="flex">{cancelButton}</div>
@@ -421,7 +421,7 @@ export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: Pairin
 
       {step.at === "failed" && (
         <div className="flex flex-col gap-3">
-          <p role="alert" className="text-[13px] text-burn">
+          <p role="alert" className="text-[13px] text-ink">
             Pairing stopped: {step.message}
           </p>
           <div className="flex gap-2">

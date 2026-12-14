@@ -3,15 +3,12 @@ import { age } from "./text.js";
 export {
   age,
   avatarInitials,
-  avatarTone,
   domainInitial,
   fileBadgeLabel,
-  fileBadgeTone,
   formatSize,
   isoTime,
   looksLikeCode,
 } from "./text.js";
-export type { AvatarTone, FileBadgeTone } from "./text.js";
 
 export interface Sortable {
   readonly id: string;

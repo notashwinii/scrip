@@ -3,11 +3,9 @@ import type { Item, ItemKind } from "../api.js";
 import {
   age,
   avatarInitials,
-  avatarTone,
   domainInitial,
   expiresIn,
   fileBadgeLabel,
-  fileBadgeTone,
   formatSize,
   isoTime,
   looksLikeCode,
@@ -96,7 +94,7 @@ export function Feed({ items, query, nowMs, error, busy, onEmptyAction, ...actio
         Loading…
       </p>
     ) : (
-      <p role="alert" className="card px-4 py-5 text-center text-[13px] text-burn">
+      <p role="alert" className="card px-4 py-5 text-center text-[13px] text-ink">
         The clips could not be loaded: {error}
       </p>
     );
@@ -151,7 +149,7 @@ export function Feed({ items, query, nowMs, error, busy, onEmptyAction, ...actio
       {error !== null && (
         <p
           role="alert"
-          className="mt-3 mb-1 rounded-xl bg-burn-soft px-3.5 py-2 text-[13px] text-burn"
+          className="mt-3 mb-1 rounded-xl bg-surface-subtle px-3.5 py-2 text-[13px] text-ink"
         >
           Showing last loaded clips. Refresh failed: {error}
         </p>
@@ -279,11 +277,7 @@ export function ItemCard({ item, nowMs, busy, ...actions }: ItemCardProps) {
         <div className="item-meta">
           {item.author !== "" && (
             <>
-              <span
-                className="avatar avatar-xs"
-                data-tone={avatarTone(item.author)}
-                aria-hidden="true"
-              >
+              <span className="avatar avatar-xs" aria-hidden="true">
                 {initials === "" ? <DeviceGlyph className="size-3" /> : initials}
               </span>
               <span className="min-w-0 truncate">{item.author}</span>
@@ -313,7 +307,7 @@ export function ItemCard({ item, nowMs, busy, ...actions }: ItemCardProps) {
           </button>
           <button
             type="button"
-            className="btn-action btn-action-danger"
+            className="btn-action"
             disabled={busy}
             onClick={() => actions.onBurn(item)}
           >
@@ -352,7 +346,7 @@ function Body({ item }: { readonly item: Item }) {
     const { link } = item;
     return (
       <div className="item-row">
-        <span aria-hidden="true" className="link-monogram" data-tone="link">
+        <span aria-hidden="true" className="link-monogram">
           {domainInitial(link.domain)}
         </span>
         <div className="item-row-body">
@@ -368,7 +362,7 @@ function Body({ item }: { readonly item: Item }) {
     const { file } = item;
     return (
       <div className="item-row">
-        <span aria-hidden="true" className="file-badge" data-tone={fileBadgeTone(file.name)}>
+        <span aria-hidden="true" className="file-badge">
           {fileBadgeLabel(file.name)}
         </span>
         <div className="item-row-body">
@@ -385,7 +379,7 @@ function Body({ item }: { readonly item: Item }) {
   }
   return (
     <div className="item-row">
-      <span aria-hidden="true" className="text-tile" data-tone="text">
+      <span aria-hidden="true" className="text-tile">
         T
       </span>
       <div className="item-row-body">

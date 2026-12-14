@@ -18,17 +18,14 @@ export { StatusBar, meshLabel, meshState, meshStateLabel } from "./components/St
 export {
   age,
   avatarInitials,
-  avatarTone,
   domainInitial,
   expiresIn,
   fileBadgeLabel,
-  fileBadgeTone,
   formatSize,
   INVITE_TTL_MS,
   isoTime,
   looksLikeCode,
   sortFeed,
-  type AvatarTone,
   type Sortable,
 } from "./format.js";
 export { createMockApi, type MockApi, type MockOptions } from "./mock.js";

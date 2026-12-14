@@ -14,7 +14,6 @@ import {
   avatarInitials,
   domainInitial,
   fileBadgeLabel,
-  fileBadgeTone,
   formatSize,
   isoTime,
   looksLikeCode,
@@ -200,17 +199,15 @@ function start(): void {
     });
   }
 
-  /** The author chip: the accent for your own items, a neutral device outline for anyone else. */
+  /** The author chip: a neutral monogram for your own items, a device glyph for anyone else. */
   function avatarFor(item: RoomItem): HTMLSpanElement {
     const avatar = h("span", {
       className: "avatar avatar-xs",
       attrs: { "aria-hidden": "true" },
     });
     if (item.mine) {
-      avatar.setAttribute("data-tone", "accent");
       avatar.textContent = avatarInitials("You");
     } else {
-      avatar.setAttribute("data-tone", "graphite");
       avatar.append(deviceGlyph());
     }
     return avatar;
@@ -259,7 +256,7 @@ function start(): void {
                 h("span", {
                   className: "text-tile",
                   text: "T",
-                  attrs: { "aria-hidden": "true", "data-tone": "text" },
+                  attrs: { "aria-hidden": "true" },
                 }),
                 h("div", { className: "item-row-body" }, [text]),
               ]),
@@ -302,7 +299,7 @@ function start(): void {
                 h("span", {
                   className: "link-monogram",
                   text: domainInitial(title),
-                  attrs: { "aria-hidden": "true", "data-tone": "link" },
+                  attrs: { "aria-hidden": "true" },
                 }),
                 h("div", { className: "item-row-body" }, [
                   h("p", { className: "item-title", text: title }),
@@ -323,7 +320,7 @@ function start(): void {
         const buttons: HTMLElement[] = [
           h("button", {
             text: "Download",
-            className: "btn-pill",
+            className: "btn-pill btn-pill-accent",
             attrs: { type: "button", "data-focus": `dl-${item.id}` },
             onClick: () => download(body.bytes, view.fileName ?? "file"),
           }),
@@ -358,7 +355,7 @@ function start(): void {
                 h("span", {
                   className: "file-badge",
                   text: fileBadgeLabel(view.title),
-                  attrs: { "aria-hidden": "true", "data-tone": fileBadgeTone(view.title) },
+                  attrs: { "aria-hidden": "true" },
                 }),
                 h("div", { className: "item-row-body" }, [
                   h("p", {
@@ -383,7 +380,7 @@ function start(): void {
       const buttons = [
         h("button", {
           text: "Load",
-          className: "btn-pill",
+          className: "btn-pill btn-pill-accent",
           attrs: { type: "button", "data-focus": `load-${item.id}` },
           onClick: () => {
             room.load(item.id).catch((e: unknown) => say(errorText(e)));
