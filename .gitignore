@@ -16,6 +16,9 @@ apps/app/src-tauri/gen/android/local.properties
 apps/app/src-tauri/gen/android/.gradle/
 apps/app/src-tauri/gen/android/**/.kotlin/
 apps/app/src-tauri/gen/android/**/.cxx/
+# The iOS Xcode project is generated on a Mac by `tauri ios init` and is not part of this
+# repository (Info.ios.plist holds everything the app adds to it).
+apps/app/src-tauri/gen/apple/
 # Signing keys and their passwords never enter the repository.
 *.jks
 *.keystore
