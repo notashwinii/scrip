@@ -73,7 +73,7 @@ body {
 
 /* Hero */
 .hero {
-  padding: clamp(56px, 10vw, 112px) 0 clamp(40px, 5vw, 56px);
+  padding-block: clamp(56px, 10vw, 112px) clamp(40px, 5vw, 56px);
   text-align: center;
   display: flex;
   flex-direction: column;
@@ -129,6 +129,8 @@ h1 .soft {
 /* Demo: two devices, one clipboard */
 .demo {
   position: relative;
+  /* The flying dot must never widen the page on a narrow screen. */
+  overflow-x: clip;
   display: grid;
   grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
   gap: clamp(20px, 4vw, 56px);
@@ -410,7 +412,7 @@ h2 {
 
 /* Footer */
 footer.wrap {
-  padding: clamp(80px, 11vw, 140px) 0 max(40px, env(safe-area-inset-bottom));
+  padding-block: clamp(80px, 11vw, 140px) max(40px, env(safe-area-inset-bottom));
 }
 .foot {
   display: flex;
