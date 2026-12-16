@@ -7,6 +7,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Test-only helpers (`net::approve_all`), never part of normal builds.
+test-helpers = []
+
 [dependencies]
 loro.workspace = true
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
@@ -30,6 +34,8 @@ zeroize.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# Self-reference only to enable `test-helpers` for this crate's tests, not for dependents.
+scrip-core = { path = ".", features = ["test-helpers"] }
 axum.workspace = true
 ed25519-dalek.workspace = true
 proptest.workspace = true

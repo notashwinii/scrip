@@ -5530,6 +5530,7 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-platform-verifier",
+ "scrip-core",
  "scrip-proto",
  "scrip-spool-server",
  "serde",

@@ -146,8 +146,42 @@ pub type Confirm =
 
 /// Approves every pairing without asking anyone. For tests and scripted headless setups only:
 /// with it, anyone holding a leaked invite joins silently.
+#[cfg(any(test, feature = "test-helpers"))]
 pub fn approve_all() -> Confirm {
     Arc::new(|_| Box::pin(async { true }))
+}
+
+/// Whether a direct address may be published in an invite.
+///
+/// Offline mode keeps private LAN and loopback addresses because direct dialing is the only way
+/// devices can reach each other there. Online, pairing goes through the relay (and the public
+/// address lookup), so loopback, link-local, RFC1918, CGNAT and IPv6 ULA addresses are dropped:
+/// an invite is often screenshotted or pasted elsewhere.
+fn invite_address_allowed(ip: std::net::IpAddr, offline: bool) -> bool {
+    // Compare IPv4-mapped IPv6 the same as plain IPv4.
+    let ip = match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
+        std::net::IpAddr::V4(_) => ip,
+    };
+    let private = match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [first, second, ..] = v4.octets();
+            v4.is_private() || (first == 100 && (64..=127).contains(&second))
+        }
+        // IPv6 unique local addresses (fc00::/7).
+        std::net::IpAddr::V6(v6) => v6.segments()[0] & 0xfe00 == 0xfc00,
+    };
+    let link_local = match ip {
+        std::net::IpAddr::V4(v4) => v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    };
+    if ip.is_unspecified() || link_local {
+        return false;
+    }
+    if ip.is_loopback() {
+        return offline;
+    }
+    offline || !private
 }
 
 #[derive(Clone)]
@@ -323,15 +357,9 @@ impl MeshNode {
         let addr = self.addr();
         let addrs: Vec<String> = addr
             .ip_addrs()
-            // Loopback and link-local addresses only make sense for local testing; never put them
-            // in an invite that might be screenshotted or shared.
-            .filter(|a| {
-                let ip = a.ip();
-                !ip.is_unspecified()
-                    && (self.config.offline || !ip.is_loopback())
-                    && !matches!(ip, std::net::IpAddr::V4(v4) if v4.is_link_local())
-                    && !matches!(ip, std::net::IpAddr::V6(v6) if v6.is_unicast_link_local())
-            })
+            // Private LAN and loopback addresses are only useful offline; online, pairing also
+            // works through the relay, and an invite may be screenshotted or shared.
+            .filter(|a| invite_address_allowed(a.ip(), self.config.offline))
             .map(ToString::to_string)
             .take(scrip_proto::ticket::MAX_DIRECT_ADDRS)
             .collect();
@@ -1268,6 +1296,54 @@ mod tests {
             pending: Arc::default(),
             node_id: [0; 32],
         })
+    }
+
+    fn ip(text: &str) -> std::net::IpAddr {
+        text.parse()
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+    }
+
+    #[test]
+    fn invites_keep_private_addresses_only_when_offline() {
+        let private = [
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.10",
+            "100.64.0.1",
+            "100.127.255.254",
+            "fc00::1",
+            "fd12:3456::1",
+            "127.0.0.1",
+            "::1",
+        ];
+        for text in private {
+            let addr = ip(text);
+            assert!(invite_address_allowed(addr, true), "offline {text}");
+            assert!(!invite_address_allowed(addr, false), "online {text}");
+        }
+        for text in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "172.15.255.255",
+            "172.32.0.1",
+            "2001:db8::1",
+        ] {
+            let addr = ip(text);
+            assert!(invite_address_allowed(addr, true), "offline {text}");
+            assert!(invite_address_allowed(addr, false), "online {text}");
+        }
+        // Link-local and unspecified addresses are never useful, even offline.
+        for text in ["fe80::1", "::", "0.0.0.0"] {
+            let addr = ip(text);
+            assert!(!invite_address_allowed(addr, true), "offline {text}");
+            assert!(!invite_address_allowed(addr, false), "online {text}");
+        }
+        // An IPv4-mapped private address is still private.
+        assert!(invite_address_allowed(ip("::ffff:192.168.0.1"), true));
+        assert!(!invite_address_allowed(ip("::ffff:192.168.0.1"), false));
     }
 
     #[test]
