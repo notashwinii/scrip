@@ -295,6 +295,11 @@ impl CorsOrigins {
         Ok(Self::Only(origins))
     }
 
+    /// Whether every origin is allowed (`*`), worth a loud startup warning.
+    pub fn is_any(&self) -> bool {
+        matches!(self, Self::Any)
+    }
+
     /// The layer answering CORS for these origins, if any are allowed.
     pub fn layer(&self) -> Option<CorsLayer> {
         let allow = match self {
@@ -688,6 +693,8 @@ mod tests {
         }
         assert!(CorsOrigins::Disabled.layer().is_none());
         assert!(CorsOrigins::Any.layer().is_some());
+        assert!(CorsOrigins::parse("*").is_ok_and(|c| c.is_any()));
+        assert!(!CorsOrigins::Disabled.is_any());
     }
 
     #[test]

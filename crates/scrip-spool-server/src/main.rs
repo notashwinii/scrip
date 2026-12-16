@@ -65,6 +65,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Browser origins allowed to call the API (guest rooms): empty disables CORS, `*` allows any.
     let cors = CorsOrigins::parse(&std::env::var("SCRIP_SPOOL_CORS_ORIGINS").unwrap_or_default())?;
+    if cors.is_any() {
+        tracing::warn!(
+            "SCRIP_SPOOL_CORS_ORIGINS is '*': any web page a visitor opens can call this spool; \
+             list the guest page's exact origin instead"
+        );
+    }
     let upload_slots: usize = env_or("SCRIP_SPOOL_UPLOAD_SLOTS", 32)?;
     let download_slots: usize = env_or("SCRIP_SPOOL_DOWNLOAD_SLOTS", 256)?;
     if upload_slots == 0
