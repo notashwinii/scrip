@@ -219,6 +219,10 @@ impl IntoResponse for ApiError {
             Self::Store(StoreError::NotFound) => (StatusCode::NOT_FOUND, "not_found", None),
             Self::Store(StoreError::InProgress) => (StatusCode::CONFLICT, "in_progress", None),
             Self::Store(StoreError::Deleted) => (StatusCode::GONE, "deleted", None),
+            Self::Store(StoreError::NotASpool(path)) => {
+                tracing::error!(dir = %path.display(), "spool directory is not a spool");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal", None)
+            }
             Self::Store(StoreError::Io(e)) => {
                 tracing::error!(error = %e, "spool storage failure");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal", None)

@@ -22,8 +22,13 @@ use tokio::sync::Mutex;
 /// on both sides of the server clock, so a captured `PUT` cannot resurrect it.
 pub const TOMBSTONE_SECS: u64 = 2 * REPLAY_WINDOW_SECS + 60;
 
+/// Marks a directory as a spool, so a misconfigured `SCRIP_SPOOL_DIR` cannot be wiped.
+pub const MARKER_FILE: &str = ".scrip-spool";
+
 #[derive(Debug, Error)]
 pub enum StoreError {
+    #[error("refusing to use {0}: it is not empty and has no .scrip-spool marker")]
+    NotASpool(PathBuf),
     #[error("mailbox quota exceeded")]
     MailboxFull,
     #[error("spool disk ceiling reached")]
@@ -236,6 +241,7 @@ impl Store {
     ) -> Result<Self, StoreError> {
         let root = root.into();
         tokio::fs::create_dir_all(&root).await?;
+        claim_directory(&root).await?;
         let mut index = Index::default();
         let mut dirs = tokio::fs::read_dir(&root).await?;
         while let Some(dir) = dirs.next_entry().await? {
@@ -649,6 +655,38 @@ impl Store {
     }
 }
 
+/// Ensures `root` is a spool before anything in it is scanned or deleted.
+///
+/// A fresh or empty directory gets the marker. An older spool (mailbox directories but no
+/// marker, from a version that predates it) is adopted, so an upgrade starts cleanly. Anything
+/// else is refused: the startup scan removes unrecognised files inside mailbox directories, and
+/// that must never happen to a directory the operator did not mean to point at the spool.
+async fn claim_directory(root: &Path) -> Result<(), StoreError> {
+    let marker = root.join(MARKER_FILE);
+    match tokio::fs::metadata(&marker).await {
+        Ok(meta) if meta.is_file() => return Ok(()),
+        Ok(_) => return Err(StoreError::NotASpool(root.to_path_buf())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut entries = tokio::fs::read_dir(root).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(StoreError::NotASpool(root.to_path_buf()));
+        };
+        if name == MARKER_FILE {
+            continue;
+        }
+        // A mailbox directory from a spool that predates the marker.
+        if MailboxId::from_hex(name).is_err() || !entry.file_type().await?.is_dir() {
+            return Err(StoreError::NotASpool(root.to_path_buf()));
+        }
+    }
+    tokio::fs::write(&marker, b"scrip-spool\n").await?;
+    Ok(())
+}
+
 async fn scan_mailbox(
     dir: &Path,
     mailbox: MailboxId,
@@ -770,6 +808,57 @@ mod tests {
             max_total_bytes: total_envelopes * one,
             max_total_entries: 10_000,
         }
+    }
+
+    #[tokio::test]
+    async fn open_marks_a_fresh_directory_and_accepts_it_again() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        Store::open(dir.path(), limits(1, 1, 1), 0).await?;
+        assert!(dir.path().join(MARKER_FILE).is_file());
+        // A marker plus unrelated files is fine: they are not touched by the scan.
+        std::fs::write(dir.path().join("notes.txt"), b"keep me")?;
+        Store::open(dir.path(), limits(1, 1, 1), 0).await?;
+        assert_eq!(std::fs::read(dir.path().join("notes.txt"))?, b"keep me");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_refuses_a_non_empty_directory_without_a_marker() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("notes.txt"), b"keep me")?;
+        let before = std::fs::read_dir(dir.path())?.count();
+        assert!(matches!(
+            Store::open(dir.path(), limits(1, 1, 1), 0).await,
+            Err(StoreError::NotASpool(path)) if path == dir.path()
+        ));
+        // Nothing was deleted or created.
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), before);
+        assert_eq!(std::fs::read(dir.path().join("notes.txt"))?, b"keep me");
+        assert!(!dir.path().join(MARKER_FILE).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn open_adopts_an_existing_mailbox_directory_without_a_marker() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let mb_dir = dir.path().join(MB_A.to_hex());
+        std::fs::create_dir(&mb_dir)?;
+        let id = *blake3::hash(&env(1)).as_bytes();
+        std::fs::write(mb_dir.join(format!("{}.1000", hex::encode(id))), env(1))?;
+        // A regular file named like a mailbox is not an upgrade case.
+        std::fs::write(dir.path().join(MB_B.to_hex()), b"not a mailbox")?;
+        assert!(matches!(
+            Store::open(dir.path(), limits(10, 10, 10), 0).await,
+            Err(StoreError::NotASpool(_))
+        ));
+        std::fs::remove_file(dir.path().join(MB_B.to_hex()))?;
+
+        let store = Store::open(dir.path(), limits(10, 10, 10), 0).await?;
+        assert!(dir.path().join(MARKER_FILE).is_file());
+        let listed = store.list(&MB_A, 0).await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(store.get(&MB_A, &listed[0].id, 0).await?, env(1));
+        Ok(())
     }
 
     #[test]
