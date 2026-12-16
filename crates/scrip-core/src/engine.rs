@@ -1693,6 +1693,9 @@ impl Engine {
         for id in &ids {
             self.fetch_misses.remove(id);
             acc.touched.insert(id.clone());
+            // Content accepted again after this round destroyed it earlier must survive the
+            // write, which runs puts before deletes.
+            acc.delete.remove(id);
         }
         acc.put.extend(accepted);
         Ok(ids)
@@ -2001,4 +2004,33 @@ fn restrict_files(db_path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn restrict_files(_db_path: &Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_NOW: i64 = 1_800_000_000_000;
+
+    fn text_item(engine: &mut Engine, text: &str) -> Result<Item> {
+        engine.add(NewItem::Text { text: text.into() }, TEST_NOW)
+    }
+
+    /// Content destroyed and accepted again in the same round must still be written: the round's
+    /// single write runs puts before deletes.
+    #[test]
+    fn content_reimported_after_a_delete_in_the_same_round_is_kept() -> Result<()> {
+        let mut engine = Engine::in_memory("laptop")?;
+        let item = text_item(&mut engine, "kept")?;
+        let records =
+            engine.export_content(std::slice::from_ref(&item.id), TEST_NOW, usize::MAX)?;
+        let mut acc = Accumulated::default();
+        acc.delete_content(&item.id);
+        let mut have = HashSet::new();
+        let ids = engine.import_content_inner(records, TEST_NOW, &mut have, &mut acc)?;
+        assert_eq!(ids, std::slice::from_ref(&item.id));
+        assert!(acc.delete.is_empty(), "{:?}", acc.delete);
+        assert_eq!(acc.put.len(), 1);
+        Ok(())
+    }
 }
