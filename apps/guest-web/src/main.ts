@@ -124,6 +124,7 @@ function start(): void {
     room = new Room(parseLink(location.hash), {
       crypto: makeCrypto(),
       storage,
+      pageHostname: window.location.hostname,
       put: xhrPut,
       onChange: () => render(),
       onProgress: (id, fraction) => {

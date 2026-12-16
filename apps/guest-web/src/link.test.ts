@@ -55,14 +55,24 @@ describe("room links", () => {
 });
 
 describe("spool URLs", () => {
-  it("allow https anywhere and plain http only on loopback", () => {
+  it("bind the port into the audience unless it is the scheme default", () => {
     expect(parseSpoolUrl("https://Spool.Example.com:8443/base/")).toEqual({
       base: "https://spool.example.com:8443/base",
-      audience: "spool.example.com",
+      audience: "spool.example.com:8443",
     });
-    expect(parseSpoolUrl("http://127.0.0.1:8787").audience).toBe("127.0.0.1");
-    expect(parseSpoolUrl("http://localhost:1").base).toBe("http://localhost:1");
-    expect(parseSpoolUrl("http://[::1]:9").audience).toBe("[::1]");
+    expect(parseSpoolUrl("https://spool.example.com/base").audience).toBe("spool.example.com");
+    expect(parseSpoolUrl("https://spool.example.com:443").audience).toBe("spool.example.com");
+    expect(parseSpoolUrl("https://spool.example.com:443/base/").audience).toBe("spool.example.com");
+  });
+
+  it("allow plain http to loopback only when the page is also on loopback", () => {
+    expect(parseSpoolUrl("http://127.0.0.1:8787", "127.0.0.1").audience).toBe("127.0.0.1:8787");
+    expect(parseSpoolUrl("http://localhost:1", "localhost").base).toBe("http://localhost:1");
+    expect(parseSpoolUrl("http://[::1]:9", "[::1]").audience).toBe("[::1]:9");
+    for (const bad of ["http://127.0.0.1:8787", "http://localhost:1", "http://[::1]:9"]) {
+      expect(() => parseSpoolUrl(bad), bad).toThrow(LinkError);
+      expect(() => parseSpoolUrl(bad, "guest.example.com"), bad).toThrow(LinkError);
+    }
     for (const bad of [
       "http://spool.example.com",
       "ftp://a",

@@ -81,12 +81,21 @@ export function parseLink(input: string): RoomLink {
 export interface SpoolUrl {
   /** Normalized base, no trailing slash. */
   readonly base: string;
-  /** Host name bound into every signature. */
+  /** Host, plus `:port` when non-default, bound into every signature. */
   readonly audience: string;
 }
 
-/** Like `scrip_core::spool::SpoolUrl`: https, or plain http to a loopback host only. */
-export function parseSpoolUrl(input: string): SpoolUrl {
+function isLoopbackHostname(host: string): boolean {
+  return host === "localhost" || /^127\.\d+\.\d+\.\d+$/.test(host) || host === "[::1]";
+}
+
+/**
+ * Like `scrip_core::spool::SpoolUrl`: https anywhere, or plain http to a loopback host only when
+ * the page itself is served from a loopback origin. `pageHostname` is the page's
+ * `window.location.hostname`, so a link cannot aim a visitor's browser at their own local
+ * services.
+ */
+export function parseSpoolUrl(input: string, pageHostname?: string): SpoolUrl {
   let url: URL;
   try {
     url = new URL(input.trim());
@@ -94,13 +103,17 @@ export function parseSpoolUrl(input: string): SpoolUrl {
     throw new LinkError("the spool URL is invalid");
   }
   const host = url.hostname.toLowerCase();
-  const loopback = host === "localhost" || /^127\.\d+\.\d+\.\d+$/.test(host) || host === "[::1]";
-  if (!(url.protocol === "https:" || (url.protocol === "http:" && loopback))) {
-    throw new LinkError("the spool must use https");
+  const loopback = isLoopbackHostname(host);
+  const pageLoopback = pageHostname !== undefined && isLoopbackHostname(pageHostname.toLowerCase());
+  if (!(url.protocol === "https:" || (url.protocol === "http:" && loopback && pageLoopback))) {
+    throw new LinkError(
+      loopback ? "the spool must use https outside a loopback page" : "the spool must use https",
+    );
   }
   if (url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") {
     throw new LinkError("the spool URL must not carry credentials, a query or a fragment");
   }
   if (host === "" || host.length > 255) throw new LinkError("the spool URL needs a host");
-  return { base: url.href.replace(/\/+$/, ""), audience: host };
+  const audience = url.port === "" ? host : `${host}:${url.port}`;
+  return { base: url.href.replace(/\/+$/, ""), audience };
 }

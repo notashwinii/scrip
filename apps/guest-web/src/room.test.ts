@@ -58,6 +58,24 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("loopback spools", () => {
+  it("accept a plain-http spool only when the page itself is on loopback", () => {
+    const link = {
+      key,
+      expiresAt: Math.floor(Date.now() / 1000) + 600,
+      spool: "http://127.0.0.1:8787",
+    };
+    expect(() => new Room(link, { crypto: inlineCrypto, storage: null })).toThrow();
+    expect(
+      new Room(link, {
+        crypto: inlineCrypto,
+        storage: null,
+        pageHostname: "127.0.0.1",
+      }).spool.audience,
+    ).toBe("127.0.0.1:8787");
+  });
+});
+
 describe("room memory limits", () => {
   it("opens new items only within the refresh budget, tiny ones always", async () => {
     // 64 KiB-bucket envelopes: two fit the budget, the third waits for a tap.

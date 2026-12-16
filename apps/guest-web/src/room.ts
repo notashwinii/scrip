@@ -71,6 +71,8 @@ export interface RoomDeps {
   readonly onChange?: () => void;
   /** Called with download progress (0 to 1) without a full change. */
   readonly onProgress?: (id: string, fraction: number) => void;
+  /** The page's `window.location.hostname`, so plain-http spools work only locally. */
+  readonly pageHostname?: string;
 }
 
 function message(e: unknown): string {
@@ -97,7 +99,7 @@ export class Room {
     private readonly deps: RoomDeps,
   ) {
     this.keys = roomKeys(link.key);
-    this.spool = parseSpoolUrl(link.spool);
+    this.spool = parseSpoolUrl(link.spool, deps.pageHostname);
     this.expiresAt = link.expiresAt;
     this.now = deps.now ?? (() => Math.floor(Date.now() / 1000));
     this.client = new SpoolClient(this.spool, this.keys, {
