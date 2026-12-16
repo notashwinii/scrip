@@ -65,3 +65,18 @@ todo = "deny"
 unimplemented = "deny"
 unwrap_used = "deny"
 expect_used = "deny"
+
+# Line tables only: backtraces stay readable, but the target directory stays small enough for a
+# CI runner (full debug info outgrows it) and compiles faster. The same setting is inherited by
+# the test profile.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
+
+# Dependencies are optimised in dev and test builds: the crypto-heavy tests (sealing, proof of
+# work, property tests) run several times faster. The workspace's own crates keep the default
+# opt-level 0, so their builds and backtraces stay fast and precise.
+[profile.dev.package."*"]
+opt-level = 2
