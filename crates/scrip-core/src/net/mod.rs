@@ -74,6 +74,11 @@ pub const PAIR_TIMEOUT: Duration = Duration::from_secs(180);
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(150);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// How long to try reaching a member before giving up on this round (it is probably offline).
+/// Kept short so one asleep device cannot hold up a whole sync round; an exchange that does
+/// connect still gets the full [`SYNC_TIMEOUT`].
+const REACH_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a file transfer may take to connect (larger than [`REACH_TIMEOUT`] because the
+/// transfer is not part of a sync round).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Concurrent inbound connections served per ALPN.
 const MAX_INBOUND_SYNC: usize = 8;
@@ -586,7 +591,7 @@ impl MeshNode {
         }
         tokio::time::timeout(SYNC_TIMEOUT, async {
             let conn = tokio::time::timeout(
-                CONNECT_TIMEOUT,
+                REACH_TIMEOUT,
                 self.router.endpoint().connect(addr, SCRIP_SYNC_ALPN),
             )
             .await
@@ -1296,6 +1301,13 @@ mod tests {
             pending: Arc::default(),
             node_id: [0; 32],
         })
+    }
+
+    #[test]
+    fn reaching_an_offline_peer_gets_a_short_budget() {
+        assert!(REACH_TIMEOUT <= Duration::from_secs(3));
+        assert!(REACH_TIMEOUT < SYNC_TIMEOUT);
+        assert!(CONNECT_TIMEOUT >= REACH_TIMEOUT);
     }
 
     fn ip(text: &str) -> std::net::IpAddr {
