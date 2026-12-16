@@ -75,8 +75,9 @@ pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(150);
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// How long to try reaching a member before giving up on this round (it is probably offline).
 /// Kept short so one asleep device cannot hold up a whole sync round; an exchange that does
-/// connect still gets the full [`SYNC_TIMEOUT`].
-const REACH_TIMEOUT: Duration = Duration::from_secs(3);
+/// connect still gets the full [`SYNC_TIMEOUT`]. A cold relay-only connect on a poor mobile link
+/// needs the larger part of this.
+const REACH_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long a file transfer may take to connect (larger than [`REACH_TIMEOUT`] because the
 /// transfer is not part of a sync round).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1305,7 +1306,8 @@ mod tests {
 
     #[test]
     fn reaching_an_offline_peer_gets_a_short_budget() {
-        assert!(REACH_TIMEOUT <= Duration::from_secs(3));
+        assert!(REACH_TIMEOUT <= Duration::from_secs(6));
+        assert!(REACH_TIMEOUT >= Duration::from_secs(5));
         assert!(REACH_TIMEOUT < SYNC_TIMEOUT);
         assert!(CONNECT_TIMEOUT >= REACH_TIMEOUT);
     }
