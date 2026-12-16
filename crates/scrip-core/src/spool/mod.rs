@@ -29,7 +29,8 @@
 //! items whose metadata a reader can have (covered by an earlier upload or by this push's
 //! updates). The first upload to a fresh mailbox solves the spool's proof of work off the async
 //! runtime, once per mailbox and PoW epoch (the nonce is cached). A full mailbox or spool, or a
-//! busy one, makes pushes back off for a while.
+//! busy one, makes pushes back off for a while. A push that reuses an outbox computed before a
+//! sync round first rechecks it: content and burns the round changed are never sealed.
 //!
 //! **Inbox** ([`Spool::drain`]). Lists the mailbox, downloads envelopes not yet processed
 //! (oldest first, at most [`MAX_DRAIN_ENVELOPES`], [`MAX_DRAIN_BYTES`] and [`DRAIN_DEADLINE`]
@@ -646,7 +647,8 @@ impl Spool {
     }
 
     /// Pushes an outbox that was already computed without a refresh (see [`Spool::pending`]),
-    /// upgrading it to a full refresh when one is due instead of building it again.
+    /// rebuilding or upgrading it against the state after the sync round that ran since, instead
+    /// of building the whole outbox again.
     pub async fn push_pending(
         &self,
         engine: &SharedEngine,
@@ -656,9 +658,10 @@ impl Spool {
         self.check_backoff()?;
         let id = identity(engine).await?;
         let target = self.url().target(SPOOL_EPOCH);
+        let budget = MAX_ENVELOPES_PER_PUSH * (MAX_BODY_LEN - BODY_MARGIN);
         let outbox = with_engine(engine, {
             let target = target.clone();
-            move |e| e.spool_upgrade_refresh(pending, &target, now_ms())
+            move |e| e.spool_upgrade_refresh(pending, &target, now_ms(), budget)
         })
         .await?;
         self.push_outbox(engine, blobs, id, target, outbox).await

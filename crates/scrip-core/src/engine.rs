@@ -1265,19 +1265,27 @@ impl Engine {
         Ok(out)
     }
 
-    /// Upgrades an outbox already built without a refresh to a full refresh when one is due.
-    /// Only the CRDT update is re-exported; the content and burn plan is reused, so a push does
-    /// not build the whole outbox twice.
+    /// Upgrades an outbox built before a sync round to a full refresh when one is due, and drops
+    /// any part of it the spool must not receive by now. The outbox may be minutes old: the sync
+    /// it waited for runs with the engine lock released, so a burn that arrived (or one made
+    /// here) in the meantime would otherwise still be sealed and uploaded.
     pub fn spool_upgrade_refresh(
         &mut self,
-        mut out: Outbox,
+        out: Outbox,
         target: &str,
         now_ms: i64,
+        budget: usize,
     ) -> Result<Outbox> {
+        self.spool_target(target)?;
+        if self.doc.version_vector() != out.vv || self.unsent_burns()? != out.burned {
+            // The document or the burned set moved: build the outbox again from what is here now.
+            return self.spool_outbox(target, now_ms, true, budget);
+        }
+        let mut out = out;
+        self.prune_outbox(&mut out, now_ms)?;
         if out.updates.is_empty() {
             return Ok(out);
         }
-        self.spool_target(target)?;
         let now_secs = now_ms / 1000;
         let due = |last: Option<i64>| {
             last.is_none_or(|t| now_secs.saturating_sub(t) >= SPOOL_FULL_REFRESH_SECS)
@@ -1302,6 +1310,64 @@ impl Engine {
                 .meta_put(SPOOL_FULL_TRY_KEY, &now_secs.to_be_bytes())?;
         }
         Ok(out)
+    }
+
+    /// Burned ids not uploaded to the current spool target yet, in [`Engine::burned_ids`] order.
+    fn unsent_burns(&self) -> Result<Vec<String>> {
+        let sent = self.db.spool_sent(SENT_BURN)?;
+        Ok(self
+            .burned_ids()
+            .into_iter()
+            .filter(|id| !sent.contains(id))
+            .collect())
+    }
+
+    /// Drops content and file records an outbox may no longer carry: burned, purged, gone from
+    /// storage, or no longer wanted (an item that left the document or expired since it was
+    /// built).
+    fn prune_outbox(&self, out: &mut Outbox, now_ms: i64) -> Result<()> {
+        if out.content.is_empty() && out.files.is_empty() {
+            return Ok(());
+        }
+        let first_seen = self.db.first_seen()?;
+        let ids: HashSet<String> = out
+            .content
+            .iter()
+            .chain(out.files.iter())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut gone: HashSet<String> = HashSet::new();
+        for id in ids {
+            if !self.content_uploadable(&id, &first_seen, now_ms)? {
+                gone.insert(id);
+            }
+        }
+        if gone.is_empty() {
+            return Ok(());
+        }
+        out.content.retain(|(id, _)| !gone.contains(id));
+        out.files.retain(|(id, _)| !gone.contains(id));
+        Ok(())
+    }
+
+    /// Whether content for `id` may still be uploaded at `now_ms`: the item is still here and
+    /// wanted, and its record is still stored.
+    fn content_uploadable(
+        &self,
+        id: &str,
+        first_seen: &HashMap<String, i64>,
+        now_ms: i64,
+    ) -> Result<bool> {
+        if self.burned.contains(id) || self.purged.contains(id) {
+            return Ok(false);
+        }
+        let Ok(meta) = self.doc.item(id) else {
+            return Ok(false);
+        };
+        Ok(
+            Self::wanted_meta(&self.effective(meta), first_seen, now_ms, 0)
+                && self.db.content(id)?.is_some(),
+        )
     }
 
     /// Records what reached the spool (or every member), in one transaction.
@@ -1571,6 +1637,19 @@ impl Engine {
         meta.expires_at_ms.min(sort.saturating_add(DEFAULT_TTL_MS))
     }
 
+    /// Whether an item is still wanted at `now_ms`: active here, and pinned or not yet expired
+    /// plus `grace_ms`.
+    fn wanted_meta(
+        meta: &ItemMeta,
+        first_seen: &HashMap<String, i64>,
+        now_ms: i64,
+        grace_ms: i64,
+    ) -> bool {
+        meta.status == ItemStatus::Active
+            && (meta.pinned
+                || Self::clamped_expiry(meta, first_seen, now_ms).saturating_add(grace_ms) > now_ms)
+    }
+
     /// Active, never-purged items whose content is still wanted at `now_ms`: pinned, or not
     /// yet expired plus `grace_ms`.
     fn live_items(&self, now_ms: i64, grace_ms: i64) -> Result<HashMap<String, ItemMeta>> {
@@ -1578,13 +1657,8 @@ impl Engine {
         Ok(self
             .metas()
             .into_iter()
-            .filter(|m| {
-                m.status == ItemStatus::Active
-                    && !self.purged.contains(&m.id)
-                    && (m.pinned
-                        || Self::clamped_expiry(m, &first_seen, now_ms).saturating_add(grace_ms)
-                            > now_ms)
-            })
+            .filter(|m| !self.purged.contains(&m.id))
+            .filter(|m| Self::wanted_meta(m, &first_seen, now_ms, grace_ms))
             .map(|m| (m.id.clone(), m))
             .collect())
     }
@@ -2027,6 +2101,7 @@ mod tests {
     use super::*;
 
     const TEST_NOW: i64 = 1_800_000_000_000;
+    const TEST_TARGET: &str = "https://spool.example epoch=0";
 
     fn text_item(engine: &mut Engine, text: &str) -> Result<Item> {
         engine.add(NewItem::Text { text: text.into() }, TEST_NOW)
@@ -2047,6 +2122,27 @@ mod tests {
         assert_eq!(ids, std::slice::from_ref(&item.id));
         assert!(acc.delete.is_empty(), "{:?}", acc.delete);
         assert_eq!(acc.put.len(), 1);
+        Ok(())
+    }
+
+    /// The outbox is built before a sync round that runs with the lock released: a burn that
+    /// lands in that window must not be sealed and uploaded with the pending content.
+    #[test]
+    fn a_burn_between_pending_and_push_is_not_uploaded() -> Result<()> {
+        let mut engine = Engine::in_memory("laptop")?;
+        let kept = text_item(&mut engine, "kept")?;
+        let doomed = text_item(&mut engine, "burn after reading")?;
+        let pending = engine.spool_outbox(TEST_TARGET, TEST_NOW, false, usize::MAX)?;
+        assert_eq!(pending.content.len(), 2, "both items start out pending");
+
+        engine.burn(&doomed.id)?;
+        let out = engine.spool_upgrade_refresh(pending, TEST_TARGET, TEST_NOW, usize::MAX)?;
+        assert!(
+            !out.content.iter().any(|(id, _)| id == &doomed.id),
+            "burned content stayed in the outbox"
+        );
+        assert!(out.content.iter().any(|(id, _)| id == &kept.id));
+        assert_eq!(out.burned, std::slice::from_ref(&doomed.id));
         Ok(())
     }
 }
