@@ -17,20 +17,18 @@ use scrip_spool_server::http::UploadTracker;
 use scrip_spool_server::{AppState, Store, StoreLimits, router, system_clock};
 use tokio::sync::Semaphore;
 
-/// The spool's audience is its URL's host.
-const AUDIENCE: &str = "127.0.0.1";
 const POW_BITS: u32 = 8;
 
 fn err<E: std::fmt::Display>(e: E) -> CoreError {
     CoreError::Invalid(e.to_string())
 }
 
-fn spool_app(store: Arc<Store>) -> axum::Router {
+fn spool_app(store: Arc<Store>, audience: &str) -> axum::Router {
     router(AppState {
         store,
         pow_difficulty: POW_BITS,
         clock: system_clock(),
-        audience: AUDIENCE.into(),
+        audience: audience.into(),
         upload_slots: Arc::new(Semaphore::new(4)),
         uploads_per_mailbox: UploadTracker::default(),
         download_slots: Arc::new(Semaphore::new(8)),
@@ -56,12 +54,17 @@ async fn open_store(dir: &Path) -> Result<Arc<Store>> {
 /// data, so mailboxes need proof of work again).
 struct SpoolServer {
     url: String,
+    audience: String,
     app: Arc<Mutex<axum::Router>>,
 }
 
 impl SpoolServer {
     async fn start(dir: &Path) -> Result<Self> {
-        let app = Arc::new(Mutex::new(spool_app(open_store(dir).await?)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        // The audience is the URL's host and its non-default (ephemeral) port.
+        let audience = url.strip_prefix("http://").unwrap_or(&url).to_owned();
+        let app = Arc::new(Mutex::new(spool_app(open_store(dir).await?, &audience)));
         let current = app.clone();
         let front = axum::Router::new().fallback(move |req: axum::extract::Request| {
             let app = current.lock().map(|a| a.clone()).map_err(|_| ());
@@ -77,15 +80,13 @@ impl SpoolServer {
                 }
             }
         });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}", listener.local_addr()?);
         tokio::spawn(async move { axum::serve(listener, front).await });
-        Ok(Self { url, app })
+        Ok(Self { url, audience, app })
     }
 
     /// Replaces the storage with a fresh, empty one in `dir`.
     async fn reset(&self, dir: &Path) -> Result<()> {
-        let fresh = spool_app(open_store(dir).await?);
+        let fresh = spool_app(open_store(dir).await?, &self.audience);
         *self.app.lock().map_err(err)? = fresh;
         Ok(())
     }

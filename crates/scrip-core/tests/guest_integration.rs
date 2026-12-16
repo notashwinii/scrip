@@ -37,17 +37,18 @@ async fn spool_server(dir: &Path) -> Result<String> {
             .await
             .map_err(err)?,
     );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let app = router(AppState {
         store,
         pow_difficulty: POW_BITS,
         clock: system_clock(),
-        audience: "127.0.0.1".into(),
+        // The audience is the URL's host, and this URL carries a non-default (ephemeral) port.
+        audience: listener.local_addr()?.to_string().into(),
         upload_slots: Arc::new(Semaphore::new(4)),
         uploads_per_mailbox: UploadTracker::default(),
         download_slots: Arc::new(Semaphore::new(8)),
         downloads_per_mailbox: UploadTracker::default(),
     });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move { axum::serve(listener, app).await });
     Ok(url)

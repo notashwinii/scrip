@@ -1,10 +1,13 @@
 //! Stateless, self-certifying request authentication for the Blind Spool.
 //!
 //! The signer proves it owns `mailbox_id` because `mailbox_id == derive(pubkey)`. The signature
-//! binds the spool audience, method, mailbox, subject, requested TTL, and timestamp, so a
-//! captured request cannot be redirected to another spool or mailbox, have its TTL rewritten,
-//! or be replayed outside a ±120 s window. Replays inside the window are harmless: PUT is
-//! idempotent by content hash, and envelopes are applied idempotently by consumers.
+//! binds the spool audience (`host`, or `host:port` when the spool URL uses a non-default port),
+//! method, mailbox, subject, requested TTL, and timestamp, so a captured request cannot be
+//! redirected to another mailbox, have its TTL rewritten, or be replayed outside a ±120 s window.
+//! The audience separates spool deployments that use different host names or non-default ports;
+//! it does not stop replay at the same audience (a mirror behind the same name cannot be told
+//! apart). Replays inside the window are harmless: PUT is idempotent by content hash, and
+//! envelopes are applied idempotently by consumers.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
@@ -48,7 +51,8 @@ impl SpoolMethod {
 /// Everything a signature covers besides the mailbox (implied by the key) and the timestamp.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RequestScope<'a> {
-    /// Spool identity, e.g. its public host name. Stops cross-spool replay.
+    /// Spool identity: its public host, plus `:port` when not the scheme default. Binds a
+    /// signature to that host and port; a mirror on the same audience is indistinguishable.
     pub audience: &'a str,
     pub method: SpoolMethod,
     /// BLAKE3(body) for `PUT`, the envelope id for `GET`/`DELETE`, all-zero for `LIST`.

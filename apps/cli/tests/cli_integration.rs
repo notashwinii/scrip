@@ -107,18 +107,19 @@ fn spool_server() -> Result<SpoolServer, Box<dyn std::error::Error>> {
             max_total_entries: 1000,
         };
         let store = Arc::new(Store::open(&path, limits, clock()).await?);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
         let app = router(AppState {
             store,
             pow_difficulty: 8,
             clock,
-            audience: "127.0.0.1".into(),
+            // The audience is the URL's host and its non-default (ephemeral) port.
+            audience: listener.local_addr()?.to_string().into(),
             upload_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             uploads_per_mailbox: UploadTracker::default(),
             download_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             downloads_per_mailbox: UploadTracker::default(),
         });
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}", listener.local_addr()?);
         tokio::spawn(async move { axum::serve(listener, app).await });
         Ok::<_, Box<dyn std::error::Error>>(url)
     })?;

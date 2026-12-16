@@ -6,9 +6,10 @@
 //! <URL>` on any member), so every device uses the same mailbox on the same spool. Members are
 //! one trust domain, so any of them may change it. Only `https` URLs are accepted, except for
 //! loopback hosts, which only the device that set the URL (or one running offline) uses, so a
-//! member cannot aim other devices at their own local services. The URL's host is the audience
-//! bound into every request signature and must equal the server's `SCRIP_SPOOL_AUDIENCE`. A URL
-//! never carries a key: the mailbox is derived from the mesh secret.
+//! member cannot aim other devices at their own local services. The URL's host (with `:port`
+//! when it is not the scheme's default) is the audience bound into every request signature and
+//! must equal the server's `SCRIP_SPOOL_AUDIENCE`. A URL never carries a key: the mailbox is
+//! derived from the mesh secret.
 //!
 //! **Keys.** Envelopes are sealed and the mailbox owned with [`scrip_proto::SpoolKeys`] of the
 //! mesh's current key epoch ([`crate::engine::SPOOL_EPOCH`]); each epoch has its own envelope
@@ -128,10 +129,13 @@ impl SpoolUrl {
         if url.query().is_some() || url.fragment().is_some() {
             return Err(bad("must not have a query or fragment"));
         }
-        let audience = url
-            .host_str()
-            .ok_or_else(|| bad("needs a host"))?
-            .to_owned();
+        let host = url.host_str().ok_or_else(|| bad("needs a host"))?;
+        // Bind the port too when it is not the scheme's default, so another service on the same
+        // host name (or the same host on another port) cannot replay a captured request.
+        let audience = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_owned(),
+        };
         if audience.is_empty() || audience.len() > 255 {
             return Err(bad("host is too long"));
         }
@@ -150,7 +154,8 @@ impl SpoolUrl {
         self.base.starts_with("http://")
     }
 
-    /// The host name bound into request signatures.
+    /// The host, plus `:port` when the URL uses a non-default port, bound into request
+    /// signatures.
     pub fn audience(&self) -> &str {
         &self.audience
     }
@@ -1278,13 +1283,25 @@ mod tests {
         assert_eq!(u.audience(), "spool.example.com");
         let u = SpoolUrl::parse("https://example.com:8443/scrip/")?;
         assert_eq!(u.as_str(), "https://example.com:8443/scrip");
-        assert_eq!(u.audience(), "example.com");
+        assert_eq!(u.audience(), "example.com:8443");
+        // The scheme's default port is not part of the audience, so existing deployments keep
+        // working unchanged.
+        for default in [
+            "https://example.com",
+            "https://example.com:443",
+            "https://example.com:443/scrip/",
+        ] {
+            let u = SpoolUrl::parse(default)?;
+            assert_eq!(u.audience(), "example.com", "{default}");
+        }
         for ok in [
             "http://127.0.0.1:8787",
             "http://localhost:1",
             "http://[::1]:9",
         ] {
-            assert!(SpoolUrl::parse(ok).is_ok(), "{ok}");
+            let u = SpoolUrl::parse(ok)?;
+            let expected = ok.strip_prefix("http://").unwrap_or(ok);
+            assert_eq!(u.audience(), expected, "{ok}");
         }
         for bad in [
             "http://spool.example.com",
