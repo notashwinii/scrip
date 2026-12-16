@@ -1533,11 +1533,16 @@ impl Engine {
         let mut progress = false;
         for (index, envelope) in envelopes.iter().enumerate() {
             if let Some(why) = &refused[index] {
-                outcomes.push(SpoolEnvelopeOutcome::Rejected(why.clone()));
-                if envelope.record_processed {
-                    book.seen
-                        .push((envelope.envelope_id.clone(), envelope.until_secs));
+                // A member's burns are values, not document edits, so they still apply even
+                // though the rest of the body was refused: the sender will not send them again.
+                if self.is_device(&envelope.sender) {
+                    self.peer_burns_inner(&envelope.burned, &mut have, &mut acc)?;
                 }
+                outcomes.push(SpoolEnvelopeOutcome::Rejected(why.clone()));
+                // A refusal is final, so the envelope is recorded whether or not it carried file
+                // bytes; otherwise every drain would download and refuse it again.
+                book.seen
+                    .push((envelope.envelope_id.clone(), envelope.until_secs));
                 continue;
             }
             match self
@@ -2284,6 +2289,56 @@ mod tests {
         let reopened = Engine::open(dir.path(), "phone")?;
         assert_eq!(reopened.state_digest(), digest);
         assert!(reopened.item(&kept.id).is_err());
+        Ok(())
+    }
+
+    /// A refused envelope still delivers its member's burns (the sender will not send them
+    /// again), and is recorded as processed even when it carried file bytes, so it is not
+    /// downloaded and refused again on every drain.
+    #[test]
+    fn a_refused_envelope_keeps_its_burns_and_is_recorded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut engine = Engine::open(dir.path(), "phone")?;
+        let sender = device_id(1);
+        let commit = "ab".repeat(32);
+
+        // A shallow document refuses every import after accepting it (see above).
+        let source = ScripDoc::new();
+        source.add_device(&sender, "laptop", TEST_NOW)?;
+        let seeded = uuid::Uuid::now_v7().to_string();
+        source.add_item(&seeded, ItemKind::Text, &commit, "laptop", TEST_NOW)?;
+        let shallow = source.shallow_snapshot_for_test()?;
+        engine.db.save(&shallow, &SaveSet::default())?;
+        engine.recover()?;
+        assert!(engine.item(&seeded).is_ok());
+
+        let mut other = Engine::in_memory("laptop")?;
+        text_item(&mut other, "refused")?;
+        let mut refused = envelope(&sender, 7, other.updates_since(&[])?);
+        refused.burned = vec![seeded.clone()];
+        refused.record_processed = false;
+        let id = refused.envelope_id.clone();
+        let (outcomes, _) = engine.apply_spool_round(TEST_TARGET, TEST_NOW, &[refused], false)?;
+        assert!(
+            matches!(outcomes.as_slice(), [SpoolEnvelopeOutcome::Rejected(_)]),
+            "{outcomes:?}"
+        );
+        assert!(
+            engine.burned.contains(&seeded),
+            "the member's burn was dropped"
+        );
+        assert_eq!(engine.item(&seeded)?.status, ItemStatus::Burned);
+        assert!(
+            engine.spool_seen(TEST_NOW / 1000 - 60)?.contains(&id),
+            "a refused envelope with file bytes was not recorded"
+        );
+
+        drop(engine);
+        let reopened = Engine::open(dir.path(), "phone")?;
+        assert!(
+            reopened.burned.contains(&seeded),
+            "the burn did not reach the disk"
+        );
         Ok(())
     }
 
