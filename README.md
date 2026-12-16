@@ -142,7 +142,7 @@ come from other devices). `scrip list` always shows one cleaned-up line per clip
 | Background sync interval | `scripd --sync-interval SECS` | | `60`, minimum `5` (plus a sync shortly after every change) |
 | Network listen address | `scripd --bind` | | `0.0.0.0:0` (any free port) |
 | Local network only | `scripd --offline` | | off |
-| Guest page for guest room links | `scrip guest --web URL` | `SCRIP_GUEST_WEB` | `https://notashwinii.github.io/scrip/` |
+| Guest page for guest room links | `scrip guest --web URL` | `SCRIP_GUEST_WEB` | `https://scrip.widgo.dev/r/` |
 
 `--offline` turns off the public relays and address lookup. Devices then reach each other only
 by direct address, which works on one network but not across the internet. Offline devices also
@@ -286,7 +286,8 @@ scrip guest close 3f9a01c2                            # close the room now
 - Each item holds just under 25 MiB (25 MiB minus 512 bytes). A lone `http(s)` URL given with
   `-t` is shared as a link.
 - The room uses the mesh's spool, or `--spool URL`. The spool must allow the guest page's origin
-  in `SCRIP_SPOOL_CORS_ORIGINS` (browsers refuse to talk to it otherwise).
+  in `SCRIP_SPOOL_CORS_ORIGINS` (browsers refuse to talk to it otherwise), e.g.
+  `SCRIP_SPOOL_CORS_ORIGINS=https://scrip.widgo.dev` for the hosted page.
 - `scrip guest pull` adds what guests sent to your feed like any clip, credited to
   `guest room <ref>`, so it reaches your other devices. Each envelope is imported at most once.
   Nothing a guest sends is ever opened automatically. File names are cleaned, and file types
@@ -298,18 +299,85 @@ scrip guest close 3f9a01c2                            # close the room now
 ### The guest page
 
 The link opens the guest page at `--web URL`, else `$SCRIP_GUEST_WEB`, else
-`https://notashwinii.github.io/scrip/`. The page is `apps/guest-web`: build it with
+`https://scrip.widgo.dev/r/`. The page is `apps/guest-web`: build it with
 `pnpm --filter @scrip/guest-web build` and serve `apps/guest-web/dist` from any static host.
 
-Prefer a dedicated origin (its own host name) for it. The default shares its origin with every
-other GitHub Pages site of that account, so any of them could read what the guest page stores
-in the browser (only which items the guest sent, never keys or content). GitHub Pages also
-cannot send response headers. On your own host, send:
+`apps/guest-web` builds two pages: the project's landing page at the root and the guest room page
+at `/r/`. A room link opened at the root (as links made before rooms moved to `/r/` were) is
+forwarded to `/r/` in the browser, so the key never reaches the server.
 
-```text
-Content-Security-Policy: frame-ancestors 'none'
-Referrer-Policy: no-referrer
+`scrip.widgo.dev` is a dedicated origin for these pages alone, and builds of it are deployed from
+`main` by `.github/workflows/guest-web.yml`.
+
+### Hosting the guest page
+
+The project's copy lives on Cloudflare Pages: free for a private repository, and it serves
+custom response headers, which GitHub Pages cannot. The workflow uploads
+`apps/guest-web/dist` with `wrangler pages deploy` whenever `main` changes the page.
+
+**One-time setup (maintainer).** In the Cloudflare dashboard:
+
+1. **Workers & Pages → Create → Pages → Direct Upload**, and name the project `scrip-guest`.
+   Do not connect a Git repository: the workflow deploys, so builds run in Actions.
+2. Open the project and choose **Custom domains → Set up a custom domain**, then enter
+   `scrip.widgo.dev`. `widgo.dev` is already on Cloudflare, so accepting the CNAME record it
+   offers creates the DNS entry and the certificate. Wait until the domain shows **Active**.
+3. Under **My Profile → API Tokens → Create Token**, make a token with the **Cloudflare
+   Pages:Edit** permission (the "Edit Cloudflare Workers" template is broader than needed).
+   Limit it to this account.
+4. Copy the account id from the Workers & Pages overview (right-hand column).
+5. In the repository, add **Settings → Secrets and variables → Actions → New repository
+   secret** for `CLOUDFLARE_API_TOKEN` (the token) and `CLOUDFLARE_ACCOUNT_ID` (the id). The
+   workflow fails with an explicit message naming whichever secret is missing, and skips on
+   forks, which cannot read the repository's secrets.
+
+**Rotating the credentials.** Create a replacement token in Cloudflare (Pages:Edit, same
+account), update `CLOUDFLARE_API_TOKEN` in the repository, then delete the old token in
+Cloudflare. The account id does not change; update `CLOUDFLARE_ACCOUNT_ID` only if the project
+moves to another account.
+
+**Headers.** The build generates `apps/guest-web/dist/_headers` from the policy in
+`apps/guest-web/src/csp.ts`, and a test keeps the checked-in `apps/guest-web/public/_headers`
+identical, so the response header and the page's `<meta>` policy cannot drift. The header
+repeats the meta policy and adds the directives a meta tag cannot carry:
+
+- `Content-Security-Policy: frame-ancestors 'none'` stops other sites embedding the room and
+  clicking through the interface. The page also refuses to render inside a frame, for hosts
+  that forget the header. The policy allows no inline script or style, no third-party origin,
+  and only `https` spools (plus loopback for local testing) for `connect-src`.
+- `Referrer-Policy: no-referrer` keeps the page URL out of any `Referer` sent to a spool or
+  another site. Room keys travel after the `#` and never leave the browser either way.
+- `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`,
+  `Permissions-Policy` (camera, microphone, geolocation, usb, payment and the rest denied) and
+  `Strict-Transport-Security` close the usual side channels.
+- Hashed files under `/assets/*` are cached for a year and marked immutable; `/` and
+  `/index.html` are `no-cache`, so a deploy is picked up on the next visit.
+
+**Reaching a spool.** Guest rooms talk to the spool from the browser, so the spool must allow
+the page's origin. With `scrip-spool-server` on `spool.widgo.dev` behind a TLS reverse proxy:
+
+```sh
+SCRIP_SPOOL_AUDIENCE=spool.widgo.dev \
+SCRIP_SPOOL_ADDR=127.0.0.1:8787 \
+SCRIP_SPOOL_DIR=/var/lib/scrip-spool \
+SCRIP_SPOOL_CORS_ORIGINS=https://scrip.widgo.dev \
+scrip-spool-server
 ```
+
+Then point the mesh at `https://spool.widgo.dev` with `scrip spool set`. The spool is not
+deployed by this repository.
+
+**Self-hosting.** Any static host works: run the build, upload `apps/guest-web/dist`, and send
+the same headers yourself (the checked-in file is in Cloudflare's `_headers` format; nginx,
+Caddy and others need them in their own configuration). Point links at your origin with
+`scrip guest --web https://guest.example.com/` or `SCRIP_GUEST_WEB`, and allow that origin in
+`SCRIP_SPOOL_CORS_ORIGINS`. Use an origin of its own: a page served from a shared origin (a
+path on someone else's site, or GitHub Pages) can be read by any other page on that origin.
+
+**Trust.** Whoever serves the page can change it to read room keys, so host it on an origin you
+control. `scrip.widgo.dev` is the maintainer's dedicated origin for this page; self-host it if
+you do not trust that.
 
 ### What the link allows (trust model)
 
