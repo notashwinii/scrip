@@ -1,8 +1,9 @@
-//! Running the core inside the app, where no `scripd` exists (Android): how the service is
-//! configured, started without blocking the window, and kept in sync while the app is in use.
+//! Running the core inside the app, where no `scripd` exists (Android and iOS): how the service
+//! is configured, started without blocking the window, and kept in sync while the app is in
+//! use.
 //!
-//! Nothing here touches the platform, so it all runs (and is tested) on any host; the Android
-//! shell in `crate::android` only feeds it the app's data directory, the device's name and the
+//! Nothing here touches the platform, so it all runs (and is tested) on any host; the mobile
+//! shell in `crate::mobile` only feeds it the app's data directory, the device's name and the
 //! app's foreground and background transitions.
 
 use std::net::SocketAddr;
@@ -15,10 +16,20 @@ use tokio::sync::{Notify, watch};
 
 use crate::backend::ServiceStarter;
 
-/// The service's directory inside the app's private data directory.
+/// The service's directory inside the app's private data directory. Tauri resolves the app's
+/// data directory to Application Support on both phones.
 pub const DATA_SUBDIR: &str = "scrip";
 /// The device's name when the system offers none.
+#[cfg(target_os = "android")]
 pub const FALLBACK_DEVICE_NAME: &str = "Android phone";
+/// On iOS, `UIDevice.name` needs an entitlement that newer iOS versions do not grant to free
+/// Apple IDs, so the app starts with the model every phone reports. A future setting can
+/// override it.
+#[cfg(target_os = "ios")]
+pub const FALLBACK_DEVICE_NAME: &str = "iPhone";
+/// The fallback used by tests and any other build of this module.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub const FALLBACK_DEVICE_NAME: &str = "Scrip device";
 /// Longest device name passed on (the core trims names to this many bytes too).
 const MAX_NAME: usize = scrip_core::doc::MAX_DEVICE_NAME;
 /// Background sync interval while the app is in the foreground (as `scripd`'s default).
@@ -26,9 +37,9 @@ pub const SYNC_INTERVAL: Duration = Duration::from_secs(60);
 /// After a local change, wait this long for more before syncing.
 pub const DEBOUNCE: Duration = Duration::from_millis(500);
 
-/// The service configuration on a phone: data in `app_data/scrip`, relays and address lookup
-/// on (phones move between networks, so direct addresses alone rarely suffice), listening on
-/// any free port.
+/// The service configuration on a phone: data in `app_data/scrip` (Application Support on iOS),
+/// relays and address lookup on (phones move between networks, so direct addresses alone rarely
+/// suffice), listening on any free port.
 pub fn service_config(app_data: &Path, device_name: String) -> ServiceConfig {
     ServiceConfig {
         data_dir: app_data.join(DATA_SUBDIR),
@@ -39,13 +50,24 @@ pub fn service_config(app_data: &Path, device_name: String) -> ServiceConfig {
 }
 
 /// The name this device shows other devices: the name the person gave the phone in its
-/// settings, else its maker and model ("Google Pixel 8"), else [`FALLBACK_DEVICE_NAME`].
+/// settings, else its maker and model ("Google Pixel 8"), else the platform's fallback.
 /// Control characters are dropped and the result is cut to the core's limit on a character
 /// boundary.
 pub fn device_name(
     user_set: Option<&str>,
     manufacturer: Option<&str>,
     model: Option<&str>,
+) -> String {
+    device_name_with_fallback(user_set, manufacturer, model, FALLBACK_DEVICE_NAME)
+}
+
+/// [`device_name`] with an explicit fallback, for platforms (iOS) that have no name to read
+/// without an entitlement, and for tests.
+pub fn device_name_with_fallback(
+    user_set: Option<&str>,
+    manufacturer: Option<&str>,
+    model: Option<&str>,
+    fallback: &str,
 ) -> String {
     let clean = |s: Option<&str>| -> Option<String> {
         let s: String = s?.chars().filter(|c| !c.is_control()).collect();
@@ -66,7 +88,7 @@ pub fn device_name(
             (Some(maker), None) => Some(capitalized(&maker)),
         }
     });
-    let name = name.unwrap_or_else(|| FALLBACK_DEVICE_NAME.to_owned());
+    let name = name.unwrap_or_else(|| fallback.to_owned());
     let mut cut = name.len().min(MAX_NAME);
     while !name.is_char_boundary(cut) {
         cut -= 1;
@@ -215,6 +237,42 @@ mod tests {
         assert!(!config.offline);
         assert!(config.bind.ip().is_unspecified());
         assert_eq!(config.bind.port(), 0);
+    }
+
+    #[test]
+    fn ios_keeps_its_data_in_application_support() {
+        let support = Path::new(
+            "/var/mobile/Containers/Data/Application/ABC/Library/Application Support/com.ashwini.scrip",
+        );
+        let config = service_config(
+            support,
+            device_name_with_fallback(None, None, None, "iPhone"),
+        );
+        assert_eq!(
+            config.data_dir,
+            support.join("scrip"),
+            "the app's data directory is Application Support on iOS"
+        );
+        assert_eq!(config.device_name, "iPhone");
+        assert!(!config.offline);
+        assert!(config.bind.ip().is_unspecified());
+        assert_eq!(config.bind.port(), 0);
+    }
+
+    #[test]
+    fn each_phone_platform_names_itself_when_the_system_does_not() {
+        assert_eq!(
+            device_name_with_fallback(None, None, None, "Android phone"),
+            "Android phone"
+        );
+        assert_eq!(
+            device_name_with_fallback(None, None, None, "iPhone"),
+            "iPhone"
+        );
+        assert_eq!(
+            device_name_with_fallback(Some("Ash's iPhone"), None, None, "iPhone"),
+            "Ash's iPhone"
+        );
     }
 
     #[test]

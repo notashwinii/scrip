@@ -1,12 +1,5 @@
-//! The Android shell. There is no `scripd` on a phone: the app runs the core in-process
-//! ([`Backend::InProcess`]), keeping its data in the app's private data directory (with cloud
-//! backup and device-to-device transfer disabled so device keys never leave the phone).
+//! The Android half of the mobile shell (the shared Android/iOS shell is [`crate::mobile`]).
 //!
-//! - **Start:** the window comes up at once; the service starts in a task and requests wait for
-//!   it (see [`crate::inprocess`]).
-//! - **Sync:** a loop syncs on a timer and after each change while the app is in the
-//!   foreground, at once when it comes back (`WindowEvent::Resumed`), and pauses in the
-//!   background (`WindowEvent::Suspended`).
 //! - **Share to Scrip:** the activity's intent filters take `ACTION_SEND` and
 //!   `ACTION_SEND_MULTIPLE` into a process-wide bounded `ShareInbox` (in Kotlin) that survives
 //!   activity recreation. Rust serializes confirmation through a mutex, queries provider details
@@ -16,6 +9,7 @@
 //! - **Files:** the system picker hands over `content://` URIs streamed the same way; "create
 //!   document" writes through an open descriptor from the content resolver (used from Rust only;
 //!   the window cannot reach it).
+//! - **Links:** `scrip://` URLs are declared in the manifest and handled by the shared shell.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,15 +17,13 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::plugin::{PluginHandle, TauriPlugin};
-use tauri::{AppHandle, Manager, RunEvent, WindowEvent, Wry};
+use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use tauri_plugin_fs::{FsExt, OpenOptions};
 
-use crate::backend::{Backend, FileSource, ServiceHandle, ServiceStarter};
+use crate::backend::FileSource;
 use crate::commands::Scrip;
 use crate::error::{CommandError, CommandResult};
-use crate::handlers::native_confirm;
-use crate::inprocess::{SYNC_INTERVAL, SyncTrigger};
 use crate::share::{self, OpenFuture, SharedBatch, SharedEntry, StreamOpener};
 use crate::view::ItemView;
 
@@ -39,80 +31,43 @@ use crate::view::ItemView;
 const NATIVE_PACKAGE: &str = "com.ashwini.scrip";
 const NATIVE_CLASS: &str = "ScripNativePlugin";
 
-/// Serializes share prompts and routing so two quick shares never stack confirmation dialogs.
-struct ShareGate(tokio::sync::Mutex<()>);
-
 /// Private directory under cache holding ephemeral single-use stream sockets.
-#[derive(Clone)]
-struct StreamDir(PathBuf);
+pub(crate) struct StreamDir(pub PathBuf);
 
-/// Runs the Android app until the system ends it.
-pub fn run() -> tauri::Result<()> {
-    let trigger = Arc::new(SyncTrigger::new(true));
-    let app = tauri::Builder::default()
-        .plugin(tauri_plugin_clipboard_manager::init())
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
-        .plugin(native_plugin())
-        .setup({
-            let trigger = trigger.clone();
-            move |app| {
-                let data = app.path().app_data_dir()?;
-                let stream_dir = app.path().app_cache_dir()?.join("streams");
-                let (service, starter) = ServiceHandle::starting();
-                let scrip = Scrip::new(Backend::InProcess(service))
-                    .with_native_confirm(native_confirm(app.handle().clone()));
-                app.manage(scrip);
-                app.manage(ShareGate(tokio::sync::Mutex::new(())));
-                app.manage(StreamDir(stream_dir));
-                tauri::async_runtime::spawn(start(app.handle().clone(), data, starter, trigger));
-                Ok(())
-            }
-        })
-        .invoke_handler(crate::handlers::invoke_handler())
-        .build(tauri::generate_context!())?;
-    // The activity's onResume and onPause arrive as window events.
-    app.run(move |app, event| {
-        if let RunEvent::WindowEvent { event, .. } = event {
-            match event {
-                WindowEvent::Resumed => {
-                    trigger.resume();
-                    tauri::async_runtime::spawn(take_shares(app.clone()));
-                }
-                WindowEvent::Suspended => trigger.suspend(),
-                _ => {}
-            }
-        }
-    });
+/// Registers the Kotlin plugin and the stream directory; called from the shared mobile shell.
+pub(crate) fn setup(app: &tauri::App) -> tauri::Result<()> {
+    let stream_dir = app.path().app_cache_dir()?.join("streams");
+    app.manage(StreamDir(stream_dir));
     Ok(())
 }
 
-/// Starts the service under `data`, then the sync loop, then takes whatever was shared while
-/// the app was starting.
-async fn start(
-    app: AppHandle,
-    data: std::path::PathBuf,
-    starter: ServiceStarter,
-    trigger: Arc<SyncTrigger>,
-) {
-    let name = match native(&app) {
-        Some(native) => native.device_name().await,
-        None => crate::inprocess::device_name(None, None, None),
-    };
-    let config = crate::inprocess::service_config(&data, name);
-    let Some(service) = crate::inprocess::start(config, starter).await else {
-        return;
-    };
-    tauri::async_runtime::spawn(crate::inprocess::sync_loop(service, trigger, SYNC_INTERVAL));
+/// Cleans up stream sockets left by a crash, then adds whatever was shared while the app was
+/// starting. The service is already running when this is called.
+pub(crate) async fn after_start(app: &AppHandle) {
     let stream_dir = app.state::<StreamDir>().0.clone();
     share::cleanup_stream_sockets(&stream_dir);
-    take_shares(app).await;
+    take_shares(app.clone()).await;
+}
+
+/// The name the person gave the phone (Settings > About), else its maker and model.
+pub(crate) async fn device_name(app: &AppHandle) -> String {
+    match native(app) {
+        Some(native) => native.device_name().await,
+        None => crate::inprocess::device_name(None, None, None),
+    }
+}
+
+/// Shows a short message over the app.
+pub(crate) async fn toast(app: &AppHandle, text: String) {
+    if let Some(native) = native(app) {
+        native.toast(text).await;
+    }
 }
 
 /// Adds everything other apps shared since the last call, and says how it went in a toast.
-async fn take_shares(app: AppHandle) {
-    let gate = app.state::<ShareGate>();
-    let _guard = gate.0.lock().await;
+pub(crate) async fn take_shares(app: AppHandle) {
+    let gate = app.state::<share::PromptGate>();
+    let _guard = gate.lock().await;
     let Some(native) = native(&app) else {
         return;
     };
@@ -275,7 +230,7 @@ impl StreamOpener for ContentOpener {
 #[derive(Clone)]
 struct Native(PluginHandle<Wry>);
 
-fn native_plugin() -> TauriPlugin<Wry> {
+pub(crate) fn plugin() -> TauriPlugin<Wry> {
     tauri::plugin::Builder::new("scrip-native")
         .setup(|app, api| {
             let handle = api.register_android_plugin(NATIVE_PACKAGE, NATIVE_CLASS)?;

@@ -293,6 +293,63 @@ async fn a_confirmed_share_saves_exactly_what_was_listed() -> TestResult {
     Ok(())
 }
 
+/// The iOS shell's two ways in: a document the system opened (or the Shortcut left in the
+/// Inbox) and text from a `scrip://drop` link. Both are planned and routed as on the phone,
+/// with the confirmation already answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opened_document_and_a_drop_link_become_items() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (scrip, _service) = phone(&dir.path().join("app"), "iPhone").await?;
+
+    let inbox = dir.path().join("Documents").join("Inbox");
+    std::fs::create_dir_all(&inbox)?;
+    std::fs::write(inbox.join("notes.txt"), b"from the Files app")?;
+    std::fs::create_dir(inbox.join("folder"))?;
+    let paths = share::inbox_files(&inbox);
+    assert_eq!(paths, vec![inbox.join("notes.txt")]);
+    let entries = paths
+        .iter()
+        .filter_map(|path| share::path_entry(path))
+        .collect();
+    let report = share::confirm_and_route(
+        &scrip,
+        share::plan(entries, OWN),
+        Arc::new(share::NoStreams),
+        |question| async move {
+            assert!(question.contains("notes.txt"), "{question}");
+            true
+        },
+    )
+    .await
+    .ok_or("cancelled")?;
+    assert_eq!(report.saved.len(), 1, "{:?}", report.failed);
+    assert_eq!(report.saved_paths, vec![inbox.join("notes.txt")]);
+    // An import removes only what was added; the folder and the file itself are untouched by
+    // routing (the shell removes the file afterwards).
+    assert!(inbox.join("notes.txt").exists());
+    assert!(inbox.join("folder").exists());
+
+    let link = scrip_app::deeplink::parse("scrip://drop?payload=a%20clip%20from%20the%20Shortcut")?;
+    let scrip_app::deeplink::Link::Drop { text } = link else {
+        return Err("not a drop link".into());
+    };
+    let actions = share::plan(vec![SharedEntry::Text { text }], OWN);
+    let report = share::route(&scrip, actions, Arc::new(share::NoStreams)).await;
+    assert_eq!(report.summary().as_deref(), Some("Saved to Scrip"));
+
+    let feed = scrip.feed(None, None).await?;
+    assert_eq!(feed.len(), 2);
+    assert!(
+        feed.iter()
+            .any(|i| i.file.as_ref().is_some_and(|f| f.name == "notes.txt"))
+    );
+    assert!(
+        feed.iter()
+            .any(|i| i.text.as_deref() == Some("a clip from the Shortcut"))
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_service_that_cannot_start_reports_why() -> TestResult {
     let dir = tempfile::tempdir()?;

@@ -20,6 +20,7 @@ fn main() {
         "join",
         "answer_pairing",
         "cancel_pairing",
+        "take_invite",
         "copy_text",
         "open_link",
     ];

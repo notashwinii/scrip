@@ -1,9 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window may call the app's own commands and nothing else: no plugin API (dialogs, clipboard) is reachable from the frontend directly.",
+  "description": "The main window may call the app's own commands and listen for the native side's events (a deep-link invite), and nothing else: no plugin API (dialogs, clipboard) is reachable from the frontend directly.",
   "windows": ["main"],
   "permissions": [
+    "core:event:default",
     "allow-connect",
     "allow-status",
     "allow-devices",
@@ -21,6 +22,7 @@
     "allow-join",
     "allow-answer-pairing",
     "allow-cancel-pairing",
+    "allow-take-invite",
     "allow-copy-text",
     "allow-open-link"
   ]
