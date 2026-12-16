@@ -182,6 +182,38 @@ describe("PairingDialog", () => {
     expect(m.api.answerPairing).not.toHaveBeenCalled();
   });
 
+  it("fills the form from a newer link but never redirects a pairing under way", async () => {
+    const user = userEvent.setup();
+    const m = manualApi();
+    const props = { onClose: vi.fn(), onPaired: vi.fn(), onCopy: vi.fn() };
+    const { rerender } = render(<PairingDialog api={m.api} paired={false} {...props} />);
+    expect(screen.getByRole("button", { name: "Show an invite" })).toBeInTheDocument();
+
+    // A link arrives while the person is choosing: it opens the form with its ticket.
+    rerender(
+      <PairingDialog api={m.api} paired={false} initialTicket="scrip://pair/one" {...props} />,
+    );
+    expect(screen.getByLabelText("Invite from the other device")).toHaveValue("scrip://pair/one");
+
+    // A newer link replaces what the form holds.
+    rerender(
+      <PairingDialog api={m.api} paired={false} initialTicket="scrip://pair/two" {...props} />,
+    );
+    expect(screen.getByLabelText("Invite from the other device")).toHaveValue("scrip://pair/two");
+
+    await user.click(screen.getByRole("button", { name: "Join" }));
+    m.handlers().onConfirm({ peerId: "ab", peerName: "phone", code: "482-193" });
+    expect(await screen.findByText("482-193")).toBeInTheDocument();
+
+    // Once the code is being compared, a link changes nothing and cancels nothing.
+    rerender(
+      <PairingDialog api={m.api} paired={false} initialTicket="scrip://pair/three" {...props} />,
+    );
+    expect(screen.getByText("482-193")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Invite from the other device")).toBeNull();
+    expect(m.api.cancelPairing).not.toHaveBeenCalled();
+  });
+
   it("shows why a join failed and lets the person try again", async () => {
     const user = userEvent.setup();
     const m = manualApi();

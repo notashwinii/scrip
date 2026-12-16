@@ -20,7 +20,8 @@ export interface PairingDialogProps {
   readonly paired: boolean;
   /**
    * An invite opened from a `scrip://pair/...` link. It pre-fills the join form; the person
-   * still presses Join and confirms the six-digit code.
+   * still presses Join and confirms the six-digit code. A newer link replaces the ticket while
+   * the person is still choosing or editing the form, and is ignored once a pairing is under way.
    */
   readonly initialTicket?: string | undefined;
   readonly onClose: () => void;
@@ -89,6 +90,23 @@ export function PairingDialog({
     }, 1000);
     return () => clearInterval(timer);
   }, [showInviteCountdown, inviteExpired]);
+
+  /**
+   * The ticket the form was last filled from. A newer link replaces it only while nothing is
+   * running: a pairing already under way is never restarted or redirected by a link.
+   */
+  const shownTicket = useRef(initialTicket?.trim() ?? "");
+  useEffect(() => {
+    const next = initialTicket?.trim() ?? "";
+    if (next === "" || next === shownTicket.current) {
+      return;
+    }
+    shownTicket.current = next;
+    if (step.at === "choose" || step.at === "join-form") {
+      setTicketInput(next);
+      show({ at: "join-form", error: null });
+    }
+  }, [initialTicket, step.at]);
 
   function show(next: Step) {
     if (live.current) {

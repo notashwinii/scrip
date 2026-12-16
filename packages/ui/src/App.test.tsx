@@ -281,6 +281,50 @@ describe("ScripApp", () => {
     expect(avatar).toHaveFocus();
   });
 
+  it("ignores an invite link on a device that is already paired", async () => {
+    const api = createMockApi({ seed: true });
+    const consumed = vi.fn();
+    render(
+      <ScripApp
+        api={api}
+        pollMs={NO_POLL}
+        inviteFromLink="scrip://pair/from-a-link"
+        onInviteConsumed={consumed}
+      />,
+    );
+    await clips();
+    expect(
+      await screen.findByText("This device is already in a mesh, so the invite was ignored"),
+    ).toBeInTheDocument();
+    expect(consumed).toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("loads a newer invite into the form without restarting a pairing", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi();
+    const consumed = vi.fn();
+    const props = { api, pollMs: NO_POLL, onInviteConsumed: consumed };
+    const { rerender } = render(<ScripApp {...props} inviteFromLink="scrip://pair/first" />);
+    expect(await screen.findByLabelText("Invite from the other device")).toHaveValue(
+      "scrip://pair/first",
+    );
+
+    // A newer link while the person is still on the form replaces what it holds.
+    rerender(<ScripApp {...props} inviteFromLink="scrip://pair/second" />);
+    expect(await screen.findByDisplayValue("scrip://pair/second")).toBeInTheDocument();
+
+    // Once the join has started, a link that arrives is left alone: the dialog is not
+    // remounted and the pairing in progress is not cancelled.
+    await user.click(screen.getByRole("button", { name: "Join" }));
+    expect(await screen.findByText("615-027")).toBeInTheDocument();
+    rerender(<ScripApp {...props} inviteFromLink="scrip://pair/third" />);
+    expect(await screen.findByRole("button", { name: "Codes match" })).toBeInTheDocument();
+    expect(screen.getByText("615-027")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Invite from the other device")).toBeNull();
+    expect(api.calls.filter((call) => call === "cancelPairing")).toHaveLength(0);
+  });
+
   it("copies the device id from settings", async () => {
     const user = userEvent.setup();
     const api = createMockApi({ seed: true });

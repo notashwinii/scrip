@@ -20,10 +20,11 @@ export interface ScripAppProps {
   readonly now?: () => number;
   /**
    * An invite a `scrip://pair/...` deep link opened. It only pre-fills the join form; the person
-   * still presses Join and confirms the six-digit code.
+   * still presses Join and confirms the six-digit code. A device that already belongs to a mesh
+   * ignores it: it has nothing to join.
    */
   readonly inviteFromLink?: string | null;
-  /** Called once the invite above has been handed to the pairing dialog. */
+  /** Called once the invite above has been handed on, whether or not it was used. */
   readonly onInviteConsumed?: () => void;
 }
 
@@ -56,15 +57,28 @@ export function ScripApp({
   const { notices, push } = useNotices();
 
   // A deep link only opens the join form; nothing runs until the person presses Join and the
-  // six-digit code is confirmed (in a system dialog on phones).
+  // six-digit code is confirmed (in a system dialog on phones). The device's pairing state is
+  // waited for, and a device that is already in a mesh turns the link down rather than opening
+  // a dialog over a pairing already under way.
+  const handledLink = useRef<string | null>(null);
   useEffect(() => {
     if (inviteFromLink === null || inviteFromLink.trim() === "") {
+      handledLink.current = null;
+      return;
+    }
+    // Every refresh brings a new status object; one link is acted on once.
+    if (status === null || handledLink.current === inviteFromLink) {
+      return;
+    }
+    handledLink.current = inviteFromLink;
+    onInviteConsumed?.();
+    if (status.paired) {
+      push("This device is already in a mesh, so the invite was ignored");
       return;
     }
     setLinkInvite(inviteFromLink);
     setDialog("pair");
-    onInviteConsumed?.();
-  }, [inviteFromLink, onInviteConsumed]);
+  }, [inviteFromLink, status, onInviteConsumed, push]);
 
   const query$ = useRef(query);
   const feedSeq = useRef(0);
@@ -387,7 +401,6 @@ export function ScripApp({
 
       {dialog === "pair" && status !== null && (
         <PairingDialog
-          key={linkInvite ?? "pair"}
           api={api}
           paired={status.paired}
           initialTicket={linkInvite ?? undefined}
