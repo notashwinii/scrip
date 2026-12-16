@@ -166,6 +166,9 @@ a device that cannot reach another one drops what it has not seen into an encryp
 on the spool, and the other device picks it up when it wakes, even if the first device is
 gone by then. The spool keeps each drop for 48 hours and can never read it.
 
+No spool is configured by default. Offline delivery and guest rooms need one: run a spool you
+control or trust, then set it on any device with `scrip spool set URL` and sync.
+
 1. Run `scrip-spool-server` on a machine both devices can reach (a small VPS is enough), behind
    a TLS reverse proxy such as Caddy or nginx:
 
@@ -177,13 +180,14 @@ gone by then. The spool keeps each drop for 48 hours and can never read it.
    scrip-spool-server
    ```
 
-   `SCRIP_SPOOL_AUDIENCE` must be exactly the host name in the URL devices use. Point the proxy's
-   `https://spool.example.com` at `127.0.0.1:8787`, and give it per-IP rate limits and
-   header, idle and send timeouts.
+   `SCRIP_SPOOL_AUDIENCE` must be exactly the host name in the URL devices use, and include
+   `:port` when that URL uses a non-default port (for example `spool.example.com:8443`). Point
+   the proxy's `https://spool.example.com` at `127.0.0.1:8787`, and give it per-IP rate limits
+   and header, idle and send timeouts.
 
    | Variable | Default | Meaning |
    | --- | --- | --- |
-   | `SCRIP_SPOOL_AUDIENCE` | (required) | The spool's public host name |
+   | `SCRIP_SPOOL_AUDIENCE` | (required) | The spool's public host, with `:port` when the URL uses a non-default port |
    | `SCRIP_SPOOL_ADDR` | `127.0.0.1:8787` | Listen address |
    | `SCRIP_SPOOL_DIR` | `./spool-data` | Where envelopes are stored |
    | `SCRIP_SPOOL_MAILBOX_MIB` / `SCRIP_SPOOL_MAILBOX_ENTRIES` | `200` / `1000` | Per-mesh limits |
@@ -394,9 +398,9 @@ you do not trust that.
   browser, and the spool stores only ciphertext.
 - **The link is the whole key.** Anyone who has it can read every item, add items, and also
   **delete or replace** items, and can upload items that stay on the spool for up to 48 hours,
-  past the room's own lifetime. Items are not signed: the page cannot tell which ones you wrote,
-  so it labels them "Someone with the link". Share the link only with the people meant to have
-  it.
+  past the room's own lifetime. Any link holder can also close the room for the other guests.
+  Items are not signed: the page cannot tell which ones you wrote, so it labels them "Someone
+  with the link". Share the link only with the people meant to have it.
 - Closing and expiry bind only well-behaved clients. A link holder can keep writing to the
   room's mailbox after you close it, or after it expires. Your device therefore keeps the room's
   key after closing or expiry and deletes whatever appears there every ten minutes (whenever
@@ -598,7 +602,9 @@ journalctl --user -u scripd -f    # follow its log
 - **Finding each other.** When online, each device publishes its current relay and addresses
   under its device id to iroh's public DNS address-lookup service. Devices that change networks
   or restart can then still find each other. The record is signed with the device's key and
-  holds addresses only, never clip data.
+  holds addresses only, never clip data. Anyone who has seen one of your invites learns your
+  device id and can resolve the device's current addresses through the public address lookup
+  while it is online, unless `scripd` runs with `--offline`.
 - **Files.** A file's bytes are stored by their BLAKE3 hash in a store inside the data
   directory, and its name, size and hash travel like any other clip content. After each sync, a
   device downloads missing files in the background (a sync never waits for them): up to 64 MiB
@@ -626,13 +632,18 @@ journalctl --user -u scripd -f    # follow its log
   spool expire within 48 hours.
 - **Local data.** The data directory is private to your user (0700, database files 0600), and
   only one `scripd` may use it at a time. The `scrip` ↔ `scripd` socket is 0600 and accepts
-  connections only from your own user.
+  connections only from your own user. The mesh secret and guest room keys are stored
+  unencrypted inside the 0700 data directory, so backups or other programs running as you can
+  read them.
 
 ## Security
 
 Scrip has **not** been independently audited. What each part can and cannot see:
 
 - **Your devices** hold the mesh secret and can read everything in the mesh.
+- **An invite** reveals your device id to anyone who sees it. While the device is online, that
+  person can resolve its current addresses through the public address lookup, unless `scripd`
+  runs with `--offline`.
 - **Public relays** (iroh's) forward encrypted connections between devices when a direct one is
   impossible. They see IP addresses and device ids, never clip content.
 - **A spool** stores sealed drops for up to 48 hours. It sees the mailbox id, sizes, times and
@@ -651,7 +662,8 @@ Report problems privately as described in [SECURITY.md](SECURITY.md).
 - **A device shows `not reached` in `scrip sync`** It is offline, or `scripd` is not running
   there. Its clips arrive automatically once it is back (through the spool, if the mesh has one).
 - **`spool: … refused the signature`** The spool's `SCRIP_SPOOL_AUDIENCE` must be the exact
-  host name in the spool URL, and the device's clock must be within two minutes of the spool's.
+  host name in the spool URL, with `:port` when that URL uses a non-default port, and the
+  device's clock must be within two minutes of the spool's.
 - **`spool: … mailbox full`** The mesh has 200 MiB or 1000 drops waiting. Devices retry after a
   pause; drops expire after 48 hours.
 - **The guest page says it cannot reach the spool** The spool's `SCRIP_SPOOL_CORS_ORIGINS`
