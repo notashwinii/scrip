@@ -46,9 +46,10 @@ use crate::error::{CoreError, Result};
 use crate::spool::{Fetched, Listed, PutOutcome, Refusal, SpoolHttp, SpoolUrl};
 
 /// Where guest links point unless configured otherwise (`scrip guest --web`, or the
-/// `SCRIP_GUEST_WEB` environment variable): the project's hosted copy of `apps/guest-web`.
-/// Whoever serves the page can read rooms opened with it, so self-host for full control.
-pub const DEFAULT_GUEST_WEB: &str = "https://notashwinii.github.io/scrip/";
+/// `SCRIP_GUEST_WEB` environment variable): the project's hosted copy of `apps/guest-web` at
+/// `https://scrip.widgo.dev/r/` (the site root is the project's landing page). Whoever serves the page can read rooms opened with it, so
+/// self-host for full control.
+pub const DEFAULT_GUEST_WEB: &str = "https://scrip.widgo.dev/r/";
 /// Largest file one guest room item holds.
 pub const MAX_GUEST_FILE: usize = scrip_proto::guest::MAX_CARD_FILE;
 /// The spool's longest envelope lifetime: a link holder can make an envelope live this long.
@@ -565,6 +566,13 @@ mod tests {
             assert!(parse_web_url(bad).is_err(), "{bad}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn default_guest_page_is_the_dedicated_origin() {
+        assert_eq!(DEFAULT_GUEST_WEB, "https://scrip.widgo.dev/r/");
+        assert!(parse_web_url(DEFAULT_GUEST_WEB).is_ok());
+        assert!(!DEFAULT_GUEST_WEB.contains("github.io"));
     }
 
     #[test]

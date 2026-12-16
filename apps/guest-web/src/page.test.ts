@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { fileBadgeLabel, formatSize, looksLikeCode } from "@scrip/ui/text";
 import { describe, expect, it } from "vitest";
 import { base64urlDecode, base64urlEncode, fromHex } from "./bytes.js";
-import { CONTENT_SECURITY_POLICY } from "./csp.js";
+import { CONTENT_SECURITY_POLICY, HEADER_CONTENT_SECURITY_POLICY, PAGES_HEADERS } from "./csp.js";
 import { linkHost } from "./describe.js";
 import {
   describeRemaining,
@@ -12,6 +12,7 @@ import {
   shouldSubmitOnEnter,
   timerTone,
 } from "./format.js";
+import { FRAMED_NOTICE, frameRefusal, isFramed } from "./frame.js";
 import { type KeyValue, RoomMemory, wipeExpired } from "./storage.js";
 
 describe("countdown", () => {
@@ -209,7 +210,7 @@ describe("page hardening", () => {
         /["'`]https?:\/\/(?!localhost|127\.0\.0\.1|\[::1\])[a-z0-9]/i,
       );
     }
-    const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+    const html = readFileSync(new URL("../r/index.html", import.meta.url), "utf8");
     expect(html).toContain('name="referrer" content="no-referrer"');
     expect(html).not.toMatch(/<script(?![^>]*src="\/src\/main\.ts")/);
     // The timer is plain tabular text (no box or pill) and Leave is a red text button.
@@ -230,5 +231,82 @@ describe("page hardening", () => {
       expect(css).not.toMatch(/border-(?:top|right|bottom|left)\s*:\s*[1-9]/);
     }
     expect(tokens).not.toMatch(/--(?:line|shadow)-/);
+  });
+});
+
+/** Parses a Cloudflare Pages `_headers` file into a map of path pattern → header → value. */
+function headerRules(text: string): Map<string, Map<string, string>> {
+  const rules = new Map<string, Map<string, string>>();
+  let current: Map<string, string> | null = null;
+  for (const line of text.split("\n")) {
+    if (line.trim() === "") {
+      current = null;
+      continue;
+    }
+    if (!line.startsWith(" ")) {
+      current = new Map();
+      rules.set(line.trim(), current);
+      continue;
+    }
+    const at = line.indexOf(":");
+    if (current !== null && at > 0) {
+      current.set(line.slice(0, at).trim(), line.slice(at + 1).trim());
+    }
+  }
+  return rules;
+}
+
+describe("hosting", () => {
+  it("derives the response-header policy from the meta policy", () => {
+    expect(HEADER_CONTENT_SECURITY_POLICY.split("; ")).toEqual([
+      ...CONTENT_SECURITY_POLICY.split("; "),
+      "frame-ancestors 'none'",
+    ]);
+    // A meta tag cannot enforce frame-ancestors, so it must not advertise it.
+    expect(CONTENT_SECURITY_POLICY).not.toContain("frame-ancestors");
+  });
+
+  it("keeps the checked-in Cloudflare headers identical to the generated ones", () => {
+    const checkedIn = readFileSync(new URL("../public/_headers", import.meta.url), "utf8");
+    expect(checkedIn).toBe(PAGES_HEADERS);
+    const rules = headerRules(checkedIn);
+    const site = rules.get("/*");
+    expect(site?.get("Content-Security-Policy")).toBe(HEADER_CONTENT_SECURITY_POLICY);
+    expect(site?.get("Referrer-Policy")).toBe("no-referrer");
+    expect(site?.get("X-Content-Type-Options")).toBe("nosniff");
+    expect(site?.get("X-Frame-Options")).toBe("DENY");
+    expect(site?.get("Cross-Origin-Opener-Policy")).toBe("same-origin");
+    expect(site?.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
+    expect(site?.get("Strict-Transport-Security")).toBe(
+      "max-age=63072000; includeSubDomains; preload",
+    );
+    const permissions = site?.get("Permissions-Policy") ?? "";
+    for (const feature of ["camera", "microphone", "geolocation", "usb", "payment"]) {
+      expect(permissions, feature).toContain(`${feature}=()`);
+    }
+    expect(permissions).toContain("interest-cohort=()");
+    expect(permissions).not.toContain("*");
+    expect(rules.get("/assets/*")?.get("Cache-Control")).toBe(
+      "public, max-age=31536000, immutable",
+    );
+    expect(rules.get("/")?.get("Cache-Control")).toBe("no-cache");
+    expect(rules.get("/index.html")?.get("Cache-Control")).toBe("no-cache");
+    expect(rules.get("/r/")?.get("Cache-Control")).toBe("no-cache");
+    expect(rules.get("/r/index.html")?.get("Cache-Control")).toBe("no-cache");
+  });
+
+  it("refuses to open a room when another page embeds it", () => {
+    const inner = {};
+    expect(isFramed({ top: inner, self: inner })).toBe(false);
+    expect(isFramed({ top: {}, self: inner })).toBe(true);
+    expect(frameRefusal({ top: inner, self: inner })).toBeNull();
+    expect(frameRefusal({ top: {}, self: inner })).toBe(FRAMED_NOTICE);
+    // The guard runs before the room is started, and explains itself in the page.
+    const source = readFileSync(new URL("./main.ts", import.meta.url), "utf8");
+    const guard = source.indexOf("frameRefusal(window)");
+    expect(guard).toBeGreaterThan(0);
+    expect(guard).toBeLessThan(source.lastIndexOf("start()"));
+    expect(source).toContain('showOnly("nolink")');
+    expect(source).toContain('byId("nolink-reason").textContent = refusal');
   });
 });

@@ -31,6 +31,7 @@ import {
   shouldSubmitOnEnter,
   timerTone,
 } from "./format.js";
+import { frameRefusal } from "./frame.js";
 import { deviceGlyph, loadingIcon, lockIcon } from "./icons.js";
 import { LinkError, parseLink } from "./link.js";
 import { sanitizeFileName } from "./names.js";
@@ -680,4 +681,11 @@ function start(): void {
   void refresh();
 }
 
-start();
+// A host without the response headers cannot stop embedding, so refuse to open the room here.
+const refusal = frameRefusal(window);
+if (refusal === null) {
+  start();
+} else {
+  showOnly("nolink");
+  byId("nolink-reason").textContent = refusal;
+}
