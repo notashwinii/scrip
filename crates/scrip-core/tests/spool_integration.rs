@@ -497,6 +497,39 @@ fn the_outbox_tracks_uploads_per_target() -> Result<()> {
     Ok(())
 }
 
+/// Every envelope drained in one round counts as received: what the round brought is not echoed
+/// back to the spool by the next push.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_round_is_not_echoed_back_to_the_spool() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let url = spool_server(&root.path().join("spool")).await?;
+    let (a, b, _) = paired(root.path(), &url, None).await?;
+    // B has uploaded everything it holds, so what arrives can be recognised as already here.
+    let spool = spool_of(&b).await?;
+    spool.push(&b.engine, b.node.blobs()).await?;
+    assert!(spool.pending(&b.engine).await?.updates.is_empty());
+
+    // A pushes three separate changes, so B drains three envelopes in one round.
+    let from_a = spool_of(&a).await?;
+    for text in ["one", "two", "three"] {
+        add(&a, NewItem::Text { text: text.into() }).await?;
+        assert!(from_a.push(&a.engine, a.node.blobs()).await?.envelopes >= 1);
+    }
+    let drained = spool.drain(&b.engine, b.node.blobs()).await?;
+    assert!(drained.applied >= 3, "{drained:?}");
+
+    let pending = spool.pending(&b.engine).await?;
+    assert!(
+        pending.updates.is_empty(),
+        "the round was echoed back: {} bytes pending",
+        pending.updates.len()
+    );
+    assert!(pending.content.is_empty() && pending.burned.is_empty());
+    stop(a).await?;
+    stop(b).await?;
+    Ok(())
+}
+
 /// Content that arrives before its item's metadata (a reordering spool, or a pending delta) is
 /// kept and applied once the metadata arrives, never silently dropped.
 #[tokio::test(flavor = "multi_thread")]

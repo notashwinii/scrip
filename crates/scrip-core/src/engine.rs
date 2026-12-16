@@ -1328,8 +1328,22 @@ impl Engine {
     /// device's own operation count, to tell later whether applying something added local
     /// operations (which would still need uploading).
     pub fn spool_outbox_clean(&mut self, target: &str) -> Result<Option<i32>> {
+        self.spool_outbox_clean_at(target, None)
+    }
+
+    /// As [`Engine::spool_outbox_clean`], but judged against `clean_vv` (the version an earlier
+    /// envelope left clean in the same round) instead of the version last written to storage,
+    /// which is only updated at the end of the round.
+    fn spool_outbox_clean_at(
+        &mut self,
+        target: &str,
+        clean_vv: Option<&[u8]>,
+    ) -> Result<Option<i32>> {
         self.spool_target(target)?;
-        let sent_vv = self.db.meta_get(SPOOL_VV_KEY)?.unwrap_or_default();
+        let sent_vv = match clean_vv {
+            Some(vv) => vv.to_vec(),
+            None => self.db.meta_get(SPOOL_VV_KEY)?.unwrap_or_default(),
+        };
         Ok((!self.doc.has_changes_since(&sent_vv)).then(|| self.doc.own_op_count()))
     }
 
@@ -1434,7 +1448,9 @@ impl Engine {
         if !self.is_device(&envelope.sender) {
             return Ok(SpoolEnvelopeOutcome::NotMember);
         }
-        let clean = self.spool_outbox_clean(target)?;
+        // Earlier envelopes in this round count as uploaded already: the version they left clean
+        // is not on disk until the round's single write.
+        let clean = self.spool_outbox_clean_at(target, book.clean_vv.as_deref())?;
         let mut burns = self.peer_burns_inner(&envelope.burned, have, acc)?;
         let mut changed = false;
         let mut history = true;
