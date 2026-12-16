@@ -542,7 +542,19 @@ impl Spool {
     /// Uploads one sealed envelope (see [`Spool::upload`]); for tools and tests that craft
     /// their own envelopes.
     pub async fn put_envelope(&self, keys: &SpoolKeys, sealed: Bytes) -> Result<PutOutcome> {
-        self.upload(keys, sealed, &mut PushReport::default()).await
+        self.put_envelope_with_ttl(keys, sealed, 0).await
+    }
+
+    /// [`Spool::put_envelope`] asking the spool to keep the envelope for `ttl_secs` (0 asks for
+    /// the spool's default lifetime; it clamps the value to its own range).
+    pub async fn put_envelope_with_ttl(
+        &self,
+        keys: &SpoolKeys,
+        sealed: Bytes,
+        ttl_secs: u64,
+    ) -> Result<PutOutcome> {
+        self.upload(keys, sealed, ttl_secs, &mut PushReport::default())
+            .await
     }
 
     /// How many proof-of-work searches this client has run (diagnostics and tests).
@@ -558,6 +570,7 @@ impl Spool {
         &self,
         keys: &SpoolKeys,
         sealed: Bytes,
+        ttl_secs: u64,
         report: &mut PushReport,
     ) -> Result<PutOutcome> {
         let mailbox = keys.mailbox_id;
@@ -571,7 +584,13 @@ impl Spool {
                 .filter(|c| c.mailbox == mailbox && c.epoch == epoch);
             let bits = match self
                 .http
-                .put(keys, sealed.clone(), timestamp, cached.map(|c| c.nonce))
+                .put_with_ttl(
+                    keys,
+                    sealed.clone(),
+                    timestamp,
+                    cached.map(|c| c.nonce),
+                    ttl_secs,
+                )
                 .await?
             {
                 PutOutcome::PowRequired(bits) => bits,
@@ -762,7 +781,7 @@ impl Spool {
             let envelope_id = hex::encode(blake3::hash(&sealed).as_bytes());
             let size = u64::try_from(sealed.len()).unwrap_or(u64::MAX);
             match self
-                .upload(&id.keys, Bytes::from(sealed), &mut report)
+                .upload(&id.keys, Bytes::from(sealed), 0, &mut report)
                 .await?
             {
                 PutOutcome::Stored { .. } => {

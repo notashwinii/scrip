@@ -92,6 +92,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PAIR_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pairing attempts made by `join` before giving up (the inviter may be momentarily busy).
 const PAIR_ATTEMPTS: u32 = 3;
+/// Delay before a failed pairing attempt is retried, multiplied by the attempt number.
+pub const PAIR_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 /// How long `invite` waits for the relay connection so the invite can carry its URL.
 const RELAY_WAIT: Duration = Duration::from_secs(5);
 /// Pairing connections allowed to queue for a slot; beyond this they are refused at once.
@@ -198,6 +200,9 @@ pub struct NetConfig {
     pub bind: SocketAddr,
     /// Called on the inviting device for every joiner that presents a valid invite.
     pub approve_joiner: Confirm,
+    /// Delay before retrying a failed pairing exchange, multiplied by the attempt number.
+    /// Production uses [`PAIR_RETRY_BACKOFF`]; tests shorten it so a retry does not stall them.
+    pub pair_retry_backoff: Duration,
 }
 
 impl std::fmt::Debug for NetConfig {
@@ -206,6 +211,7 @@ impl std::fmt::Debug for NetConfig {
             .field("device_name", &self.device_name)
             .field("offline", &self.offline)
             .field("bind", &self.bind)
+            .field("pair_retry_backoff", &self.pair_retry_backoff)
             .finish_non_exhaustive()
     }
 }
@@ -450,7 +456,7 @@ impl MeshNode {
             match result {
                 // A rejection is final; transport trouble (e.g. a busy inviter) is retried.
                 Err(CoreError::Net(_)) if attempt < PAIR_ATTEMPTS => {
-                    tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                    tokio::time::sleep(self.config.pair_retry_backoff * attempt).await;
                 }
                 other => break other?,
             }

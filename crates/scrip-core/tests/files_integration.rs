@@ -35,6 +35,7 @@ async fn peer_with_gc(name: &str, gc_interval: Duration) -> Result<Peer> {
         device_name: name.to_owned(),
         offline: true,
         approve_joiner: approve_all(),
+        pair_retry_backoff: Duration::from_millis(1),
         bind: "127.0.0.1:0".parse().map_err(io)?,
     };
     let node = MeshNode::spawn(engine.clone(), blobs, config).await?;
@@ -554,7 +555,8 @@ async fn serving_stops_when_the_item_expires() -> Result<()> {
     let a = peer("laptop").await?;
     let (_held, blob) = a.node.blobs().import(chunks(b"short-lived")).await?;
     let hash = parse_hash(&blob.hash)?;
-    let created = now_ms() - scrip_core::model::DEFAULT_TTL_MS + 2_000;
+    // Expires 1.2 s from here: served now, gone after the sleep below.
+    let created = now_ms() - scrip_core::model::DEFAULT_TTL_MS + 1_200;
     let item = with_engine(&a.engine, {
         let blob = blob.clone();
         move |e| {
@@ -576,7 +578,7 @@ async fn serving_stops_when_the_item_expires() -> Result<()> {
     try_download(&member, &a.node, GetRequest::blob(hash))
         .await
         .map_err(io)?;
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert!(
         try_download(&member, &a.node, GetRequest::blob(hash))
             .await
@@ -720,6 +722,7 @@ async fn a_restarted_node_serves_from_the_start() -> Result<()> {
             device_name: "laptop".into(),
             offline: true,
             approve_joiner: approve_all(),
+            pair_retry_backoff: Duration::from_millis(1),
             bind: "127.0.0.1:0".parse().map_err(io)?,
         },
     )

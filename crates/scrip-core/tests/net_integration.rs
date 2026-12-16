@@ -24,6 +24,7 @@ async fn peer(name: &str) -> Result<Peer> {
         device_name: name.to_owned(),
         offline: true,
         approve_joiner: approve_all(),
+        pair_retry_backoff: Duration::from_millis(1),
         bind: "127.0.0.1:0"
             .parse()
             .map_err(|e| CoreError::Invalid(format!("{e}")))?,
@@ -284,6 +285,7 @@ async fn peer_with(name: &str, approve: Confirm) -> Result<Peer> {
         device_name: name.to_owned(),
         offline: true,
         approve_joiner: approve,
+        pair_retry_backoff: Duration::from_millis(1),
         bind: "127.0.0.1:0"
             .parse()
             .map_err(|e| CoreError::Invalid(format!("{e}")))?,
@@ -456,7 +458,10 @@ async fn only_one_approval_prompt_per_invite() -> Result<()> {
     let slow: Confirm = Arc::new(move |_| {
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async {
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            // Long enough for the second joiner to reach the inviter while the prompt is open;
+            // the outcome is the same if it arrives after, so this only has to cover a loopback
+            // connect.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             true
         })
     });
