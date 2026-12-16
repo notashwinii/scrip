@@ -6,11 +6,11 @@ MSG_FILE="${1:?commit message file path required}"
 CLEAN_MSG="$(grep -v '^#' "$MSG_FILE" || true)"
 SUBJECT_LINE="$(printf '%s\n' "$CLEAN_MSG" | head -n 1)"
 
-# 1. Block any AI / agent tool attribution or mention in commit messages
+# 1. Commits are credited to people: no tool attribution trailers
 FORBIDDEN_REGEX='(co-authored-by:.*(\bai\b|bot|assistant|copilot)|generated (with|by) )'
 if printf '%s\n' "$CLEAN_MSG" | grep -Eiq "$FORBIDDEN_REGEX"; then
-  echo "ERROR: Commit message contains forbidden AI/tool attribution or mention." >&2
-  echo "Rule: Never mention AI tools or include AI Co-Authored-By trailers in commits or PRs." >&2
+  echo "ERROR: Commit message contains a tool attribution trailer." >&2
+  echo "Rule: commits are credited to the people who wrote them." >&2
   exit 1
 fi
 

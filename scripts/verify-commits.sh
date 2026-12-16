@@ -8,7 +8,7 @@ check_text() {
   local label="$1"
   local content="$2"
   if printf '%s\n' "$content" | grep -Eiq "$FORBIDDEN_REGEX"; then
-    echo "ERROR: $label contains forbidden AI/tool mention or attribution." >&2
+    echo "ERROR: $label contains a tool attribution trailer." >&2
     exit 1
   fi
 }

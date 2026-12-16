@@ -36,7 +36,7 @@ xtool/
 *.sqlite-shm
 *.sqlite-lock
 
-# OS / Editor / Local Agent Config
+# OS / Editor
 .DS_Store
 .idea/
 *.swp

@@ -1,9 +1,17 @@
 # Scrip
 
-Scrip moves clips, links, quick notes and files between your own devices. Copy something on
-your laptop, get it on your other machine. There is no account and no cloud: devices pair directly
-with a one-time invite, sync end to end over an encrypted peer-to-peer connection, and keep
-their data in a local database.
+Scrip is a shared feed of clips, links, quick notes and files across your own devices. Paste or
+share something on one, and it is on all of them. There is no account, and no server
+can read your clips: devices pair with a one-time invite and a six-digit code, sync end to end
+encrypted over a direct connection when they can (through a relay that forwards only encrypted
+bytes when they can't), and keep their data in a local database.
+
+<p align="center"><img src="docs/media/demo.gif" alt="A clip sent from a laptop arrives on a phone" width="720"></p>
+
+<p align="center"><a href="docs/media/scrip-launch.mp4">Watch the 35-second video</a></p>
+
+> **Early beta.** Linux is usable today, Android has debug builds, and iOS is not built yet.
+> Scrip has not been independently audited. See [Status](#status) and [Security](#security).
 
 ## Status
 
@@ -15,7 +23,7 @@ their data in a local database.
 | Desktop app (Linux) | Usable; needs `scripd` (starts it if it can) |
 | Guest rooms (`scrip guest`) and the browser guest page (`apps/guest-web`) | Usable |
 | Android app | Debug builds; syncs only while open ([limits](#android-app)) |
-| iOS app | Debug builds from a Mac; syncs only while open ([limits](#ios-app)) |
+| iOS app | Written, not yet built or tested on a device ([details](#ios-app)) |
 | Files and images (`scrip drop`, `scrip grab`) | Usable (up to 1 GiB per file) |
 
 The CLI targets Linux. macOS should work but is not tested.
@@ -311,8 +319,8 @@ forwarded to `/r/` in the browser, so the key never reaches the server.
 
 ### Hosting the guest page
 
-The project's copy lives on Cloudflare Pages: free for a private repository, and it serves
-custom response headers, which GitHub Pages cannot. The workflow uploads
+The project's copy lives on Cloudflare Pages, which serves custom response headers (GitHub Pages
+cannot). The workflow uploads
 `apps/guest-web/dist` with `wrangler pages deploy` whenever `main` changes the page.
 
 **One-time setup (maintainer).** In the Cloudflare dashboard:
@@ -365,8 +373,8 @@ SCRIP_SPOOL_CORS_ORIGINS=https://scrip.widgo.dev \
 scrip-spool-server
 ```
 
-Then point the mesh at `https://spool.widgo.dev` with `scrip spool set`. The spool is not
-deployed by this repository.
+Then point the mesh at `https://spool.widgo.dev` with `scrip spool set`. To run your own spool on
+a server (systemd, Caddy and firewall limits included), follow [deploy/spool](deploy/spool/README.md).
 
 **Self-hosting.** Any static host works: run the build, upload `apps/guest-web/dist`, and send
 the same headers yourself (the checked-in file is in Cloudflare's `_headers` format; nginx,
@@ -484,7 +492,12 @@ Permissions: network access and network/Wi-Fi state only.
 
 ## iOS app
 
-The same window runs on an iPhone (iOS 15 and later). As on Android, the app runs Scrip's
+> **Not tested yet.** The iOS code is written but has not been built or run on a device; it
+> needs a Mac with Xcode. Everything below describes the intended behaviour. Until it ships, an
+> iPhone can send to and receive from your devices through a [guest room](#share-with-someone-who-has-no-scrip-guest-rooms)
+> in Safari.
+
+The same window is meant to run on an iPhone (iOS 15 and later). As on Android, the app runs Scrip's
 service itself and keeps its data in Application Support inside the app's container, so
 uninstalling the app (or clearing its data) deletes this device's clips. Other devices see it as
 `iPhone`: iOS no longer gives apps the phone's name without an entitlement the app does not ask
@@ -615,6 +628,19 @@ journalctl --user -u scripd -f    # follow its log
   only one `scripd` may use it at a time. The `scrip` ↔ `scripd` socket is 0600 and accepts
   connections only from your own user.
 
+## Security
+
+Scrip has **not** been independently audited. What each part can and cannot see:
+
+- **Your devices** hold the mesh secret and can read everything in the mesh.
+- **Public relays** (iroh's) forward encrypted connections between devices when a direct one is
+  impossible. They see IP addresses and device ids, never clip content.
+- **A spool** stores sealed drops for up to 48 hours. It sees the mailbox id, sizes, times and
+  IP addresses, never content ([details](#deliver-to-devices-that-are-offline-spool)).
+- **A guest room link** is the room's key ([trust model](#what-the-link-allows-trust-model)).
+
+Report problems privately as described in [SECURITY.md](SECURITY.md).
+
 ## Troubleshooting
 
 - **`cannot reach scripd … is it running?`** Start `scripd` first. If you started it with a
@@ -653,3 +679,8 @@ pnpm --filter @scrip/guest-web dev   # the guest page on http://localhost:5173
 | `packages/ui` | The app's interface as shared React components, written against a small `ScripApi` interface |
 | `apps/guest-web` | Browser guest page for guest rooms (static Vite + TypeScript) |
 
+Contribution rules are in [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE)
