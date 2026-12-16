@@ -197,6 +197,29 @@ impl SpoolBookkeeping {
     }
 }
 
+/// How one envelope failed, so the round knows whether to refuse it alone or to abort: a refusal
+/// may have left part of the body in the document and must be undone.
+enum EnvelopeFault {
+    Refused(String),
+    Fatal(CoreError),
+}
+
+impl From<CoreError> for EnvelopeFault {
+    fn from(e: CoreError) -> Self {
+        Self::Fatal(e)
+    }
+}
+
+/// One pass of a drain round that applied the envelopes it was given (see
+/// [`Engine::apply_spool_round`]).
+struct RoundResult {
+    outcomes: Vec<SpoolEnvelopeOutcome>,
+    retried: bool,
+    /// The envelope whose partial import must be discarded, with its refusal: the round has to
+    /// run again without it.
+    refused: Option<(usize, String)>,
+}
+
 pub struct Engine {
     doc: ScripDoc,
     db: Db,
@@ -1449,7 +1472,8 @@ impl Engine {
     /// in order (full refreshes must already come first), retrying any that needed metadata or
     /// history up to three times when `retry_pending` is set or an envelope applied. Signer
     /// membership is checked here, under the same lock as the apply. Returns one outcome per
-    /// envelope, in input order, and whether the retry passes ran.
+    /// envelope, in input order, and whether the retry passes ran. Any failure rolls memory back
+    /// to the stored state.
     pub fn apply_spool_round(
         &mut self,
         target: &str,
@@ -1457,17 +1481,82 @@ impl Engine {
         envelopes: &[SpoolEnvelope],
         retry_pending: bool,
     ) -> Result<(Vec<SpoolEnvelopeOutcome>, bool)> {
+        let result = self.try_apply_spool_round(target, now_ms, envelopes, retry_pending);
+        if result.is_err() {
+            self.reload()?;
+        }
+        result
+    }
+
+    /// Runs the round, and when an envelope is refused after part of its body already reached the
+    /// document, restores the stored state and runs the round again without that envelope, so no
+    /// operation it brought survives (see [`ScripDoc::apply_updates_tracking_burns`]).
+    fn try_apply_spool_round(
+        &mut self,
+        target: &str,
+        now_ms: i64,
+        envelopes: &[SpoolEnvelope],
+        retry_pending: bool,
+    ) -> Result<(Vec<SpoolEnvelopeOutcome>, bool)> {
+        let mut refused: Vec<Option<String>> = vec![None; envelopes.len()];
+        loop {
+            let round =
+                self.apply_round_once(target, now_ms, envelopes, retry_pending, &refused)?;
+            let Some((index, why)) = round.refused else {
+                return Ok((round.outcomes, round.retried));
+            };
+            self.reload()?;
+            // The index always names an envelope of this round; if it somehow did not, stopping
+            // beats running the same pass forever.
+            match refused.get_mut(index) {
+                Some(slot) => *slot = Some(why),
+                None => return Ok((round.outcomes, round.retried)),
+            }
+        }
+    }
+
+    /// One pass of [`Engine::try_apply_spool_round`]: applies the envelopes in `envelopes` that
+    /// are not already `refused`, and reports the first one refused during this pass.
+    fn apply_round_once(
+        &mut self,
+        target: &str,
+        now_ms: i64,
+        envelopes: &[SpoolEnvelope],
+        retry_pending: bool,
+        refused: &[Option<String>],
+    ) -> Result<RoundResult> {
         self.spool_target(target)?;
         let mut outcomes: Vec<SpoolEnvelopeOutcome> = Vec::with_capacity(envelopes.len());
         let mut acc = Accumulated::default();
         let mut have = self.db.content_ids()?;
         let mut book = SpoolBookkeeping::default();
         let mut progress = false;
-        for envelope in envelopes {
-            let outcome = self
-                .apply_spool_envelope(target, envelope, now_ms, &mut acc, &mut have, &mut book)?;
-            progress |= matches!(outcome, SpoolEnvelopeOutcome::Applied { .. });
-            outcomes.push(outcome);
+        for (index, envelope) in envelopes.iter().enumerate() {
+            if let Some(why) = &refused[index] {
+                outcomes.push(SpoolEnvelopeOutcome::Rejected(why.clone()));
+                if envelope.record_processed {
+                    book.seen
+                        .push((envelope.envelope_id.clone(), envelope.until_secs));
+                }
+                continue;
+            }
+            match self
+                .apply_spool_envelope(target, envelope, now_ms, &mut acc, &mut have, &mut book)
+            {
+                Ok(outcome) => {
+                    progress |= matches!(outcome, SpoolEnvelopeOutcome::Applied { .. });
+                    outcomes.push(outcome);
+                }
+                Err(EnvelopeFault::Refused(why)) => {
+                    outcomes.push(SpoolEnvelopeOutcome::Rejected(why.clone()));
+                    return Ok(RoundResult {
+                        outcomes,
+                        retried: false,
+                        refused: Some((index, why)),
+                    });
+                }
+                Err(EnvelopeFault::Fatal(e)) => return Err(e),
+            }
         }
         let retried = retry_pending || progress;
         if retried {
@@ -1477,13 +1566,26 @@ impl Engine {
                     if !matches!(outcomes[index], SpoolEnvelopeOutcome::Pending) {
                         continue;
                     }
-                    let outcome = self.apply_spool_envelope(
+                    let applied = self.apply_spool_envelope(
                         target, envelope, now_ms, &mut acc, &mut have, &mut book,
-                    )?;
-                    if matches!(outcome, SpoolEnvelopeOutcome::Applied { .. }) {
-                        again = true;
+                    );
+                    match applied {
+                        Ok(outcome) => {
+                            if matches!(outcome, SpoolEnvelopeOutcome::Applied { .. }) {
+                                again = true;
+                            }
+                            outcomes[index] = outcome;
+                        }
+                        Err(EnvelopeFault::Refused(why)) => {
+                            outcomes[index] = SpoolEnvelopeOutcome::Rejected(why.clone());
+                            return Ok(RoundResult {
+                                outcomes,
+                                retried,
+                                refused: Some((index, why)),
+                            });
+                        }
+                        Err(EnvelopeFault::Fatal(e)) => return Err(e),
                     }
-                    outcomes[index] = outcome;
                 }
                 if !again {
                     break;
@@ -1499,9 +1601,15 @@ impl Engine {
             self.persist_accumulated(now_ms, &acc)?;
         }
         self.flush_spool_bookkeeping(book)?;
-        Ok((outcomes, retried))
+        Ok(RoundResult {
+            outcomes,
+            retried,
+            refused: None,
+        })
     }
 
+    /// Applies one envelope's burn, update and content parts. A refusal may leave part of the
+    /// body in the document: the caller undoes it by reloading and dropping this envelope.
     fn apply_spool_envelope(
         &mut self,
         target: &str,
@@ -1510,7 +1618,7 @@ impl Engine {
         acc: &mut Accumulated,
         have: &mut HashSet<String>,
         book: &mut SpoolBookkeeping,
-    ) -> Result<SpoolEnvelopeOutcome> {
+    ) -> std::result::Result<SpoolEnvelopeOutcome, EnvelopeFault> {
         if !self.is_device(&envelope.sender) {
             return Ok(SpoolEnvelopeOutcome::NotMember);
         }
@@ -1530,11 +1638,9 @@ impl Engine {
                     acc.crdt_changed = true;
                 }
                 Err(CoreError::Crdt(message) | CoreError::Invalid(message)) => {
-                    book.seen
-                        .push((envelope.envelope_id.clone(), envelope.until_secs));
-                    return Ok(SpoolEnvelopeOutcome::Rejected(message));
+                    return Err(EnvelopeFault::Refused(message));
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(EnvelopeFault::Fatal(e)),
             }
         }
         // Burns for items that only just arrived with these updates.
@@ -2103,25 +2209,81 @@ mod tests {
     const TEST_NOW: i64 = 1_800_000_000_000;
     const TEST_TARGET: &str = "https://spool.example epoch=0";
 
+    fn device_id(byte: u8) -> String {
+        hex::encode([byte; 32])
+    }
+
     fn text_item(engine: &mut Engine, text: &str) -> Result<Item> {
         engine.add(NewItem::Text { text: text.into() }, TEST_NOW)
     }
 
-    /// Content destroyed and accepted again in the same round must still be written: the round's
-    /// single write runs puts before deletes.
+    fn envelope(sender: &str, id: u8, updates: Vec<u8>) -> SpoolEnvelope {
+        SpoolEnvelope {
+            envelope_id: hex::encode([id; 32]),
+            sender: sender.to_owned(),
+            updates,
+            burned: Vec::new(),
+            content: Vec::new(),
+            named: Vec::new(),
+            until_secs: TEST_NOW / 1000,
+            record_processed: true,
+        }
+    }
+
+    /// A refused envelope is undone, not just reported: none of its operations reach the document
+    /// or the disk, however much of the body the import accepted first.
     #[test]
-    fn content_reimported_after_a_delete_in_the_same_round_is_kept() -> Result<()> {
-        let mut engine = Engine::in_memory("laptop")?;
-        let item = text_item(&mut engine, "kept")?;
-        let records =
-            engine.export_content(std::slice::from_ref(&item.id), TEST_NOW, usize::MAX)?;
-        let mut acc = Accumulated::default();
-        acc.delete_content(&item.id);
-        let mut have = HashSet::new();
-        let ids = engine.import_content_inner(records, TEST_NOW, &mut have, &mut acc)?;
-        assert_eq!(ids, std::slice::from_ref(&item.id));
-        assert!(acc.delete.is_empty(), "{:?}", acc.delete);
-        assert_eq!(acc.put.len(), 1);
+    fn a_refused_envelope_leaves_nothing_behind() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut engine = Engine::open(dir.path(), "phone")?;
+        let sender = device_id(1);
+        let commit = "ab".repeat(32);
+
+        // A shallow document cannot scan an import for burns, so every import is refused *after*
+        // it is accepted. Put the device entry and one item in, then start the document shallow.
+        let source = ScripDoc::new();
+        source.add_device(&sender, "laptop", TEST_NOW)?;
+        let seeded = uuid::Uuid::now_v7().to_string();
+        source.add_item(&seeded, ItemKind::Text, &commit, "laptop", TEST_NOW)?;
+        let shallow = source.shallow_snapshot_for_test()?;
+        engine.db.save(&shallow, &SaveSet::default())?;
+        engine.recover()?;
+        assert!(engine.is_device(&sender));
+        assert!(engine.item(&seeded).is_ok());
+
+        // Two complete updates from that member, drained as one round: both are refused, and
+        // neither may survive the reload that undoes them.
+        let mut first = Engine::in_memory("laptop")?;
+        let kept = text_item(&mut first, "kept")?;
+        let mut second = Engine::in_memory("laptop")?;
+        let also_kept = text_item(&mut second, "also kept")?;
+        let (outcomes, _) = engine.apply_spool_round(
+            TEST_TARGET,
+            TEST_NOW,
+            &[
+                envelope(&sender, 1, first.updates_since(&[])?),
+                envelope(&sender, 2, second.updates_since(&[])?),
+            ],
+            false,
+        )?;
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| matches!(o, SpoolEnvelopeOutcome::Rejected(_))),
+            "{outcomes:?}"
+        );
+        assert!(
+            engine.item(&kept.id).is_err(),
+            "a refused import survived the round"
+        );
+        assert!(engine.item(&also_kept.id).is_err());
+
+        // Memory matches what a later open reads back.
+        let digest = engine.state_digest();
+        drop(engine);
+        let reopened = Engine::open(dir.path(), "phone")?;
+        assert_eq!(reopened.state_digest(), digest);
+        assert!(reopened.item(&kept.id).is_err());
         Ok(())
     }
 
@@ -2143,6 +2305,24 @@ mod tests {
         );
         assert!(out.content.iter().any(|(id, _)| id == &kept.id));
         assert_eq!(out.burned, std::slice::from_ref(&doomed.id));
+        Ok(())
+    }
+
+    /// Content destroyed and accepted again in the same round must still be written: the round's
+    /// single write runs puts before deletes.
+    #[test]
+    fn content_reimported_after_a_delete_in_the_same_round_is_kept() -> Result<()> {
+        let mut engine = Engine::in_memory("laptop")?;
+        let item = text_item(&mut engine, "kept")?;
+        let records =
+            engine.export_content(std::slice::from_ref(&item.id), TEST_NOW, usize::MAX)?;
+        let mut acc = Accumulated::default();
+        acc.delete_content(&item.id);
+        let mut have = HashSet::new();
+        let ids = engine.import_content_inner(records, TEST_NOW, &mut have, &mut acc)?;
+        assert_eq!(ids, std::slice::from_ref(&item.id));
+        assert!(acc.delete.is_empty(), "{:?}", acc.delete);
+        assert_eq!(acc.put.len(), 1);
         Ok(())
     }
 }

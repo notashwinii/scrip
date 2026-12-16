@@ -39,8 +39,9 @@
 //! peer-to-peer sync (CRDT import, burns by value, content that must open its item's
 //! commitment, file bytes that must match the item's hash). An envelope counts as processed only
 //! once all of it is stored; one that needs history or item metadata this device lacks is kept
-//! aside (outside the drain's bounds) and retried when something new applies, and one that
-//! fails (a bad download, a full disk) is retried after a backoff without blocking the rest.
+//! aside (outside the drain's bounds) and retried when something new applies, one that is refused
+//! leaves nothing of itself in the document or on disk, and one that fails (a bad download, a
+//! full disk) is retried after a backoff without blocking the rest.
 //! Processed ids are remembered until a replay would be older than the spool's 48 h lifetime
 //! plus [`REPLAY_SLACK_SECS`], and older payloads are refused, so a replay is never re-applied
 //! (and applying is idempotent anyway).

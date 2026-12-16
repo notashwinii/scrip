@@ -329,6 +329,21 @@ impl ScripDoc {
         Ok(())
     }
 
+    /// Exports this document as a shallow snapshot taken just after its first change, as a peer
+    /// that hides the earlier history would send it: the state and the later history import, and
+    /// only then is the import refused. Test-only; the document must hold two changes.
+    #[doc(hidden)]
+    pub fn shallow_snapshot_for_test(&self) -> Result<Vec<u8>> {
+        let mut shallow = VersionVector::default();
+        for (peer, end) in self.doc.oplog_vv().iter() {
+            shallow.insert(*peer, (*end).min(1));
+        }
+        let frontiers = std::borrow::Cow::Owned(self.doc.vv_to_frontiers(&shallow));
+        self.doc
+            .export(ExportMode::ShallowSnapshot(frontiers))
+            .map_err(crdt)
+    }
+
     /// Emulates a hostile member writing a scalar over a device entry. Test-only.
     #[doc(hidden)]
     pub fn poison_device_for_test(&self, node_id: &str) -> Result<()> {
