@@ -15,6 +15,10 @@ ignore = [
     # chrono: unmaintained, reachable only via the Windows-only `wmi` crate under iroh's netwatch;
     # not compiled for Linux, Android or iOS.
     "RUSTSEC-2026-0543",
+    # zvariant, zvariant_derive, zbus_names: unmaintained, pulled in by zbus, which
+    # tauri-plugin-opener uses only on Linux/BSD. We depend on the opener for iOS alone, so zbus
+    # is never compiled into any build. No fixed release exists.
+    "RUSTSEC-2026-0370", "RUSTSEC-2026-0371", "RUSTSEC-2026-0372",
     # proc-macro-error: unmaintained, used only at compile time by genawaiter's proc macro
     # (genawaiter <- bao-tree / iroh-blobs). No runtime code; no fixed release exists.
     "RUSTSEC-2024-0370",
