@@ -249,16 +249,14 @@ impl Backend {
     }
 
     /// Adds the file at `source` (a regular file of at most [`MAX_FILE_SIZE`]).
+    ///
+    /// The file is opened without following a symlink, and only the handle that was opened is
+    /// checked: a path that is a symlink — or one swapped for a symlink after it was listed —
+    /// is refused instead of read.
     pub async fn add_file(&self, source: &Path) -> CommandResult<Item> {
         let shown = source.display().to_string();
-        let file = std::fs::File::open(source)
-            .map_err(|e| CommandError::failed(format!("cannot open {shown}: {e}")))?;
+        let file = open_regular_file(source)?;
         let meta = file.metadata().map_err(CoreError::from)?;
-        if !meta.is_file() {
-            return Err(CommandError::failed(format!(
-                "{shown} is not a regular file"
-            )));
-        }
         check_size(&shown, meta.len())?;
         let name = source
             .file_name()
@@ -336,6 +334,33 @@ fn check_size(shown: &str, len: u64) -> CommandResult<()> {
     Ok(())
 }
 
+/// Opens `path` for reading, without following a symlink, and returns it only if the handle
+/// that was opened is a regular file.
+///
+/// A path that is a symlink, or one swapped for a symlink between being listed and being
+/// opened, is refused instead of read: `O_NOFOLLOW` makes the open itself fail. The check then
+/// looks at the opened handle's metadata, not at the path again, so nothing can change under it.
+pub(crate) fn open_regular_file(path: &Path) -> CommandResult<std::fs::File> {
+    let shown = path.display().to_string();
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| CommandError::failed(format!("cannot open {shown}: {e}")))?;
+    let meta = file.metadata().map_err(CoreError::from)?;
+    if !meta.is_file() {
+        return Err(CommandError::failed(format!(
+            "{shown} is not a regular file"
+        )));
+    }
+    Ok(file)
+}
+
 /// How long scripd may stay silent on a request before the app treats it as gone. A sync
 /// waits on other devices, so it gets longer.
 pub fn answer_within(request: &Request) -> Duration {
@@ -407,6 +432,29 @@ mod tests {
         assert!(check_size("a", MAX_FILE_SIZE).is_ok());
         let err = check_size("big.iso", MAX_FILE_SIZE + 1).err();
         assert!(err.is_some_and(|e| e.message.contains("big.iso")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opened_files_are_regular_and_never_symlinks() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, b"hi")?;
+        assert!(open_regular_file(&file).is_ok());
+        // A symlink, a directory and a missing path are all refused.
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&file, &link)?;
+        assert!(open_regular_file(&link).is_err());
+        assert!(open_regular_file(dir.path()).is_err());
+        assert!(open_regular_file(&dir.path().join("missing")).is_err());
+        // Swapping a link in after it was a plain file still does not read it.
+        let swapped = dir.path().join("swapped.txt");
+        std::fs::write(&swapped, b"first")?;
+        assert!(open_regular_file(&swapped).is_ok());
+        std::fs::remove_file(&swapped)?;
+        std::os::unix::fs::symlink(&file, &swapped)?;
+        assert!(open_regular_file(&swapped).is_err());
+        Ok(())
     }
 
     #[tokio::test]

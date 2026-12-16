@@ -1,16 +1,16 @@
-//! The command handlers the frontend invokes, shared by the desktop and Android shells.
+//! The command handlers the frontend invokes, shared by the desktop and mobile shells.
 //!
 //! Handlers unwrap their arguments and call [`Scrip`]. Native pieces stay on this side: file
 //! dialogs run here (the frontend never hands over a path), links open only if they are
 //! http(s), and the clipboard is written here. Pairing codes and spool changes are confirmed in
 //! system dialogs, which script in the window cannot answer. None of the plugins is exposed to
-//! the frontend directly (see `capabilities/default.json`). Where desktop and Android differ
+//! the frontend directly (see `capabilities/default.json`). Where desktop and mobile differ
 //! (picking, saving and opening), the handler calls the platform module.
 
 use std::sync::Arc;
 
 use tauri::ipc::Channel;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
@@ -20,6 +20,8 @@ use crate::commands::Scrip;
 #[cfg(desktop)]
 use crate::desktop as platform;
 use crate::error::{CommandError, CommandResult};
+#[cfg(target_os = "ios")]
+use crate::ios as platform;
 use crate::pairing::{ConfirmFuture, NativeConfirm, Role};
 use crate::view::{
     DeviceInfo, InviteResult, ItemView, JoinResult, PairingEvent, StatusView, SyncView,
@@ -45,6 +47,7 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         join,
         answer_pairing,
         cancel_pairing,
+        take_invite,
         copy_text,
         open_link,
     ]
@@ -229,6 +232,13 @@ fn answer_pairing(scrip: State<'_, Scrip>, session: String, approve: bool) -> bo
 #[tauri::command]
 fn cancel_pairing(scrip: State<'_, Scrip>, session: String) {
     scrip.cancel_pairing(&session);
+}
+
+/// The invite a `scrip://pair` deep link opened before the window was ready. It is taken once:
+/// the window shows the join form and nothing is joined until the person confirms the code.
+#[tauri::command]
+fn take_invite(app: AppHandle) -> Option<String> {
+    app.try_state::<crate::deeplink::PendingInvite>()?.take()
 }
 
 #[tauri::command]

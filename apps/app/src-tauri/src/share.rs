@@ -11,8 +11,13 @@
 //! A stream is accepted only as a `content://` URI from another app's provider: a `file://`
 //! URI, or one from this app's own provider, could make Scrip read its own private files (its
 //! keys and database) and send them to every device in the mesh.
+//!
+//! iOS has no share sheet here: documents arrive as [`SharedEntry::Path`] (opened in place or
+//! left by the "Drop to Scrip" Shortcut in the app's Inbox, listed by [`inbox_files`]), and
+//! text arrives from a `scrip://drop` link through the same plan and route.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -55,6 +60,15 @@ pub enum SharedEntry {
         size: Option<u64>,
         #[serde(default)]
         mime: Option<String>,
+    },
+    /// A local file the system opened in Scrip (iOS "Open in Scrip"), read by path. Only an
+    /// absolute path is accepted; the file is read by this process, never sent a stream.
+    Path {
+        path: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_optional_size")]
+        size: Option<u64>,
     },
 }
 
@@ -145,6 +159,13 @@ pub enum ShareAction {
         uri: String,
         name: String,
         /// What the provider claims (shown when asking; the limit is enforced while reading).
+        size: Option<u64>,
+    },
+    /// Add the local file at `path` (an opened document), read by this process.
+    Path {
+        path: PathBuf,
+        name: String,
+        /// The size read from the file, when known.
         size: Option<u64>,
     },
     /// Not saved, and why (shown to the person).
@@ -246,7 +267,63 @@ fn plan_one(entry: SharedEntry, own_package: &str) -> Option<ShareAction> {
             }
             Some(ShareAction::File { uri, name, size })
         }
+        SharedEntry::Path { path, name, size } => {
+            let name = shared_file_name(name.as_deref(), None);
+            let path = PathBuf::from(path);
+            if !path.is_absolute() {
+                return Some(ShareAction::Refuse(format!(
+                    "{name}: only files opened from the system can be added"
+                )));
+            }
+            if let Some(size) = size
+                && size > MAX_FILE_SIZE
+            {
+                return Some(ShareAction::Refuse(format!(
+                    "{name} is larger than the {} limit",
+                    format_size(MAX_FILE_SIZE)
+                )));
+            }
+            Some(ShareAction::Path { path, name, size })
+        }
     }
+}
+
+/// A [`SharedEntry::Path`] for a regular file, with its name and size. Directories, symlinks
+/// and unreadable paths are ignored, so an opened document is either a plain file or nothing.
+///
+/// The file is opened exactly as it will be read ([`crate::backend::open_regular_file`]: no
+/// symlink followed, metadata from the open handle), so a path swapped for a symlink after it
+/// was listed is refused at the open rather than read.
+pub fn path_entry(path: &std::path::Path) -> Option<SharedEntry> {
+    let file = crate::backend::open_regular_file(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty());
+    Some(SharedEntry::Path {
+        path: path.to_string_lossy().into_owned(),
+        name,
+        size: Some(size),
+    })
+}
+
+/// The regular files the iOS Shortcut left for `scrip://import`: at most
+/// [`MAX_SHARED_ENTRIES`], in name order, so what one import takes is bounded and the same
+/// every time. Directories, symlinks and unreadable entries are left behind (and an empty
+/// list is returned for a missing or unreadable directory).
+pub fn inbox_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path_entry(path).is_some())
+        .collect();
+    files.sort();
+    files.truncate(MAX_SHARED_ENTRIES);
+    files
 }
 
 /// Accepts only `content://` URIs from another app's provider.
@@ -335,10 +412,39 @@ pub trait StreamOpener: Send + Sync {
     fn open<'a>(&'a self, uri: &'a str) -> OpenFuture<'a>;
 }
 
+/// An opener for batches that only ever contain text and local paths (opened documents).
+/// A stream that unexpectedly appears is refused rather than read.
+pub struct NoStreams;
+
+impl StreamOpener for NoStreams {
+    fn open<'a>(&'a self, uri: &'a str) -> OpenFuture<'a> {
+        Box::pin(async move {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!("{uri} cannot be opened here"),
+            ))
+        })
+    }
+}
+
+/// Serializes the system dialog that confirms a share or an opened document, so two quick
+/// arrivals never stack prompts.
+#[derive(Default)]
+pub struct PromptGate(tokio::sync::Mutex<()>);
+
+impl PromptGate {
+    pub async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.0.lock().await
+    }
+}
+
 /// What a share achieved.
 #[derive(Debug, Default)]
 pub struct ShareReport {
     pub saved: Vec<ItemView>,
+    /// Local files that were added, in the order they were saved (the Inbox import removes
+    /// exactly these afterwards).
+    pub saved_paths: Vec<PathBuf>,
     /// Why each entry that was not saved was not.
     pub failed: Vec<String>,
 }
@@ -371,6 +477,7 @@ pub async fn route(
 ) -> ShareReport {
     let mut report = ShareReport::default();
     for action in actions {
+        let mut saved_path = None;
         let added = match action {
             ShareAction::Text(text) => scrip.add_text(text).await.map_err(|e| e.message),
             ShareAction::TextFile { name, text } => scrip
@@ -384,10 +491,25 @@ pub async fn route(
                     .map_err(|e| format!("{name}: {}", e.message)),
                 Err(e) => Err(format!("{name} could not be read: {e}")),
             },
+            ShareAction::Path { path, name, .. } => {
+                let added = scrip
+                    .add_file(&path)
+                    .await
+                    .map_err(|e| format!("{name}: {}", e.message));
+                if added.is_ok() {
+                    saved_path = Some(path);
+                }
+                added
+            }
             ShareAction::Refuse(why) => Err(why),
         };
         match added {
-            Ok(item) => report.saved.push(item),
+            Ok(item) => {
+                report.saved.push(item);
+                if let Some(path) = saved_path {
+                    report.saved_paths.push(path);
+                }
+            }
             Err(why) => {
                 tracing::warn!(reason = %why, "a shared item was not saved");
                 report.failed.push(why);
@@ -423,7 +545,7 @@ pub fn confirmation_text(actions: &[ShareAction]) -> Option<String> {
                     preview(text)
                 )
             }
-            ShareAction::File { name, size, .. } => {
+            ShareAction::File { name, size, .. } | ShareAction::Path { name, size, .. } => {
                 has_files = true;
                 let size = match size {
                     Some(size) => {
@@ -723,6 +845,7 @@ mod tests {
                 {"kind":"text","text":"https://example.com/a"},
                 {"kind":"stream","uri":"content://media/external/images/1","name":"IMG_1.jpg","size":42,"mime":"image/jpeg"},
                 {"kind":"stream","uri":"content://media/external/docs/2","size":-1},
+                {"kind":"path","path":"/var/mobile/Inbox/notes.txt","name":"notes.txt","size":12},
                 {"kind":"blob"},
                 {"kind":"stream","uri":"content://x/y"}
             ],"dropped":3,"oversizedTexts":1}"#,
@@ -740,6 +863,11 @@ mod tests {
                     Some("image/jpeg")
                 ),
                 stream("content://media/external/docs/2", None, None, None),
+                SharedEntry::Path {
+                    path: "/var/mobile/Inbox/notes.txt".into(),
+                    name: Some("notes.txt".into()),
+                    size: Some(12),
+                },
                 stream("content://x/y", None, None, None),
             ]
         );
@@ -871,6 +999,164 @@ mod tests {
                 size: None
             }
         );
+    }
+
+    #[test]
+    fn opened_files_are_planned_as_paths() {
+        let actions = plan(
+            vec![SharedEntry::Path {
+                path: "/var/mobile/Containers/Data/Application/ABC/Documents/Inbox/photo.png"
+                    .into(),
+                name: Some("photo.png".into()),
+                size: Some(4096),
+            }],
+            OWN,
+        );
+        assert_eq!(
+            actions,
+            vec![ShareAction::Path {
+                path: "/var/mobile/Containers/Data/Application/ABC/Documents/Inbox/photo.png"
+                    .into(),
+                name: "photo.png".into(),
+                size: Some(4096),
+            }]
+        );
+    }
+
+    #[test]
+    fn opened_paths_must_be_absolute_regular_and_small_enough() {
+        let actions = plan(
+            vec![
+                SharedEntry::Path {
+                    path: "relative/notes.txt".into(),
+                    name: Some("notes.txt".into()),
+                    size: Some(1),
+                },
+                SharedEntry::Path {
+                    path: "/tmp/big.iso".into(),
+                    name: Some("big.iso".into()),
+                    size: Some(MAX_FILE_SIZE + 1),
+                },
+                SharedEntry::Path {
+                    path: "/tmp/tiny".into(),
+                    name: None,
+                    size: Some(1),
+                },
+            ],
+            OWN,
+        );
+        assert!(
+            matches!(&actions[0], ShareAction::Refuse(why) if why.contains("opened from the system"))
+        );
+        assert!(
+            matches!(&actions[1], ShareAction::Refuse(why) if why.starts_with("big.iso is larger"))
+        );
+        assert_eq!(
+            actions[2],
+            ShareAction::Path {
+                path: "/tmp/tiny".into(),
+                name: "shared".into(),
+                size: Some(1),
+            }
+        );
+    }
+
+    #[test]
+    fn an_opened_file_is_listed_in_the_question() -> Result<(), &'static str> {
+        let actions = plan(
+            vec![SharedEntry::Path {
+                path: "/var/mobile/Inbox/report.pdf".into(),
+                name: Some("report.pdf".into()),
+                size: Some(2048),
+            }],
+            OWN,
+        );
+        let text = confirmation_text(&actions).ok_or("nothing to ask")?;
+        assert!(
+            text.contains("• File: report.pdf (2.0 KiB reported)"),
+            "{text}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn path_entries_are_regular_files_only() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, b"hi")?;
+        let entry = path_entry(&file).ok_or("no entry")?;
+        assert!(matches!(entry, SharedEntry::Path { size: Some(2), .. }));
+        assert!(path_entry(dir.path()).is_none());
+        assert!(path_entry(&dir.path().join("missing")).is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_not_opened() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("real.txt");
+        std::fs::write(&file, b"hi")?;
+        let link = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&file, &link)?;
+        assert!(path_entry(&link).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_inbox_is_taken_in_name_order() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let inbox = dir.path().join("Inbox");
+        std::fs::create_dir(&inbox)?;
+        for name in ["b.txt", "a.png", "c.pdf"] {
+            std::fs::write(inbox.join(name), b"x")?;
+        }
+        std::fs::create_dir(inbox.join("folder"))?;
+        assert_eq!(
+            inbox_files(&inbox),
+            vec![
+                inbox.join("a.png"),
+                inbox.join("b.txt"),
+                inbox.join("c.pdf")
+            ]
+        );
+        // Nothing to take, or no Inbox at all: an empty list, never an error.
+        assert!(inbox_files(&inbox.join("missing")).is_empty());
+        std::fs::remove_file(inbox.join("a.png"))?;
+        std::fs::remove_file(inbox.join("b.txt"))?;
+        std::fs::remove_file(inbox.join("c.pdf"))?;
+        assert!(inbox_files(&inbox).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn the_inbox_takes_at_most_a_share() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        for i in 0..MAX_SHARED_ENTRIES + 5 {
+            std::fs::write(dir.path().join(format!("{i:03}.txt")), b"x")?;
+        }
+        let files = inbox_files(dir.path());
+        assert_eq!(files.len(), MAX_SHARED_ENTRIES);
+        assert_eq!(files.first(), Some(&dir.path().join("000.txt")));
+        assert_eq!(
+            files.last(),
+            Some(
+                &dir.path()
+                    .join(format!("{:03}.txt", MAX_SHARED_ENTRIES - 1))
+            )
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_inbox_skips_symlinks() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let real = dir.path().join("real.txt");
+        std::fs::write(&real, b"hi")?;
+        std::os::unix::fs::symlink(&real, dir.path().join("link.txt"))?;
+        assert_eq!(inbox_files(dir.path()), vec![real]);
+        Ok(())
     }
 
     #[test]

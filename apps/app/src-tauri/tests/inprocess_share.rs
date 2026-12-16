@@ -51,7 +51,10 @@ async fn phone(
     name: &str,
 ) -> Result<(Arc<Scrip>, Arc<Service>), Box<dyn std::error::Error>> {
     let (handle, starter) = ServiceHandle::starting();
-    let scrip = Arc::new(Scrip::new(Backend::InProcess(handle.clone())));
+    // As the shell does: the app's own data directory is never a source of files.
+    let scrip = Arc::new(
+        Scrip::new(Backend::InProcess(handle.clone())).with_own_data_dirs([app_data.to_owned()]),
+    );
     // A request made while the service is starting waits for it.
     let early = tokio::spawn({
         let scrip = scrip.clone();
@@ -290,6 +293,105 @@ async fn a_confirmed_share_saves_exactly_what_was_listed() -> TestResult {
         feed.iter()
             .any(|i| i.file.as_ref().is_some_and(|f| f.name == "report.pdf"))
     );
+    Ok(())
+}
+
+/// The iOS shell's two ways in: a document the system opened (or the Shortcut left in the
+/// Inbox) and text from a `scrip://drop` link. Both are planned and routed as on the phone,
+/// with the confirmation already answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_opened_document_and_a_drop_link_become_items() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (scrip, _service) = phone(&dir.path().join("app"), "iPhone").await?;
+
+    let inbox = dir.path().join("Documents").join("Inbox");
+    std::fs::create_dir_all(&inbox)?;
+    std::fs::write(inbox.join("notes.txt"), b"from the Files app")?;
+    std::fs::create_dir(inbox.join("folder"))?;
+    let paths = share::inbox_files(&inbox);
+    assert_eq!(paths, vec![inbox.join("notes.txt")]);
+    let entries = paths
+        .iter()
+        .filter_map(|path| share::path_entry(path))
+        .collect();
+    let report = share::confirm_and_route(
+        &scrip,
+        share::plan(entries, OWN),
+        Arc::new(share::NoStreams),
+        |question| async move {
+            assert!(question.contains("notes.txt"), "{question}");
+            true
+        },
+    )
+    .await
+    .ok_or("cancelled")?;
+    assert_eq!(report.saved.len(), 1, "{:?}", report.failed);
+    assert_eq!(report.saved_paths, vec![inbox.join("notes.txt")]);
+    // An import removes only what was added; the folder and the file itself are untouched by
+    // routing (the shell removes the file afterwards).
+    assert!(inbox.join("notes.txt").exists());
+    assert!(inbox.join("folder").exists());
+
+    let link = scrip_app::deeplink::parse("scrip://drop?payload=a%20clip%20from%20the%20Shortcut")?;
+    let scrip_app::deeplink::Link::Drop { text } = link else {
+        return Err("not a drop link".into());
+    };
+    let actions = share::plan(vec![SharedEntry::Text { text }], OWN);
+    let report = share::route(&scrip, actions, Arc::new(share::NoStreams)).await;
+    assert_eq!(report.summary().as_deref(), Some("Saved to Scrip"));
+
+    let feed = scrip.feed(None, None).await?;
+    assert_eq!(feed.len(), 2);
+    assert!(
+        feed.iter()
+            .any(|i| i.file.as_ref().is_some_and(|f| f.name == "notes.txt"))
+    );
+    assert!(
+        feed.iter()
+            .any(|i| i.text.as_deref() == Some("a clip from the Shortcut"))
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_apps_own_data_is_never_added_as_a_file() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let app_data = dir.path().join("app");
+    let (scrip, _service) = phone(&app_data, "iPhone").await?;
+    let data = app_data.join(inprocess::DATA_SUBDIR);
+    let secret = data.join("keys.txt");
+    std::fs::write(&secret, b"the keys stay on this phone")?;
+
+    // A path into the app's own data is refused, and so is a link that reaches it.
+    let err = scrip
+        .add_file(&secret)
+        .await
+        .err()
+        .ok_or("own file accepted")?;
+    assert!(err.message.contains("own files"), "{}", err.message);
+    let link = dir.path().join("notes.txt");
+    std::os::unix::fs::symlink(&secret, &link)?;
+    let err = scrip
+        .add_file(&link)
+        .await
+        .err()
+        .ok_or("own file accepted")?;
+    assert!(err.message.contains("own files"), "{}", err.message);
+
+    // A link to somebody else's file is not read either (no symlink is followed), while a
+    // plain file outside the data directory still goes in.
+    let plain = dir.path().join("real.txt");
+    std::fs::write(&plain, b"hello")?;
+    let outside = dir.path().join("outside.txt");
+    std::os::unix::fs::symlink(&plain, &outside)?;
+    assert!(scrip.add_file(&outside).await.is_err());
+    let added = scrip.add_file(&plain).await?;
+    assert_eq!(
+        added.file.as_ref().map(|f| f.name.as_str()),
+        Some("real.txt")
+    );
+    assert!(scrip.feed(None, None).await?.len() == 1);
     Ok(())
 }
 
