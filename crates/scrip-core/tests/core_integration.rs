@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use scrip_core::doc::{MAX_SCRATCHPAD, ScripDoc};
-use scrip_core::engine::{DB_FILE, GC_GRACE_MS};
+use scrip_core::engine::{DB_FILE, GC_GRACE_MS, SNAPSHOT_COMPACT_EVERY};
 use scrip_core::model::ContentRecord;
 use scrip_core::{
     APP_BUNDLE_ID, Engine, Item, ItemContent, ItemStatus, NewItem, Result, clean_tracking_url,
@@ -785,5 +785,58 @@ fn a_scratchpad_save_from_a_stale_base_is_refused() -> Result<()> {
     assert_eq!(laptop.scratchpad(), "oat milk\neggs");
     laptop.set_scratchpad_from(None, "replaced")?;
     assert_eq!(laptop.scratchpad(), "replaced");
+    Ok(())
+}
+
+/// Writes between two snapshots are appended and replayed on open; when the log is compacted
+/// the feed and content are still exactly what was written.
+#[test]
+fn appended_updates_survive_reopen_and_compaction() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let writes = usize::try_from(SNAPSHOT_COMPACT_EVERY).unwrap_or(0) + 3;
+    {
+        let mut e = Engine::open(dir.path(), "a")?;
+        for n in 0..writes {
+            e.add(
+                NewItem::Text {
+                    text: format!("item {n}"),
+                },
+                NOW + i64::try_from(n).unwrap_or(0),
+            )?;
+        }
+    }
+    let e = Engine::open(dir.path(), "a")?;
+    let feed = e.feed(NOW + 10_000, None, 1_000, 0)?;
+    assert_eq!(feed.len(), writes);
+    assert_eq!(
+        feed[0]
+            .content
+            .as_ref()
+            .and_then(|c| c.inline_text.as_deref()),
+        Some(format!("item {}", writes - 1).as_str())
+    );
+    // A pin and a burn before the last reopen are reflected too.
+    drop(e);
+    let mut e = Engine::open(dir.path(), "a")?;
+    let first = e.add(
+        NewItem::Text {
+            text: "pinned".into(),
+        },
+        NOW + 100_000,
+    )?;
+    e.set_pinned(&first.id, true)?;
+    let doomed = e.add(
+        NewItem::Text {
+            text: "doomed".into(),
+        },
+        NOW + 100_001,
+    )?;
+    e.burn(&doomed.id)?;
+    drop(e);
+    let e = Engine::open(dir.path(), "a")?;
+    let feed = e.feed(NOW + 200_000, None, 2_000, 0)?;
+    assert_eq!(feed.first().map(|i| i.id.as_str()), Some(first.id.as_str()));
+    assert!(feed.iter().all(|i| i.id != doomed.id));
+    assert_eq!(e.item(&doomed.id)?.status, ItemStatus::Burned);
     Ok(())
 }

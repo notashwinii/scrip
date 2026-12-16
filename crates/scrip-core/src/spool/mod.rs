@@ -64,7 +64,7 @@ use scrip_proto::{MailboxId, MeshSecret, SpoolKeys, pow};
 use serde::{Deserialize, Serialize};
 
 use crate::blobs::BlobStore;
-use crate::engine::{SPOOL_EPOCH, Uploaded, now_ms};
+use crate::engine::{SPOOL_EPOCH, SpoolEnvelope, SpoolEnvelopeOutcome, Uploaded, now_ms};
 use crate::error::{CoreError, Result};
 use crate::model::{BlobRef, ContentRecord};
 use crate::net::{SharedEngine, with_engine};
@@ -237,8 +237,6 @@ enum Outcome {
     Own,
     Rejected(String),
     NotMember,
-    /// Needs history or item metadata this device lacks; nothing is recorded.
-    Pending,
     /// Failed locally (e.g. storing file bytes); nothing is recorded.
     Failed(String),
 }
@@ -290,11 +288,15 @@ impl State {
     }
 
     fn keep_pending(&mut self, opened: Opened) {
+        self.keep_pending_arc(std::sync::Arc::new(opened));
+    }
+
+    fn keep_pending_arc(&mut self, opened: std::sync::Arc<Opened>) {
         let id = opened.id;
         self.forget_pending(&id);
         if self.pending_bytes.saturating_add(opened.weight) <= MAX_PENDING_BYTES {
             self.pending_bytes += opened.weight;
-            self.pending.insert(id, Some(std::sync::Arc::new(opened)));
+            self.pending.insert(id, Some(opened));
         } else {
             self.pending.insert(id, None);
         }
@@ -631,14 +633,7 @@ impl Spool {
     /// Uploads what the mesh has not seen from this device yet (see the module docs). Returns
     /// at once with an error while backing off after a refusal.
     pub async fn push(&self, engine: &SharedEngine, blobs: &BlobStore) -> Result<PushReport> {
-        if let Some(until) = self.state().backoff_until
-            && Instant::now() < until
-        {
-            return Err(CoreError::Spool(format!(
-                "backing off for {} s after the spool refused an upload",
-                until.saturating_duration_since(Instant::now()).as_secs()
-            )));
-        }
+        self.check_backoff()?;
         let id = identity(engine).await?;
         let target = self.url().target(SPOOL_EPOCH);
         let budget = MAX_ENVELOPES_PER_PUSH * (MAX_BODY_LEN - BODY_MARGIN);
@@ -647,6 +642,48 @@ impl Spool {
             move |e| e.spool_outbox(&target, now_ms(), true, budget)
         })
         .await?;
+        self.push_outbox(engine, blobs, id, target, outbox).await
+    }
+
+    /// Pushes an outbox that was already computed without a refresh (see [`Spool::pending`]),
+    /// upgrading it to a full refresh when one is due instead of building it again.
+    pub async fn push_pending(
+        &self,
+        engine: &SharedEngine,
+        blobs: &BlobStore,
+        pending: crate::engine::Outbox,
+    ) -> Result<PushReport> {
+        self.check_backoff()?;
+        let id = identity(engine).await?;
+        let target = self.url().target(SPOOL_EPOCH);
+        let outbox = with_engine(engine, {
+            let target = target.clone();
+            move |e| e.spool_upgrade_refresh(pending, &target, now_ms())
+        })
+        .await?;
+        self.push_outbox(engine, blobs, id, target, outbox).await
+    }
+
+    fn check_backoff(&self) -> Result<()> {
+        if let Some(until) = self.state().backoff_until
+            && Instant::now() < until
+        {
+            return Err(CoreError::Spool(format!(
+                "backing off for {} s after the spool refused an upload",
+                until.saturating_duration_since(Instant::now()).as_secs()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn push_outbox(
+        &self,
+        engine: &SharedEngine,
+        blobs: &BlobStore,
+        id: Identity,
+        target: String,
+        outbox: crate::engine::Outbox,
+    ) -> Result<PushReport> {
         let mut report = PushReport {
             full_refresh_skipped: outbox.refresh_skipped,
             remaining: outbox.truncated,
@@ -886,21 +923,11 @@ impl Spool {
         }
         // Full refreshes first (they need nothing earlier), then oldest first.
         opened.sort_by_key(|o| (!o.body.full, o.expires_at, o.id));
-        let mut progress = false;
-        for o in opened {
-            if Instant::now() >= deadline {
-                report.more = true;
-                break;
-            }
-            progress |= self
-                .apply_and_tally(engine, blobs, &id, o, &mut report)
-                .await;
-        }
-
-        // Pending envelopes are retried only when something new applied (here, or since the
-        // last retry, e.g. through a peer-to-peer sync).
         let changed_since = self.state().pending_vv != doc_vv;
-        if progress || changed_since {
+        // A pending envelope whose body was dropped from memory must be fetched again before
+        // it can join the round. Only worth it when something might unblock it.
+        let retry_possible = changed_since || !opened.is_empty();
+        if retry_possible {
             for (entry, size) in refetch.iter().map(|e| (e, e.size)) {
                 if report.fetched >= MAX_DRAIN_ENVELOPES
                     || size > budget
@@ -918,28 +945,104 @@ impl Spool {
                     self.state().keep_pending(o);
                 }
             }
-            for _ in 0..3 {
-                if Instant::now() >= deadline {
-                    report.more = true;
-                    break;
+        }
+        let mut pending: Vec<std::sync::Arc<Opened>> = if retry_possible {
+            self.state().pending.values().flatten().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        pending.sort_by_key(|o| (!o.body.full, o.expires_at, o.id));
+
+        // One engine call, one write for the whole round: new envelopes in order, then the
+        // envelopes that were waiting for metadata or history.
+        let target = self.url().target(SPOOL_EPOCH);
+        let mut opened: Vec<std::sync::Arc<Opened>> =
+            opened.into_iter().map(std::sync::Arc::new).collect();
+        let mut batch: Vec<SpoolEnvelope> = Vec::with_capacity(opened.len() + pending.len());
+        for o in opened.iter().chain(pending.iter()) {
+            batch.push(spool_envelope(o, now));
+        }
+        let mut bodies: HashMap<[u8; 32], std::sync::Arc<Opened>> = HashMap::new();
+        for o in opened.drain(..).chain(pending.drain(..)) {
+            bodies.insert(o.id, o);
+        }
+        let retry = changed_since;
+        let (outcomes, retried) = with_engine(engine, {
+            let target = target.clone();
+            let batch = batch.clone();
+            move |e| e.apply_spool_round(&target, now_ms(), &batch, retry)
+        })
+        .await?;
+
+        let mut record_after_blobs: Vec<(String, i64)> = Vec::new();
+        for (env, outcome) in batch.iter().zip(outcomes.iter()) {
+            let Ok(id) = hex::decode(env.envelope_id.as_str()) else {
+                continue;
+            };
+            let Ok(id) = <[u8; 32]>::try_from(id.as_slice()) else {
+                continue;
+            };
+            let Some(opened) = bodies.get(&id) else {
+                continue;
+            };
+            match outcome {
+                SpoolEnvelopeOutcome::NotMember => {
+                    self.state().forget_pending(&id);
+                    self.tally(&mut report, id, Outcome::NotMember);
                 }
-                let mut waiting: Vec<std::sync::Arc<Opened>> =
-                    self.state().pending.values().flatten().cloned().collect();
-                waiting.sort_by_key(|o| (!o.body.full, o.expires_at, o.id));
-                let mut again = false;
-                for o in waiting {
-                    let outcome = self.apply(engine, blobs, &id, &o).await;
-                    if matches!(outcome, Outcome::Pending) {
-                        continue;
+                SpoolEnvelopeOutcome::Rejected(why) => {
+                    self.state().forget_pending(&id);
+                    self.tally(&mut report, id, Outcome::Rejected(why.clone()));
+                }
+                SpoolEnvelopeOutcome::Pending => {
+                    self.state().keep_pending_arc(opened.clone());
+                }
+                SpoolEnvelopeOutcome::Applied {
+                    changed,
+                    content,
+                    burns,
+                } => {
+                    let stored = if self.state().fail_blobs && !opened.body.blobs.is_empty() {
+                        Err(CoreError::Blob("storing file bytes failed (test)".into()))
+                    } else {
+                        store_blobs(engine, blobs, &opened.body.blobs).await
+                    };
+                    match stored {
+                        Ok(blobs_stored) => {
+                            if !opened.body.blobs.is_empty() {
+                                record_after_blobs.push((env.envelope_id.clone(), env.until_secs));
+                            }
+                            self.state().forget_pending(&id);
+                            self.tally(
+                                &mut report,
+                                id,
+                                Outcome::Applied {
+                                    changed: *changed,
+                                    content: *content,
+                                    burns: *burns,
+                                    blobs: blobs_stored,
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            self.state().forget_pending(&id);
+                            self.tally(
+                                &mut report,
+                                id,
+                                Outcome::Failed(format!("storing file bytes: {e}")),
+                            );
+                        }
                     }
-                    self.state().forget_pending(&o.id);
-                    again |= matches!(outcome, Outcome::Applied { .. });
-                    self.tally(&mut report, o.id, outcome);
-                }
-                if !again {
-                    break;
                 }
             }
+        }
+        if !record_after_blobs.is_empty() {
+            with_engine(engine, move |e| {
+                e.spool_record_processed(&record_after_blobs, as_i64(now))
+            })
+            .await?;
+        }
+        if retried {
             let vv = with_engine(engine, |e| Ok(e.version_vector())).await?;
             self.state().pending_vv = vv;
         }
@@ -1054,137 +1157,6 @@ impl Spool {
         })
     }
 
-    /// Applies an opened envelope; a pending one is kept, a failed one backs off. Returns
-    /// whether it applied.
-    async fn apply_and_tally(
-        &self,
-        engine: &SharedEngine,
-        blobs: &BlobStore,
-        id: &Identity,
-        opened: Opened,
-        report: &mut DrainReport,
-    ) -> bool {
-        let outcome = self.apply(engine, blobs, id, &opened).await;
-        let envelope = opened.id;
-        if matches!(outcome, Outcome::Pending) {
-            self.state().keep_pending(opened);
-        }
-        let applied = matches!(outcome, Outcome::Applied { .. });
-        self.tally(report, envelope, outcome);
-        applied
-    }
-
-    /// Applies one verified envelope through the sync paths. It is recorded as processed only
-    /// once everything in it is stored: its updates applied, every content record and file
-    /// naming an item this device knows, and the file bytes written.
-    async fn apply(
-        &self,
-        engine: &SharedEngine,
-        blobs: &BlobStore,
-        _id: &Identity,
-        opened: &Opened,
-    ) -> Outcome {
-        let now = now_secs();
-        // A replay is refused as stale once `created` is this old; until then the id is kept. A
-        // sender clock ahead of ours is capped so a future-dated payload is not kept forever.
-        let anchor = opened.created.clamp(now, now + REPLAY_SLACK_SECS);
-        let until = as_i64(anchor + ENVELOPE_TTL_SECS + REPLAY_SLACK_SECS);
-        let target = self.url().target(SPOOL_EPOCH);
-        let body = &opened.body;
-        let updates = body.updates.clone();
-        let burned = body.burned.clone();
-        let records: Vec<(String, ContentRecord)> = body
-            .content
-            .iter()
-            .cloned()
-            .filter_map(crate::net::content_record)
-            .collect();
-        let mut named: Vec<String> = body.content.iter().map(|c| c.item_id.clone()).collect();
-        named.extend(body.blobs.iter().map(|b| b.item_id.clone()));
-        let sender = opened.sender.clone();
-        let applied = with_engine(engine, move |e| {
-            // Membership is checked again here, under the same lock as the apply: a pending
-            // body may wait across syncs that removed its sender from `devices`.
-            if !e.is_device(&sender) {
-                return Ok(None);
-            }
-            let now_ms = now_ms();
-            let clean = e.spool_outbox_clean(&target)?;
-            let mut burns = e.apply_peer_burns(&burned, now_ms)?;
-            let (changed, history) = if updates.is_empty() {
-                (false, true)
-            } else {
-                match e.apply_remote(&updates, now_ms) {
-                    Ok(changed) => (changed, true),
-                    Err(CoreError::Invalid(m)) if m == crate::doc::MISSING_HISTORY => {
-                        (false, false)
-                    }
-                    Err(e) => return Err(e),
-                }
-            };
-            // Burns for items that only just arrived with these updates.
-            burns += e.apply_peer_burns(&burned, now_ms)?;
-            let content = if records.is_empty() {
-                Vec::new()
-            } else {
-                e.import_content_ids(records, now_ms)?
-            };
-            // Content for items whose metadata has not arrived yet must not be dropped.
-            let complete = history && e.spool_unknown_items(&named).is_empty();
-            if complete {
-                // What came from the spool is there already: never echo it back.
-                e.spool_note_received(&target, clean, &burned, &content)?;
-            }
-            Ok(Some((changed, complete, content.len(), burns)))
-        })
-        .await;
-        let (changed, complete, content, burns) = match applied {
-            Ok(Some(parts)) => parts,
-            Ok(None) => return Outcome::NotMember,
-            // Malformed updates: refuse the envelope for good.
-            Err(CoreError::Crdt(m) | CoreError::Invalid(m)) => {
-                let envelope = hex::encode(opened.id);
-                let forget = as_i64(now + ENVELOPE_TTL_SECS + REPLAY_SLACK_SECS);
-                return match with_engine(engine, move |e| {
-                    e.spool_record_processed(&[(envelope, forget)], as_i64(now))
-                })
-                .await
-                {
-                    Ok(()) => Outcome::Rejected(m),
-                    Err(e) => Outcome::Failed(e.to_string()),
-                };
-            }
-            Err(e) => return Outcome::Failed(e.to_string()),
-        };
-        let stored = if self.state().fail_blobs && !body.blobs.is_empty() {
-            Err(CoreError::Blob("storing file bytes failed (test)".into()))
-        } else {
-            store_blobs(engine, blobs, &body.blobs).await
-        };
-        let blobs_stored = match stored {
-            Ok(n) => n,
-            // Not consumed: the bytes are fetched again on a later drain.
-            Err(e) => return Outcome::Failed(format!("storing file bytes: {e}")),
-        };
-        if !complete {
-            return Outcome::Pending;
-        }
-        let envelope = hex::encode(opened.id);
-        if let Err(e) = with_engine(engine, move |e| {
-            e.spool_record_processed(&[(envelope, until)], as_i64(now))
-        })
-        .await
-        {
-            return Outcome::Failed(e.to_string());
-        }
-        Outcome::Applied {
-            changed,
-            content,
-            burns,
-            blobs: blobs_stored,
-        }
-    }
-
     fn tally(&self, report: &mut DrainReport, envelope: [u8; 32], outcome: Outcome) {
         match outcome {
             Outcome::Applied {
@@ -1209,7 +1181,6 @@ impl Spool {
                 tracing::warn!("refused a spool envelope signed by a device outside this mesh");
                 report.not_member += 1;
             }
-            Outcome::Pending => {}
             Outcome::Failed(why) => {
                 tracing::warn!(%why, "a spool envelope failed; retrying later");
                 self.state().note_failure(envelope);
@@ -1217,6 +1188,39 @@ impl Spool {
                 report.more = true;
             }
         }
+    }
+}
+
+/// Turns an opened envelope into the batch form the engine applies, with the same replay
+/// deadline the per-envelope path used.
+fn spool_envelope(opened: &Opened, now: u64) -> SpoolEnvelope {
+    let anchor = opened
+        .created
+        .clamp(now, now.saturating_add(REPLAY_SLACK_SECS));
+    let until = as_i64(anchor.saturating_add(ENVELOPE_TTL_SECS + REPLAY_SLACK_SECS));
+    let content: Vec<(String, ContentRecord)> = opened
+        .body
+        .content
+        .iter()
+        .cloned()
+        .filter_map(crate::net::content_record)
+        .collect();
+    let mut named: Vec<String> = opened
+        .body
+        .content
+        .iter()
+        .map(|c| c.item_id.clone())
+        .collect();
+    named.extend(opened.body.blobs.iter().map(|b| b.item_id.clone()));
+    SpoolEnvelope {
+        envelope_id: hex::encode(opened.id),
+        sender: opened.sender.clone(),
+        updates: opened.body.updates.clone(),
+        burned: opened.body.burned.clone(),
+        content,
+        named,
+        until_secs: until,
+        record_processed: opened.body.blobs.is_empty(),
     }
 }
 

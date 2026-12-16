@@ -20,8 +20,6 @@ use scrip_core::{Engine, NewItem, Result};
 const LARGE: usize = 5_000;
 /// Adds timed after the feed is pre-filled.
 const SAMPLE_ADDS: usize = 20;
-/// Upper bound on the feed window a status count / reference lookup may consider.
-const RESOLVE_WINDOW: u32 = 10_000;
 
 const BASE_MS: i64 = 1_800_000_000_000;
 
@@ -52,16 +50,12 @@ fn time_add(engine: &mut Engine, count: usize) -> Result<Duration> {
 
 /// The work a `Status` request does to report the visible item count.
 fn status_item_count(engine: &Engine) -> Result<usize> {
-    Ok(engine.feed(wall_now_ms(), None, RESOLVE_WINDOW, 0)?.len())
+    engine.visible_count(wall_now_ms())
 }
 
 /// The work `resolve` does to match a short id suffix against visible items.
 fn count_and_resolve(engine: &Engine) -> Result<(usize, usize)> {
-    let ids: Vec<String> = engine
-        .feed(wall_now_ms(), None, RESOLVE_WINDOW, 0)?
-        .into_iter()
-        .map(|item| item.id)
-        .collect();
+    let ids = engine.visible_ids(wall_now_ms())?;
     let reference = ids
         .first()
         .map(|id| id[id.len().saturating_sub(6)..].to_owned())

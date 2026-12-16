@@ -43,9 +43,6 @@ use crate::net::{Confirm, MeshNode, NetConfig, PairingPrompt, SharedEngine, with
 use crate::spool::Spool;
 use scrip_proto::ticket::{PairingTicket, TICKET_TTL_SECS};
 
-/// Most items a reference is resolved against (the feed is far smaller in practice).
-const RESOLVE_WINDOW: u32 = 10_000;
-
 /// One operation on the service.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -696,7 +693,15 @@ impl Service {
                 }
             }
             Ok(_) if results.is_empty() => {}
-            _ => match spool.push(&self.engine, self.node.blobs()).await {
+            // Reuse the outbox computed above instead of building it a second time.
+            Ok(pending) => match spool
+                .push_pending(&self.engine, self.node.blobs(), pending)
+                .await
+            {
+                Ok(r) => outcome.sent = r.envelopes,
+                Err(e) => errors.push(format!("push: {e}")),
+            },
+            Err(_) => match spool.push(&self.engine, self.node.blobs()).await {
                 Ok(r) => outcome.sent = r.envelopes,
                 Err(e) => errors.push(format!("push: {e}")),
             },
@@ -729,7 +734,10 @@ impl Service {
     }
 
     pub async fn shutdown(self) -> Result<()> {
-        self.node.shutdown().await
+        self.node.shutdown().await?;
+        // Compact the CRDT update log on a clean shutdown so the next open starts from a
+        // snapshot. A crash before this simply replays the log.
+        with_engine(&self.engine, |e| e.checkpoint()).await
     }
 
     async fn status(&self) -> Result<Status> {
@@ -753,7 +761,7 @@ impl Service {
                 name,
                 paired: e.is_paired(),
                 devices: devices.len(),
-                items: e.feed(now_ms(), None, RESOLVE_WINDOW, 0)?.len(),
+                items: e.visible_count(now_ms())?,
                 spool: e.spool_url(offline).map(|u| u.as_str().to_owned()),
                 spool_last,
             })
@@ -782,13 +790,7 @@ impl Service {
         if crate::doc::is_item_id(&reference) {
             return Ok(reference);
         }
-        let ids: Vec<String> = with_engine(&self.engine, |e| {
-            Ok(e.feed(now_ms(), None, RESOLVE_WINDOW, 0)?
-                .into_iter()
-                .map(|i| i.id)
-                .collect())
-        })
-        .await?;
+        let ids = with_engine(&self.engine, |e| e.visible_ids(now_ms())).await?;
         resolve_reference(&reference, &ids)
     }
 

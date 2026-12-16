@@ -16,7 +16,7 @@ use crate::model::{
     ContentRecord, DEFAULT_TTL_MS, Item, ItemContent, ItemKind, ItemStatus, MAX_CLOCK_SKEW_MS,
 };
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 /// Longest search string accepted; longer queries are truncated.
 pub const MAX_QUERY_LEN: usize = 256;
 
@@ -43,6 +43,15 @@ CREATE TABLE spool_sent (
     item_id TEXT NOT NULL,
     what    TEXT NOT NULL CHECK (what IN ('burn', 'content', 'blob', 'item')),
     PRIMARY KEY (item_id, what)
+) STRICT;
+";
+
+/// v4 → v5: CRDT updates appended since the last full snapshot. A reader replays them on top
+/// of the snapshot, so an ordinary write no longer exports and rewrites the whole document.
+const MIGRATION_5: &str = "
+CREATE TABLE doc_updates (
+    seq   INTEGER PRIMARY KEY AUTOINCREMENT,
+    bytes BLOB NOT NULL
 ) STRICT;
 ";
 
@@ -93,11 +102,25 @@ CREATE INDEX items_feed ON items (pinned DESC, sort_ms DESC, id DESC) WHERE stat
 
 const DOC_KEY: &str = "doc_snapshot";
 
+/// One materialized feed row, without the content JSON (compare with a freshly computed item
+/// to decide whether a remote change actually touched it).
+pub(crate) struct ViewRow {
+    pub kind: ItemKind,
+    pub created_at_ms: i64,
+    pub author: String,
+    pub status: ItemStatus,
+    pub pinned: bool,
+    pub expires_at_ms: i64,
+    pub sort_ms: i64,
+}
+
 /// Changes to apply atomically with a snapshot save.
 #[derive(Default)]
 pub struct SaveSet<'a> {
-    /// Rebuild the feed view from these items; `None` leaves the view untouched.
-    pub view: Option<&'a [Item]>,
+    /// Feed rows to insert or update (only the touched items).
+    pub view_upsert: &'a [Item],
+    /// Item ids to remove from the feed view.
+    pub view_remove: &'a [String],
     /// `(item_id, record)` pairs to store (first write wins).
     pub put_content: &'a [(String, ContentRecord)],
     /// Item ids whose content is destroyed.
@@ -160,6 +183,7 @@ impl Db {
             tx.execute_batch(MIGRATION_1)?;
             tx.execute_batch(MIGRATION_3)?;
             tx.execute_batch(MIGRATION_4)?;
+            tx.execute_batch(MIGRATION_5)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         } else if version < SCHEMA_VERSION {
@@ -167,7 +191,10 @@ impl Db {
             if version == 2 {
                 tx.execute_batch(MIGRATION_3)?;
             }
-            tx.execute_batch(MIGRATION_4)?;
+            if version < 4 {
+                tx.execute_batch(MIGRATION_4)?;
+            }
+            tx.execute_batch(MIGRATION_5)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -301,6 +328,23 @@ impl Db {
             .optional()?)
     }
 
+    /// CRDT updates appended since the stored snapshot, oldest first.
+    pub fn load_updates(&self) -> Result<Vec<Vec<u8>>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT bytes FROM doc_updates ORDER BY seq")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    /// How many updates are waiting to be compacted into a snapshot.
+    pub fn update_count(&self) -> Result<u32> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM doc_updates", [], |r| r.get(0))?;
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+
     pub fn content(&self, item_id: &str) -> Result<Option<ContentRecord>> {
         let row: Option<(String, String)> = self
             .conn
@@ -350,6 +394,21 @@ impl Db {
         Ok(out)
     }
 
+    /// Records first-sight pins outside a snapshot save (used when opening a database that
+    /// predates the pins table, so the one-time reconcile is not a full document write).
+    pub fn save_pins(&mut self, pins: &[(String, ItemKind, String, i64)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (item_id, kind, commit, created) in pins {
+            tx.execute(
+                "INSERT OR IGNORE INTO item_pins (item_id, kind, content_commit, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![item_id, kind.as_str(), commit, created],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn purged_ids(&self) -> Result<HashSet<String>> {
         let mut stmt = self.conn.prepare_cached("SELECT item_id FROM purged")?;
         let ids = stmt
@@ -367,6 +426,79 @@ impl Db {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    /// When this device first saw one item, without loading the whole table.
+    pub fn first_seen_of(&self, id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT first_seen_ms FROM seen WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    /// Every materialized feed row's metadata, without decoding its content.
+    pub(crate) fn view_rows(&self) -> Result<std::collections::HashMap<String, ViewRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, kind, created_at_ms, author, status, pinned, expires_at_ms, sort_ms
+             FROM items",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, bool>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let (id, kind, created_at_ms, author, status, pinned, expires_at_ms, sort_ms) = row?;
+            let (Some(kind), Some(status)) = (ItemKind::parse(&kind), ItemStatus::parse(&status))
+            else {
+                continue;
+            };
+            out.insert(
+                id,
+                ViewRow {
+                    kind,
+                    created_at_ms,
+                    author,
+                    status,
+                    pinned,
+                    expires_at_ms,
+                    sort_ms,
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// How many items the feed shows at `now_ms`; the same predicate as [`Db::feed`].
+    pub fn visible_count(&self, now_ms: i64) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items
+             WHERE status = 'active' AND (pinned = 1 OR expires_at_ms > ?1)",
+            [now_ms],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(usize::MAX))
+    }
+
+    /// Ids of the items the feed shows at `now_ms`, in feed order and without any content.
+    pub fn visible_ids(&self, now_ms: i64) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id FROM items
+             WHERE status = 'active' AND (pinned = 1 OR expires_at_ms > ?1)
+             ORDER BY pinned DESC, sort_ms DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([now_ms], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
     pub fn burned_ids(&self) -> Result<HashSet<String>> {
@@ -396,7 +528,8 @@ impl Db {
         Ok(stale.len())
     }
 
-    /// Atomically persists the snapshot together with content and view changes.
+    /// Atomically writes a full snapshot (compacting the update log) together with content and
+    /// view changes.
     pub fn save(&mut self, snapshot: &[u8], set: &SaveSet<'_>) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -404,6 +537,26 @@ impl Db {
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             params![DOC_KEY, snapshot],
         )?;
+        tx.execute("DELETE FROM doc_updates", [])?;
+        Self::apply_set(&tx, set)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically appends one CRDT update together with content and view changes. The snapshot
+    /// and every appended update are replayed on open, so a write never exports the whole
+    /// document.
+    pub fn save_updates(&mut self, updates: &[u8], set: &SaveSet<'_>) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        if !updates.is_empty() {
+            tx.execute("INSERT INTO doc_updates (bytes) VALUES (?1)", [updates])?;
+        }
+        Self::apply_set(&tx, set)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn apply_set(tx: &rusqlite::Transaction<'_>, set: &SaveSet<'_>) -> Result<()> {
         for (item_id, record) in set.put_content {
             let body = serde_json::to_string(&record.content)
                 .map_err(|e| CoreError::Invalid(e.to_string()))?;
@@ -441,47 +594,56 @@ impl Db {
                 [item_id],
             )?;
         }
-        if let Some(items) = set.view {
-            tx.execute("DELETE FROM items", [])?;
-            let mut seen = tx
-                .prepare_cached("INSERT OR IGNORE INTO seen (id, first_seen_ms) VALUES (?1, ?2)")?;
-            let mut first_seen =
-                tx.prepare_cached("SELECT first_seen_ms FROM seen WHERE id = ?1")?;
-            let mut insert = tx.prepare_cached(
-                "INSERT INTO items (id, kind, created_at_ms, author, status, pinned, expires_at_ms,
-                                    sort_ms, content, search_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            )?;
-            for item in items {
-                seen.execute(params![item.id, set.now_ms])?;
-                let seen_ms: i64 = first_seen.query_row([&item.id], |r| r.get(0))?;
-                let sort_ms = item
-                    .created_at_ms
-                    .min(seen_ms.saturating_add(MAX_CLOCK_SKEW_MS));
-                let expires_at_ms = item
-                    .expires_at_ms
-                    .min(sort_ms.saturating_add(DEFAULT_TTL_MS));
-                let content = item
-                    .content
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()
-                    .map_err(|e| CoreError::Invalid(e.to_string()))?;
-                insert.execute(params![
-                    item.id,
-                    item.kind.as_str(),
-                    crate::model::shown_created_ms(item.created_at_ms, seen_ms),
-                    item.author,
-                    item.status.as_str(),
-                    item.pinned,
-                    expires_at_ms,
-                    sort_ms,
-                    content,
-                    item.content.as_ref().map(search_text),
-                ])?;
-            }
+        for item_id in set.view_remove {
+            tx.execute("DELETE FROM items WHERE id = ?1", [item_id])?;
         }
-        tx.commit()?;
+        let mut seen = tx.prepare_cached(
+            "INSERT INTO seen (id, first_seen_ms) VALUES (?1, ?2)
+             ON CONFLICT (id) DO UPDATE SET first_seen_ms = first_seen_ms
+             RETURNING first_seen_ms",
+        )?;
+        let mut upsert = tx.prepare_cached(
+            "INSERT INTO items (id, kind, created_at_ms, author, status, pinned, expires_at_ms,
+                                sort_ms, content, search_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (id) DO UPDATE SET
+                 kind = excluded.kind,
+                 created_at_ms = excluded.created_at_ms,
+                 author = excluded.author,
+                 status = excluded.status,
+                 pinned = excluded.pinned,
+                 expires_at_ms = excluded.expires_at_ms,
+                 sort_ms = excluded.sort_ms,
+                 content = excluded.content,
+                 search_text = excluded.search_text",
+        )?;
+        for item in set.view_upsert {
+            let seen_ms: i64 = seen.query_row(params![item.id, set.now_ms], |r| r.get(0))?;
+            let sort_ms = item
+                .created_at_ms
+                .min(seen_ms.saturating_add(MAX_CLOCK_SKEW_MS));
+            let expires_at_ms = item
+                .expires_at_ms
+                .min(sort_ms.saturating_add(DEFAULT_TTL_MS));
+            let content = item
+                .content
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|e| CoreError::Invalid(e.to_string()))?;
+            upsert.execute(params![
+                item.id,
+                item.kind.as_str(),
+                crate::model::shown_created_ms(item.created_at_ms, seen_ms),
+                item.author,
+                item.status.as_str(),
+                item.pinned,
+                expires_at_ms,
+                sort_ms,
+                content,
+                item.content.as_ref().map(search_text),
+            ])?;
+        }
         Ok(())
     }
 
@@ -637,7 +799,7 @@ mod tests {
         db.save(
             b"snap",
             &SaveSet {
-                view: Some(items),
+                view_upsert: items,
                 ..Default::default()
             },
         )
@@ -675,7 +837,7 @@ mod tests {
         db.save(
             b"s",
             &SaveSet {
-                view: Some(std::slice::from_ref(&liar)),
+                view_upsert: std::slice::from_ref(&liar),
                 now_ms: t0,
                 ..Default::default()
             },
@@ -685,7 +847,7 @@ mod tests {
         db.save(
             b"s",
             &SaveSet {
-                view: Some(&[liar, honest]),
+                view_upsert: &[liar, honest],
                 now_ms: t0 + 3_600_000,
                 ..Default::default()
             },
@@ -713,7 +875,7 @@ mod tests {
         db.save(
             b"s",
             &SaveSet {
-                view: Some(&[ancient, future]),
+                view_upsert: &[ancient, future],
                 now_ms: t0,
                 ..Default::default()
             },
@@ -834,13 +996,18 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v2_and_v3_databases_to_the_current_schema() -> Result<()> {
+    fn migrates_older_databases_to_the_current_schema() -> Result<()> {
         for (from, drop) in [
             (
                 2,
-                "DROP TABLE item_pins; DROP TABLE spool_seen; DROP TABLE spool_sent;",
+                "DROP TABLE item_pins; DROP TABLE spool_seen; DROP TABLE spool_sent;
+                 DROP TABLE doc_updates;",
             ),
-            (3, "DROP TABLE spool_seen; DROP TABLE spool_sent;"),
+            (
+                3,
+                "DROP TABLE spool_seen; DROP TABLE spool_sent; DROP TABLE doc_updates;",
+            ),
+            (4, "DROP TABLE doc_updates;"),
         ] {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("scrip.sqlite");
@@ -856,7 +1023,103 @@ mod tests {
             assert_eq!(version, SCHEMA_VERSION);
             assert!(db.item_pins()?.is_empty());
             assert!(db.spool_seen(0)?.is_empty());
+            assert!(db.load_updates()?.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn view_upserts_only_touched_rows_and_removes_the_rest() -> Result<()> {
+        let mut db = Db::open_in_memory()?;
+        let t0 = 1_000_000;
+        let a = item("a", 10, false, "old");
+        let b = item("b", 20, false, "new");
+        db.save(
+            b"s",
+            &SaveSet {
+                view_upsert: &[a.clone(), b.clone()],
+                now_ms: t0,
+                ..Default::default()
+            },
+        )?;
+        // Touching `a` must keep `b`, keep `a`'s first-seen clock, and drop `b` on request.
+        let mut pinned = a.clone();
+        pinned.pinned = true;
+        db.save(
+            b"s",
+            &SaveSet {
+                view_upsert: &[pinned],
+                now_ms: t0 + 10_000,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(ids(db.feed(0, None, None, 10, 0)?), ["a", "b"]);
+        let first_seen = db
+            .first_seen_of("a")?
+            .ok_or_else(|| CoreError::Invalid("missing first-seen row".into()))?;
+        assert_eq!(first_seen, t0);
+        db.save(
+            b"s",
+            &SaveSet {
+                view_remove: &["b".to_owned()],
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(ids(db.feed(0, None, None, 10, 0)?), ["a"]);
+        Ok(())
+    }
+
+    #[test]
+    fn visible_lookups_use_the_feed_predicate_without_content() -> Result<()> {
+        let mut db = Db::open_in_memory()?;
+        let t0 = 1_000_000;
+        let mut expired = item("expired", t0 - 10, false, "x");
+        expired.expires_at_ms = t0 - 1;
+        let pinned = item("pinned", t0, true, "y");
+        let live = item("live", t0 + 1, false, "z");
+        db.save(
+            b"s",
+            &SaveSet {
+                view_upsert: &[expired, pinned, live],
+                now_ms: t0,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(db.visible_count(t0)?, 2);
+        assert_eq!(db.visible_ids(t0)?, ["pinned", "live"]);
+        Ok(())
+    }
+
+    #[test]
+    fn visible_count_has_no_window_cap() -> Result<()> {
+        let mut db = Db::open_in_memory()?;
+        // `feed` used to be asked for at most 10 000 items to count them.
+        let items: Vec<Item> = (0..10_001)
+            .map(|n| item(&format!("id-{n}"), 1, false, "x"))
+            .collect();
+        db.save(
+            b"s",
+            &SaveSet {
+                view_upsert: &items,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(db.visible_count(0)?, items.len());
+        assert_eq!(db.visible_ids(0)?.len(), items.len());
+        Ok(())
+    }
+
+    #[test]
+    fn updates_append_until_a_snapshot_compacts_them() -> Result<()> {
+        let mut db = Db::open_in_memory()?;
+        db.save_updates(b"one", &SaveSet::default())?;
+        db.save_updates(b"two", &SaveSet::default())?;
+        assert_eq!(db.update_count()?, 2);
+        assert_eq!(db.load_updates()?, vec![b"one".to_vec(), b"two".to_vec()]);
+        db.save(b"snapshot", &SaveSet::default())?;
+        assert_eq!(db.update_count()?, 0);
+        assert!(db.load_updates()?.is_empty());
+        assert_eq!(db.load_snapshot()?, Some(b"snapshot".to_vec()));
         Ok(())
     }
 

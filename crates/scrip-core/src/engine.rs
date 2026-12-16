@@ -13,7 +13,7 @@
 //! store ([`crate::blobs`]), which keeps exactly the blobs [`Engine::retained_blobs`] names and
 //! serves only those of visible items (see [`Engine::file_blobs`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -69,6 +69,8 @@ pub const SPOOL_MAX_BLOB: u64 = 1024 * 1024;
 /// Content of an expired, unpinned item is kept this long so a late pin can still save it
 /// (an offline Pin always beats auto-expiry), then destroyed by [`Engine::collect_garbage`].
 pub const GC_GRACE_MS: i64 = 72 * 60 * 60 * 1000;
+/// Writes between full CRDT snapshots. In between, each write appends only its own update.
+pub const SNAPSHOT_COMPACT_EVERY: u32 = 200;
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -140,6 +142,61 @@ pub struct Uploaded {
     pub envelope: Option<(String, i64)>,
 }
 
+/// One verified spool envelope, ready to apply in a batch.
+#[derive(Clone, Debug)]
+pub struct SpoolEnvelope {
+    /// Hex envelope id, recorded once the whole body is stored.
+    pub envelope_id: String,
+    /// Hex signing device; membership is re-checked under the engine lock.
+    pub sender: String,
+    pub updates: Vec<u8>,
+    pub burned: Vec<String>,
+    pub content: Vec<(String, ContentRecord)>,
+    /// Every item id the envelope names (content and file bytes).
+    pub named: Vec<String>,
+    /// When the processed envelope id may be forgotten.
+    pub until_secs: i64,
+    /// False while file bytes still have to be stored, so the envelope is recorded as processed
+    /// only after that succeeds.
+    pub record_processed: bool,
+}
+
+/// How one envelope fared in [`Engine::apply_spool_round`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpoolEnvelopeOutcome {
+    NotMember,
+    /// Needs history or item metadata this device lacks; nothing is recorded.
+    Pending,
+    /// Refused for good (malformed CRDT updates); recorded as processed.
+    Rejected(String),
+    /// The whole body was applied.
+    Applied {
+        changed: bool,
+        content: usize,
+        burns: usize,
+    },
+}
+
+/// Spool bookkeeping gathered while applying a batch.
+#[derive(Default)]
+struct SpoolBookkeeping {
+    seen: Vec<(String, i64)>,
+    sent: BTreeSet<(String, String)>,
+    meta: Vec<(String, Vec<u8>)>,
+    /// The version reached by the last envelope that left this device's own op count alone;
+    /// every item at that version is covered by it.
+    clean_vv: Option<Vec<u8>>,
+}
+
+impl SpoolBookkeeping {
+    fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+            && self.sent.is_empty()
+            && self.meta.is_empty()
+            && self.clean_vv.is_none()
+    }
+}
+
 pub struct Engine {
     doc: ScripDoc,
     db: Db,
@@ -159,20 +216,46 @@ pub struct Engine {
     on_burn: Option<BurnHook>,
     /// Largest full refresh uploaded to a spool ([`SPOOL_FULL_REFRESH_MAX`]; lowered in tests).
     spool_full_max: usize,
+    /// Version vector of the document as last written to disk.
+    saved_vv: Vec<u8>,
+    /// Writes appended to the update log since the last full snapshot.
+    writes_since_snapshot: u32,
 }
 
 /// Called with the item ids of burns as they are recorded, before anything else can observe
 /// them (used to stop serving their files at once).
 pub type BurnHook = Arc<dyn Fn(&[String]) + Send + Sync>;
 
-/// Content and bookkeeping changes saved atomically with a snapshot.
+/// Content and bookkeeping changes saved atomically with a snapshot or update.
 #[derive(Default)]
 struct Changes<'a> {
     put: &'a [(String, ContentRecord)],
     delete: &'a [String],
     burned: &'a [String],
     purged: &'a [String],
+    /// Item ids whose view row must be refreshed (their metadata changed locally).
+    touched: &'a [String],
     meta: &'a [(&'a str, &'a [u8])],
+}
+
+/// Effects gathered across several remote envelopes so they reach storage in one write.
+#[derive(Default)]
+struct Accumulated {
+    put: Vec<(String, ContentRecord)>,
+    delete: BTreeSet<String>,
+    burned: BTreeSet<String>,
+    touched: BTreeSet<String>,
+    /// The document itself changed (an import, a burn or a scratchpad trim).
+    crdt_changed: bool,
+}
+
+impl Accumulated {
+    /// Content destroyed before it is ever written must not be inserted afterwards.
+    fn delete_content(&mut self, id: &str) {
+        self.put.retain(|(put_id, _)| put_id != id);
+        self.touched.remove(id);
+        self.delete.insert(id.to_owned());
+    }
 }
 
 impl std::fmt::Debug for Engine {
@@ -204,10 +287,12 @@ impl Engine {
 
     fn with_db(db: Db, author: String) -> Result<Self> {
         let doc = load_doc(&db)?;
+        let saved_vv = doc.version_vector();
+        let writes_since_snapshot = db.update_count()?;
         let burned = db.burned_ids()?;
         let purged = db.purged_ids()?;
         let pins = db.item_pins()?;
-        Ok(Self {
+        let mut engine = Self {
             doc,
             db,
             author,
@@ -218,15 +303,55 @@ impl Engine {
             self_device: None,
             on_burn: None,
             spool_full_max: SPOOL_FULL_REFRESH_MAX,
-        })
+            saved_vv,
+            writes_since_snapshot,
+        };
+        // A database upgraded from the old schema may hold items without first-sight pins.
+        engine.ensure_pins()?;
+        Ok(engine)
+    }
+
+    /// Records first-sight pins for well-formed items the table does not know yet. This is the
+    /// one whole-document pass, done only on open, so an ordinary write never scans every item.
+    fn ensure_pins(&mut self) -> Result<()> {
+        let missing: Vec<(String, ItemKind, String, i64)> = self
+            .doc
+            .all_items()
+            .into_iter()
+            .filter(|m| !self.pins.contains_key(&m.id))
+            .map(|m| (m.id, m.kind, m.content_commit, m.created_at_ms))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        self.db.save_pins(&missing)?;
+        for (id, kind, commit, created) in missing {
+            self.pins.insert(id, (kind, commit, created));
+        }
+        Ok(())
     }
 
     /// Restores memory from disk after a failed write, so memory never runs ahead of storage.
     fn reload(&mut self) -> Result<()> {
         self.doc = load_doc(&self.db)?;
+        self.saved_vv = self.doc.version_vector();
+        self.writes_since_snapshot = self.db.update_count()?;
         self.burned = self.db.burned_ids()?;
         self.purged = self.db.purged_ids()?;
         self.pins = self.db.item_pins()?;
+        Ok(())
+    }
+
+    /// Writes a full CRDT snapshot and drops the update log, so a clean shutdown leaves nothing
+    /// to replay. Safe to call at any time; a crash before it simply replays the log on open.
+    pub fn checkpoint(&mut self) -> Result<()> {
+        if self.writes_since_snapshot == 0 {
+            return Ok(());
+        }
+        let snapshot = self.doc.snapshot()?;
+        self.db.save(&snapshot, &SaveSet::default())?;
+        self.saved_vv = self.doc.version_vector();
+        self.writes_since_snapshot = 0;
         Ok(())
     }
 
@@ -272,20 +397,15 @@ impl Engine {
         Ok(self.db.content(item_id)?.map(|r| r.content))
     }
 
-    fn persist(&mut self, now_ms: i64, rebuild_view: bool, changes: &Changes<'_>) -> Result<()> {
-        let result = self.try_persist(now_ms, rebuild_view, changes);
+    fn persist(&mut self, now_ms: i64, scan_view: bool, changes: &Changes<'_>) -> Result<()> {
+        let result = self.try_persist(now_ms, scan_view, changes);
         if result.is_err() {
             self.reload()?;
         }
         result
     }
 
-    fn try_persist(
-        &mut self,
-        now_ms: i64,
-        rebuild_view: bool,
-        changes: &Changes<'_>,
-    ) -> Result<()> {
+    fn try_persist(&mut self, now_ms: i64, scan_view: bool, changes: &Changes<'_>) -> Result<()> {
         self.burned.extend(changes.burned.iter().cloned());
         self.purged.extend(changes.purged.iter().cloned());
         // Conservative: revoked even if saving then fails (a reconcile re-allows a survivor).
@@ -294,33 +414,23 @@ impl Engine {
         {
             hook(changes.burned);
         }
-        let snapshot = self.doc.snapshot()?;
-        let view = if rebuild_view {
-            // Burned items can never be shown again, so they are left out of the view entirely.
-            let mut items = Vec::new();
-            // Purged items have no content and never will again, so they are left out too.
-            for meta in self
-                .metas()
-                .into_iter()
-                .filter(|m| m.status == ItemStatus::Active && !self.purged.contains(&m.id))
-            {
-                let content = self.stored_content(&meta.id, changes.put)?;
-                items.push(Item::from_parts(&meta, content));
-            }
-            Some(items)
-        } else {
-            None
-        };
-        // Pin the immutable fields of every item this device sees for the first time.
-        let new_pins: Vec<(String, ItemKind, String, i64)> = self
-            .doc
-            .all_items()
-            .into_iter()
-            .filter(|m| !self.pins.contains_key(&m.id))
-            .map(|m| (m.id, m.kind, m.content_commit, m.created_at_ms))
+        let (upserts, removes) = self.view_changes(scan_view, changes, now_ms)?;
+        // Pin the immutable fields of items this device sees for the first time. Only the rows
+        // this write touches are considered; everything else is already pinned.
+        let new_pins: Vec<(String, ItemKind, String, i64)> = upserts
+            .iter()
+            .map(|item| item.id.as_str())
+            .filter(|id| !self.pins.contains_key(*id))
+            .filter_map(|id| {
+                self.doc
+                    .item(id)
+                    .ok()
+                    .map(|m| (m.id, m.kind, m.content_commit, m.created_at_ms))
+            })
             .collect();
         let set = SaveSet {
-            view: view.as_deref(),
+            view_upsert: &upserts,
+            view_remove: &removes,
             put_content: changes.put,
             delete_content: changes.delete,
             burned: changes.burned,
@@ -329,7 +439,7 @@ impl Engine {
             meta: changes.meta,
             now_ms,
         };
-        self.db.save(&snapshot, &set)?;
+        self.write_state(&set)?;
         for (id, kind, commit, created) in new_pins {
             self.pins.insert(id, (kind, commit, created));
         }
@@ -337,6 +447,137 @@ impl Engine {
             self.db.scrub()?;
         }
         Ok(())
+    }
+
+    /// Persists the effects gathered in `acc` as one write.
+    fn persist_accumulated(&mut self, now_ms: i64, acc: &Accumulated) -> Result<()> {
+        let delete: Vec<String> = acc.delete.iter().cloned().collect();
+        let burned: Vec<String> = acc.burned.iter().cloned().collect();
+        let touched: Vec<String> = acc.touched.iter().cloned().collect();
+        self.persist(
+            now_ms,
+            true,
+            &Changes {
+                put: &acc.put,
+                delete: &delete,
+                burned: &burned,
+                touched: &touched,
+                ..Changes::default()
+            },
+        )
+    }
+
+    /// Writes the CRDT change as an appended update, compacting into a full snapshot every
+    /// [`SNAPSHOT_COMPACT_EVERY`] writes or on [`Engine::checkpoint`].
+    fn write_state(&mut self, set: &SaveSet<'_>) -> Result<()> {
+        if self.writes_since_snapshot.saturating_add(1) >= SNAPSHOT_COMPACT_EVERY {
+            let snapshot = self.doc.snapshot()?;
+            self.db.save(&snapshot, set)?;
+            self.writes_since_snapshot = 0;
+        } else {
+            let updates = self.doc.updates_since(&self.saved_vv)?;
+            self.db.save_updates(&updates, set)?;
+            self.writes_since_snapshot = self.writes_since_snapshot.saturating_add(1);
+        }
+        self.saved_vv = self.doc.version_vector();
+        Ok(())
+    }
+
+    /// The view rows to refresh and remove for this write. Local writes name their touched ids;
+    /// remote batches diff the materialized view against the merged document.
+    fn view_changes(
+        &self,
+        scan_view: bool,
+        changes: &Changes<'_>,
+        _now_ms: i64,
+    ) -> Result<(Vec<Item>, Vec<String>)> {
+        let mut removes: BTreeSet<String> = changes
+            .delete
+            .iter()
+            .chain(changes.burned.iter())
+            .chain(changes.purged.iter())
+            .cloned()
+            .collect();
+        let mut upsert_ids: BTreeSet<String> = changes
+            .touched
+            .iter()
+            .chain(changes.put.iter().map(|(id, _)| id))
+            .cloned()
+            .collect();
+        let mut existing_rows = None;
+        if scan_view {
+            let wanted: Vec<ItemMeta> = self
+                .metas()
+                .into_iter()
+                .filter(|m| m.status == ItemStatus::Active && !self.purged.contains(&m.id))
+                .collect();
+            let rows = self.db.view_rows()?;
+            let first_seen = self.db.first_seen()?;
+            let mut wanted_ids = HashSet::with_capacity(wanted.len());
+            for meta in wanted {
+                wanted_ids.insert(meta.id.clone());
+                let seen = first_seen.get(&meta.id).copied().unwrap_or(_now_ms);
+                let sort_ms = meta
+                    .created_at_ms
+                    .min(seen.saturating_add(MAX_CLOCK_SKEW_MS));
+                let shown = crate::model::shown_created_ms(meta.created_at_ms, seen);
+                let expires_at_ms = meta
+                    .expires_at_ms
+                    .min(sort_ms.saturating_add(DEFAULT_TTL_MS));
+                let unchanged = rows.get(&meta.id).is_some_and(|row| {
+                    row.kind == meta.kind
+                        && row.created_at_ms == shown
+                        && row.author == meta.author
+                        && row.status == meta.status
+                        && row.pinned == meta.pinned
+                        && row.expires_at_ms == expires_at_ms
+                        && row.sort_ms == sort_ms
+                });
+                if !unchanged {
+                    upsert_ids.insert(meta.id);
+                }
+            }
+            for id in rows.keys() {
+                if !wanted_ids.contains(id) {
+                    removes.insert(id.clone());
+                }
+            }
+            existing_rows = Some(rows);
+        }
+        // A removed row is never re-inserted in the same write.
+        for id in &removes {
+            upsert_ids.remove(id);
+        }
+        let put: HashMap<&str, &ContentRecord> = changes
+            .put
+            .iter()
+            .map(|(id, record)| (id.as_str(), record))
+            .collect();
+        let mut upserts = Vec::with_capacity(upsert_ids.len());
+        for id in upsert_ids {
+            let Ok(meta) = self.doc.item(&id) else {
+                removes.insert(id);
+                continue;
+            };
+            let meta = self.effective(meta);
+            if meta.status != ItemStatus::Active || self.purged.contains(&id) {
+                removes.insert(id);
+                continue;
+            }
+            let content = if let Some(record) = put.get(id.as_str()) {
+                Some(record.content.clone())
+            } else if existing_rows
+                .as_ref()
+                .is_some_and(|rows| !rows.contains_key(&id))
+            {
+                // A brand-new remote item has no local content yet.
+                None
+            } else {
+                self.db.content(&id)?.map(|record| record.content)
+            };
+            upserts.push(Item::from_parts(&meta, content));
+        }
+        Ok((upserts, removes.into_iter().collect()))
     }
 
     pub fn add(&mut self, new: NewItem, now_ms: i64) -> Result<Item> {
@@ -380,11 +621,13 @@ impl Engine {
             .ok_or_else(|| CoreError::Invalid("bad salt".into()))?;
         let meta = self.doc.add_item(&id, kind, &commit, author, now_ms)?;
         let item = Item::from_parts(&meta, Some(record.content.clone()));
+        let touched = [meta.id.clone()];
         self.persist(
             now_ms,
-            true,
+            false,
             &Changes {
                 put: &[(meta.id, record)],
+                touched: &touched,
                 ..Changes::default()
             },
         )?;
@@ -398,7 +641,15 @@ impl Engine {
             ));
         }
         self.doc.set_pinned(id, pinned)?;
-        self.persist(now_ms(), true, &Changes::default())
+        let touched = [id.to_owned()];
+        self.persist(
+            now_ms(),
+            false,
+            &Changes {
+                touched: &touched,
+                ..Changes::default()
+            },
+        )
     }
 
     /// Burns an item: tombstones it in the CRDT, records the burn locally, and destroys its
@@ -409,7 +660,7 @@ impl Engine {
         let ids = [id.to_owned()];
         self.persist(
             now_ms(),
-            true,
+            false,
             &Changes {
                 delete: &ids,
                 burned: &ids,
@@ -420,10 +671,10 @@ impl Engine {
 
     pub fn item(&self, id: &str) -> Result<Item> {
         let mut meta = self.effective(self.doc.item(id)?);
-        let first_seen = self.db.first_seen()?;
         let now = now_ms();
+        let seen = self.db.first_seen_of(&meta.id)?.unwrap_or(now);
+        let first_seen = HashMap::from([(meta.id.clone(), seen)]);
         meta.expires_at_ms = Self::clamped_expiry(&meta, &first_seen, now);
-        let seen = first_seen.get(&meta.id).copied().unwrap_or(now);
         meta.created_at_ms = crate::model::shown_created_ms(meta.created_at_ms, seen);
         let content = if meta.status == ItemStatus::Burned {
             None
@@ -468,6 +719,17 @@ impl Engine {
         offset: u32,
     ) -> Result<Vec<Item>> {
         self.db.feed(now_ms, query, None, limit, offset)
+    }
+
+    /// How many items the feed shows now, without decoding any of them.
+    pub fn visible_count(&self, now_ms: i64) -> Result<usize> {
+        self.db.visible_count(now_ms)
+    }
+
+    /// Ids of the items the feed shows now, in feed order and without content; used to match a
+    /// short reference without loading every item.
+    pub fn visible_ids(&self, now_ms: i64) -> Result<Vec<String>> {
+        self.db.visible_ids(now_ms)
     }
 
     /// Like [`Engine::feed`], restricted to items of the given kinds (filtered in the query, so
@@ -626,9 +888,37 @@ impl Engine {
     }
 
     fn try_apply_remote(&mut self, updates: &[u8], now_ms: i64) -> Result<bool> {
-        let (changed, burned_in_batch) = self.doc.apply_updates_tracking_burns(updates)?;
+        let mut acc = Accumulated::default();
+        let mut have = self.db.content_ids()?;
+        match self.apply_remote_inner(updates, now_ms, &mut acc, &mut have)? {
+            None => Err(CoreError::Invalid(crate::doc::MISSING_HISTORY.into())),
+            Some(false) => Ok(false),
+            Some(true) => {
+                self.persist_accumulated(now_ms, &acc)?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Applies remote updates to the document and records their effects in `acc`. `None` means
+    /// the update needs history this device lacks; the caller decides whether that is an error
+    /// or something to retry later.
+    fn apply_remote_inner(
+        &mut self,
+        updates: &[u8],
+        now_ms: i64,
+        acc: &mut Accumulated,
+        have: &mut HashSet<String>,
+    ) -> Result<Option<bool>> {
+        let (changed, burned_in_batch) = match self.doc.apply_updates_tracking_burns(updates) {
+            Ok(parts) => parts,
+            Err(CoreError::Invalid(message)) if message == crate::doc::MISSING_HISTORY => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         if !changed {
-            return Ok(false);
+            return Ok(Some(false));
         }
         // Never reject a causally complete import (that would wedge sync forever); instead pull
         // an oversized merged scratchpad back under the cap with a local edit that syncs out.
@@ -650,19 +940,28 @@ impl Engine {
         // Destroy content for burned ids and for anything that no longer resolves to a
         // well-formed item.
         let well_formed: HashSet<String> = self.doc.all_items().into_iter().map(|m| m.id).collect();
-        let delete: Vec<String> = self
-            .db
-            .content_ids()?
-            .into_iter()
+        let stored: Vec<String> = have
+            .iter()
+            .filter(|id| newly_burned.contains(*id) || !well_formed.contains(*id))
+            .cloned()
+            .collect();
+        // Content accepted earlier in the same batch is not in the database yet either.
+        let in_batch: Vec<String> = acc
+            .put
+            .iter()
+            .map(|(id, _)| id.clone())
             .filter(|id| newly_burned.contains(id) || !well_formed.contains(id))
             .collect();
-        let changes = Changes {
-            delete: &delete,
-            burned: &newly_burned,
-            ..Changes::default()
-        };
-        self.try_persist(now_ms, true, &changes)?;
-        Ok(true)
+        self.burned.extend(newly_burned.iter().cloned());
+        for id in &newly_burned {
+            acc.burned.insert(id.clone());
+        }
+        for id in stored.into_iter().chain(in_batch) {
+            have.remove(&id);
+            acc.delete_content(&id);
+        }
+        acc.crdt_changed = true;
+        Ok(Some(true))
     }
 
     // ---- burns by value ---------------------------------------------------------------
@@ -686,15 +985,45 @@ impl Engine {
     /// it keeps propagating. Ids matching nothing local are ignored (never stored), so call this
     /// again after the sync's CRDT updates land. Returns how many were new.
     pub fn apply_peer_burns(&mut self, ids: &[String], now_ms: i64) -> Result<usize> {
-        let known: HashSet<String> = self.doc.raw_item_ids().into_iter().collect();
-        let stored = self.db.content_ids()?;
-        let mut fresh: Vec<String> = ids
+        // Cheap filter first: a burn repeated by every sync must not scan the document or the
+        // content table when there is nothing new to do.
+        let candidates: Vec<String> = ids
             .iter()
-            .filter(|id| {
-                is_item_id(id)
-                    && (known.contains(*id) || stored.contains(*id))
-                    && !self.burned.contains(*id)
-            })
+            .filter(|id| is_item_id(id) && !self.burned.contains(*id))
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let mut have = self.db.content_ids()?;
+        let mut acc = Accumulated::default();
+        let fresh = self.peer_burns_inner(&candidates, &mut have, &mut acc)?;
+        if fresh == 0 {
+            return Ok(0);
+        }
+        self.persist_accumulated(now_ms, &acc)?;
+        Ok(fresh)
+    }
+
+    /// Applies burns by value for known items and records them in `acc`. `have` is the content
+    /// this round holds (including records imported earlier in the same batch).
+    fn peer_burns_inner(
+        &mut self,
+        ids: &[String],
+        have: &mut HashSet<String>,
+        acc: &mut Accumulated,
+    ) -> Result<usize> {
+        let candidates: Vec<&String> = ids
+            .iter()
+            .filter(|id| is_item_id(id) && !self.burned.contains(*id))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+        let known: HashSet<String> = self.doc.raw_item_ids().into_iter().collect();
+        let mut fresh: Vec<String> = candidates
+            .into_iter()
+            .filter(|id| known.contains(*id) || have.contains(*id))
             .cloned()
             .collect();
         fresh.sort();
@@ -707,20 +1036,14 @@ impl Engine {
                 self.doc.burn(id)?;
             }
         }
-        let delete: Vec<String> = fresh
-            .iter()
-            .filter(|id| stored.contains(*id))
-            .cloned()
-            .collect();
-        self.persist(
-            now_ms,
-            true,
-            &Changes {
-                delete: &delete,
-                burned: &fresh,
-                ..Changes::default()
-            },
-        )?;
+        self.burned.extend(fresh.iter().cloned());
+        for id in &fresh {
+            acc.burned.insert(id.clone());
+            if have.remove(id) {
+                acc.delete_content(id);
+            }
+        }
+        acc.crdt_changed = true;
         Ok(fresh.len())
     }
 
@@ -942,6 +1265,45 @@ impl Engine {
         Ok(out)
     }
 
+    /// Upgrades an outbox already built without a refresh to a full refresh when one is due.
+    /// Only the CRDT update is re-exported; the content and burn plan is reused, so a push does
+    /// not build the whole outbox twice.
+    pub fn spool_upgrade_refresh(
+        &mut self,
+        mut out: Outbox,
+        target: &str,
+        now_ms: i64,
+    ) -> Result<Outbox> {
+        if out.updates.is_empty() {
+            return Ok(out);
+        }
+        self.spool_target(target)?;
+        let now_secs = now_ms / 1000;
+        let due = |last: Option<i64>| {
+            last.is_none_or(|t| now_secs.saturating_sub(t) >= SPOOL_FULL_REFRESH_SECS)
+        };
+        if !(due(self.meta_secs(SPOOL_FULL_AT_KEY)?) && due(self.meta_secs(SPOOL_FULL_TRY_KEY)?)) {
+            return Ok(out);
+        }
+        let full = self.doc.updates_since(&[])?;
+        if full.len() <= self.spool_full_max {
+            out.updates = full;
+            out.refresh = true;
+            out.refresh_skipped = false;
+        } else {
+            tracing::warn!(
+                len = full.len(),
+                max = self.spool_full_max,
+                "spool full refresh skipped (too large); sending changes only"
+            );
+            out.refresh = false;
+            out.refresh_skipped = true;
+            self.db
+                .meta_put(SPOOL_FULL_TRY_KEY, &now_secs.to_be_bytes())?;
+        }
+        Ok(out)
+    }
+
     /// Records what reached the spool (or every member), in one transaction.
     pub fn spool_mark_uploaded(&mut self, target: &str, up: &Uploaded, now_ms: i64) -> Result<()> {
         self.spool_target(target)?;
@@ -1001,6 +1363,154 @@ impl Engine {
             envelope: None,
         };
         self.spool_mark_uploaded(target, &up, now_ms())
+    }
+
+    /// Applies a whole drain round under one lock and one write: every envelope in `envelopes`
+    /// in order (full refreshes must already come first), retrying any that needed metadata or
+    /// history up to three times when `retry_pending` is set or an envelope applied. Signer
+    /// membership is checked here, under the same lock as the apply. Returns one outcome per
+    /// envelope, in input order, and whether the retry passes ran.
+    pub fn apply_spool_round(
+        &mut self,
+        target: &str,
+        now_ms: i64,
+        envelopes: &[SpoolEnvelope],
+        retry_pending: bool,
+    ) -> Result<(Vec<SpoolEnvelopeOutcome>, bool)> {
+        self.spool_target(target)?;
+        let mut outcomes: Vec<SpoolEnvelopeOutcome> = Vec::with_capacity(envelopes.len());
+        let mut acc = Accumulated::default();
+        let mut have = self.db.content_ids()?;
+        let mut book = SpoolBookkeeping::default();
+        let mut progress = false;
+        for envelope in envelopes {
+            let outcome = self
+                .apply_spool_envelope(target, envelope, now_ms, &mut acc, &mut have, &mut book)?;
+            progress |= matches!(outcome, SpoolEnvelopeOutcome::Applied { .. });
+            outcomes.push(outcome);
+        }
+        let retried = retry_pending || progress;
+        if retried {
+            for _ in 0..3 {
+                let mut again = false;
+                for (index, envelope) in envelopes.iter().enumerate() {
+                    if !matches!(outcomes[index], SpoolEnvelopeOutcome::Pending) {
+                        continue;
+                    }
+                    let outcome = self.apply_spool_envelope(
+                        target, envelope, now_ms, &mut acc, &mut have, &mut book,
+                    )?;
+                    if matches!(outcome, SpoolEnvelopeOutcome::Applied { .. }) {
+                        again = true;
+                    }
+                    outcomes[index] = outcome;
+                }
+                if !again {
+                    break;
+                }
+            }
+        }
+        if acc.crdt_changed
+            || !acc.put.is_empty()
+            || !acc.delete.is_empty()
+            || !acc.burned.is_empty()
+            || !acc.touched.is_empty()
+        {
+            self.persist_accumulated(now_ms, &acc)?;
+        }
+        self.flush_spool_bookkeeping(book)?;
+        Ok((outcomes, retried))
+    }
+
+    fn apply_spool_envelope(
+        &mut self,
+        target: &str,
+        envelope: &SpoolEnvelope,
+        now_ms: i64,
+        acc: &mut Accumulated,
+        have: &mut HashSet<String>,
+        book: &mut SpoolBookkeeping,
+    ) -> Result<SpoolEnvelopeOutcome> {
+        if !self.is_device(&envelope.sender) {
+            return Ok(SpoolEnvelopeOutcome::NotMember);
+        }
+        let clean = self.spool_outbox_clean(target)?;
+        let mut burns = self.peer_burns_inner(&envelope.burned, have, acc)?;
+        let mut changed = false;
+        let mut history = true;
+        if !envelope.updates.is_empty() {
+            match self.apply_remote_inner(&envelope.updates, now_ms, acc, have) {
+                Ok(Some(c)) => changed = c,
+                Ok(None) => {
+                    // Causally incomplete: keep the envelope for a later round. The ops that
+                    // did apply are part of the document now, so record that a write is due.
+                    history = false;
+                    acc.crdt_changed = true;
+                }
+                Err(CoreError::Crdt(message) | CoreError::Invalid(message)) => {
+                    book.seen
+                        .push((envelope.envelope_id.clone(), envelope.until_secs));
+                    return Ok(SpoolEnvelopeOutcome::Rejected(message));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // Burns for items that only just arrived with these updates.
+        burns += self.peer_burns_inner(&envelope.burned, have, acc)?;
+        let content = self.import_content_inner(envelope.content.clone(), now_ms, have, acc)?;
+        let complete = history && self.spool_unknown_items(&envelope.named).is_empty();
+        if !complete {
+            return Ok(SpoolEnvelopeOutcome::Pending);
+        }
+        if clean.is_some_and(|ops| ops == self.doc.own_op_count()) {
+            book.clean_vv = Some(self.doc.version_vector());
+        }
+        for id in &envelope.burned {
+            if self.burned.contains(id) {
+                book.sent.insert((id.clone(), SENT_BURN.to_owned()));
+            }
+        }
+        for id in &content {
+            book.sent.insert((id.clone(), SENT_CONTENT.to_owned()));
+        }
+        if envelope.record_processed {
+            book.seen
+                .push((envelope.envelope_id.clone(), envelope.until_secs));
+        }
+        Ok(SpoolEnvelopeOutcome::Applied {
+            changed,
+            content: content.len(),
+            burns,
+        })
+    }
+
+    fn flush_spool_bookkeeping(&mut self, mut book: SpoolBookkeeping) -> Result<()> {
+        if let Some(vv) = book.clean_vv.take() {
+            // Only enumerate items when the recorded version is still the final one; otherwise
+            // the content `covered` set stays conservative (a later read re-sends it).
+            if vv == self.doc.version_vector() {
+                for id in self.doc.raw_item_ids() {
+                    book.sent.insert((id, SENT_ITEM.to_owned()));
+                }
+            }
+            book.meta.push((SPOOL_VV_KEY.to_owned(), vv));
+        }
+        if book.is_empty() {
+            return Ok(());
+        }
+        book.seen.sort_by(|a, b| a.0.cmp(&b.0));
+        book.seen.dedup_by(|a, b| a.0 == b.0);
+        let sent: Vec<(String, &str)> = book
+            .sent
+            .iter()
+            .map(|(id, what)| (id.clone(), what.as_str()))
+            .collect();
+        let meta: Vec<(&str, &[u8])> = book
+            .meta
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_slice()))
+            .collect();
+        self.db.spool_record(&book.seen, &sent, &meta)
     }
 
     /// Of `ids`, those this device knows nothing about: not in the document, never burned or
@@ -1151,8 +1661,25 @@ impl Engine {
         records: Vec<(String, ContentRecord)>,
         now_ms: i64,
     ) -> Result<Vec<String>> {
-        let wanted = self.live_items(now_ms, 0)?;
         let mut have = self.db.content_ids()?;
+        let mut acc = Accumulated::default();
+        let ids = self.import_content_inner(records, now_ms, &mut have, &mut acc)?;
+        if !acc.put.is_empty() {
+            self.persist_accumulated(now_ms, &acc)?;
+        }
+        Ok(ids)
+    }
+
+    /// Validates and records content in `acc` without writing. `have` is updated so repeated
+    /// records and records burned in the same batch are handled in order.
+    fn import_content_inner(
+        &mut self,
+        records: Vec<(String, ContentRecord)>,
+        now_ms: i64,
+        have: &mut HashSet<String>,
+        acc: &mut Accumulated,
+    ) -> Result<Vec<String>> {
+        let wanted = self.live_items(now_ms, 0)?;
         let mut accepted: Vec<(String, ContentRecord)> = Vec::new();
         for (id, rec) in records {
             let valid = wanted.get(&id).is_some_and(|m| {
@@ -1162,20 +1689,12 @@ impl Engine {
                 accepted.push((id, rec));
             }
         }
-        if !accepted.is_empty() {
-            self.persist(
-                now_ms,
-                true,
-                &Changes {
-                    put: &accepted,
-                    ..Changes::default()
-                },
-            )?;
-        }
-        let ids: Vec<String> = accepted.into_iter().map(|(id, _)| id).collect();
+        let ids: Vec<String> = accepted.iter().map(|(id, _)| id.clone()).collect();
         for id in &ids {
             self.fetch_misses.remove(id);
+            acc.touched.insert(id.clone());
         }
+        acc.put.extend(accepted);
         Ok(ids)
     }
 
@@ -1256,7 +1775,7 @@ impl Engine {
                 purged: &stale,
                 ..Changes::default()
             };
-            self.persist(now_ms, true, &changes)?;
+            self.persist(now_ms, false, &changes)?;
         }
         // Keep first-seen times for every item still in the document, even malformed ones, so
         // temporarily corrupting an item cannot reset its clock.
@@ -1278,10 +1797,14 @@ impl Engine {
 }
 
 fn load_doc(db: &Db) -> Result<ScripDoc> {
-    match db.load_snapshot()? {
-        Some(bytes) => ScripDoc::from_snapshot(&bytes),
-        None => Ok(ScripDoc::new()),
+    let doc = match db.load_snapshot()? {
+        Some(bytes) => ScripDoc::from_snapshot(&bytes)?,
+        None => ScripDoc::new(),
+    };
+    for update in db.load_updates()? {
+        doc.apply_updates(&update)?;
     }
+    Ok(doc)
 }
 
 fn build_content(new: NewItem) -> Result<(ItemKind, ItemContent)> {
