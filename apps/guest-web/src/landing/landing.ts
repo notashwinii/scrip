@@ -40,7 +40,7 @@ const SCRIPT: readonly Clip[] = [
   { kind: "code", text: "git push origin main" },
   { kind: "file", text: "boarding-pass.pdf", meta: "PDF · 412 KB" },
   { kind: "text", text: "Call the dentist before 5" },
-  { kind: "code", text: "ssh ash@192.168.1.20" },
+  { kind: "code", text: "ssh pi@raspberrypi.local" },
   { kind: "file", text: "IMG_2041.HEIC", meta: "Image · 3.1 MB" },
 ];
 
