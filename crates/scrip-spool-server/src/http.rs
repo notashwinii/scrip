@@ -61,6 +61,8 @@ pub const MAX_DOWNLOADS_PER_MAILBOX: usize = 4;
 /// After [`UPLOAD_GRACE`], an upload must have delivered at least this many bytes per second
 /// elapsed, checked continuously, so trickling bytes cannot hold an upload slot.
 pub const MIN_UPLOAD_BYTES_PER_SEC: u64 = 128 * 1024;
+/// Production grace period before the minimum rate applies ([`AppState::upload_grace`] carries
+/// the value a running server actually uses, so tests can shorten it).
 pub const UPLOAD_GRACE: Duration = Duration::from_secs(15);
 /// How often the progress rule is re-checked while waiting for the next chunk.
 const PROGRESS_TICK: Duration = Duration::from_millis(500);
@@ -70,9 +72,9 @@ const DOWNLOAD_CHUNK: usize = 64 * 1024;
 const MAX_PRESSURE_BITS: u32 = 8;
 
 /// The fewest body bytes that must have arrived `elapsed` into an upload of `declared` bytes.
-pub fn required_progress(elapsed: Duration, declared: usize) -> usize {
+pub fn required_progress(elapsed: Duration, declared: usize, grace: Duration) -> usize {
     let paid = elapsed
-        .saturating_sub(UPLOAD_GRACE)
+        .saturating_sub(grace)
         .as_secs()
         .saturating_mul(MIN_UPLOAD_BYTES_PER_SEC);
     usize::try_from(paid).unwrap_or(usize::MAX).min(declared)
@@ -85,9 +87,8 @@ pub fn download_deadline(size: u64) -> Duration {
 }
 
 /// Time allowed to receive a body of `len` bytes at the minimum rate.
-pub fn upload_deadline(len: usize) -> Duration {
-    UPLOAD_GRACE
-        + Duration::from_secs(u64::try_from(len).unwrap_or(u64::MAX) / MIN_UPLOAD_BYTES_PER_SEC)
+pub fn upload_deadline(len: usize, grace: Duration) -> Duration {
+    grace + Duration::from_secs(u64::try_from(len).unwrap_or(u64::MAX) / MIN_UPLOAD_BYTES_PER_SEC)
 }
 
 /// First-contact proof of work: the configured base, plus one bit per 1/16 of capacity used
@@ -166,6 +167,9 @@ pub struct AppState {
     /// are bounded by the reverse proxy's send timeout, not here.
     pub download_slots: Arc<Semaphore>,
     pub downloads_per_mailbox: UploadTracker,
+    /// Grace period before an upload must keep up [`MIN_UPLOAD_BYTES_PER_SEC`]; production uses
+    /// [`UPLOAD_GRACE`], tests a shorter one.
+    pub upload_grace: Duration,
 }
 
 #[derive(Debug)]
@@ -425,12 +429,12 @@ fn authorize(
 }
 
 /// Reads exactly `declared` body bytes, enforcing the minimum-progress rule throughout.
-async fn read_body(body: Body, declared: usize) -> Result<Vec<u8>, ApiError> {
+async fn read_body(body: Body, declared: usize, grace: Duration) -> Result<Vec<u8>, ApiError> {
     let start = Instant::now();
     let mut stream = body.into_data_stream();
     let mut out = Vec::with_capacity(declared.min(1024 * 1024));
     loop {
-        if out.len() < required_progress(start.elapsed(), declared) {
+        if out.len() < required_progress(start.elapsed(), declared, grace) {
             return Err(ApiError::Timeout);
         }
         match tokio::time::timeout(PROGRESS_TICK, stream.next()).await {
@@ -509,7 +513,7 @@ async fn put(
         .clone()
         .try_acquire_owned()
         .map_err(|_| ApiError::Busy)?;
-    let bytes = read_body(body, declared).await?;
+    let bytes = read_body(body, declared, state.upload_grace).await?;
     let (bytes, actual) = tokio::task::spawn_blocking(move || {
         let hash = *blake3::hash(&bytes).as_bytes();
         (bytes, hash)
@@ -645,12 +649,47 @@ mod tests {
 
     #[test]
     fn deadline_scales_with_declared_length() {
-        assert_eq!(upload_deadline(0), UPLOAD_GRACE);
+        assert_eq!(upload_deadline(0, UPLOAD_GRACE), UPLOAD_GRACE);
         assert_eq!(
-            upload_deadline(128 * 1024 * 10),
+            upload_deadline(128 * 1024 * 10, UPLOAD_GRACE),
             UPLOAD_GRACE + Duration::from_secs(10)
         );
-        assert!(upload_deadline(max_sealed_len()) < BODY_DEADLINE);
+        assert!(upload_deadline(max_sealed_len(), UPLOAD_GRACE) < BODY_DEADLINE);
+        // A shorter grace (as tests use) shortens the deadline by exactly as much.
+        let short = Duration::from_millis(300);
+        assert_eq!(upload_deadline(0, short), short);
+        assert_eq!(
+            upload_deadline(128 * 1024 * 10, UPLOAD_GRACE)
+                - upload_deadline(128 * 1024 * 10, short),
+            UPLOAD_GRACE - short
+        );
+    }
+
+    #[test]
+    fn required_progress_starts_after_the_grace() {
+        let short = Duration::from_millis(300);
+        assert_eq!(
+            required_progress(Duration::from_millis(100), 1 << 20, short),
+            0
+        );
+        assert_eq!(
+            required_progress(Duration::from_millis(1_299), 1 << 20, short),
+            0
+        );
+        assert_eq!(
+            required_progress(Duration::from_millis(1_300), 1 << 20, short),
+            128 * 1024
+        );
+        assert_eq!(
+            required_progress(Duration::from_secs(60), 1024, short),
+            1024
+        );
+        // Production behaviour is unchanged: nothing is due during the whole 15 s grace.
+        assert_eq!(required_progress(UPLOAD_GRACE, 1 << 20, UPLOAD_GRACE), 0);
+        assert_eq!(
+            required_progress(UPLOAD_GRACE + Duration::from_secs(1), 1 << 20, UPLOAD_GRACE),
+            128 * 1024
+        );
     }
 
     #[test]

@@ -92,7 +92,7 @@ struct SpoolServer {
 fn spool_server() -> Result<SpoolServer, Box<dyn std::error::Error>> {
     use std::sync::Arc;
 
-    use scrip_spool_server::http::UploadTracker;
+    use scrip_spool_server::http::{UPLOAD_GRACE, UploadTracker};
     use scrip_spool_server::{AppState, Store, StoreLimits, router, system_clock};
 
     let dir = tempfile::tempdir()?;
@@ -119,6 +119,7 @@ fn spool_server() -> Result<SpoolServer, Box<dyn std::error::Error>> {
             uploads_per_mailbox: UploadTracker::default(),
             download_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             downloads_per_mailbox: UploadTracker::default(),
+            upload_grace: UPLOAD_GRACE,
         });
         tokio::spawn(async move { axum::serve(listener, app).await });
         Ok::<_, Box<dyn std::error::Error>>(url)

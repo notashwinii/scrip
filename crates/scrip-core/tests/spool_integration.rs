@@ -13,7 +13,7 @@ use scrip_core::{CoreError, Engine, Item, ItemStatus, NewItem, Result, now_ms};
 use scrip_proto::envelope::seal;
 use scrip_proto::frames::ContentWire;
 use scrip_proto::spool_payload::{SpoolBody, sign_payload};
-use scrip_spool_server::http::UploadTracker;
+use scrip_spool_server::http::{UPLOAD_GRACE, UploadTracker};
 use scrip_spool_server::{AppState, Store, StoreLimits, router, system_clock};
 use tokio::sync::Semaphore;
 
@@ -33,6 +33,7 @@ fn spool_app(store: Arc<Store>, audience: &str) -> axum::Router {
         uploads_per_mailbox: UploadTracker::default(),
         download_slots: Arc::new(Semaphore::new(8)),
         downloads_per_mailbox: UploadTracker::default(),
+        upload_grace: UPLOAD_GRACE,
     })
 }
 
@@ -148,6 +149,7 @@ async fn start(dir: &Path, name: &str) -> Result<Peer> {
         device_name: name.to_owned(),
         offline: true,
         approve_joiner: approve_all(),
+        pair_retry_backoff: Duration::from_millis(1),
         bind: "127.0.0.1:0".parse().map_err(err)?,
     };
     let blobs = BlobStore::open_with(&dir.join("blobs"), Duration::from_millis(200)).await?;
@@ -790,18 +792,14 @@ async fn pending_envelopes_do_not_starve_newer_ones() -> Result<()> {
             }],
             ..SpoolBody::default()
         };
+        // The real envelope must be strictly the newest, and the drain orders by expiry (whole
+        // seconds, from the signed upload time) then by id. Asking for the shortest lifetime the
+        // spool allows keeps these strictly older without waiting for the clock to tick over.
         spool
-            .put_envelope(&keys, Bytes::from(envelope(&signer, &keys, &body)?))
+            .put_envelope_with_ttl(&keys, Bytes::from(envelope(&signer, &keys, &body)?), 60)
             .await?;
     }
     assert_eq!(spool.pow_solves(), 1, "proof of work is solved once");
-    // The real one must be strictly the newest. The spool lists expiry in whole seconds, from
-    // the signed upload time, and the drain breaks ties by id (a hash), so an upload in the
-    // same second as the last stuck one could be ordered among them. Start the next second.
-    let last = u64::try_from(now_ms() / 1000).map_err(err)?;
-    while u64::try_from(now_ms() / 1000).map_err(err)? <= last {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
     let item = add(
         &a,
         NewItem::Text {

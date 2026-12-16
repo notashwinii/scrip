@@ -15,7 +15,7 @@ use scrip_core::{CoreError, ItemKind, Result, now_ms};
 use scrip_proto::envelope::seal;
 use scrip_proto::guest::{CardBody, GuestCard, GuestLink};
 use scrip_proto::{EnvelopeKey, GuestRoomKey};
-use scrip_spool_server::http::UploadTracker;
+use scrip_spool_server::http::{UPLOAD_GRACE, UploadTracker};
 use scrip_spool_server::{AppState, Store, StoreLimits, router, system_clock};
 use tokio::sync::Semaphore;
 
@@ -48,6 +48,7 @@ async fn spool_server(dir: &Path) -> Result<String> {
         uploads_per_mailbox: UploadTracker::default(),
         download_slots: Arc::new(Semaphore::new(8)),
         downloads_per_mailbox: UploadTracker::default(),
+        upload_grace: UPLOAD_GRACE,
     });
     let url = format!("http://{}", listener.local_addr()?);
     tokio::spawn(async move { axum::serve(listener, app).await });

@@ -12,7 +12,7 @@ use scrip_proto::spool_auth::{
 };
 use scrip_proto::{MeshSecret, pow};
 use scrip_spool_server::http::{
-    HEADER_BODY_HASH, HEADER_POW, HEADER_TTL, MAX_TTL_SECS, UploadTracker,
+    HEADER_BODY_HASH, HEADER_POW, HEADER_TTL, MAX_TTL_SECS, UPLOAD_GRACE, UploadTracker,
 };
 use scrip_spool_server::{AppState, CorsOrigins, Store, StoreLimits, router_with_cors};
 use serde_json::Value;
@@ -50,7 +50,7 @@ impl Harness {
         limits: StoreLimits,
         now: Arc<AtomicU64>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with_cors(dir, limits, now, &CorsOrigins::Disabled).await
+        Self::start_with_cors(dir, limits, now, &CorsOrigins::Disabled, UPLOAD_GRACE).await
     }
 
     async fn start_with_cors(
@@ -58,6 +58,7 @@ impl Harness {
         limits: StoreLimits,
         now: Arc<AtomicU64>,
         cors: &CorsOrigins,
+        upload_grace: std::time::Duration,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         install_crypto_provider();
         let clock_now = now.clone();
@@ -72,6 +73,7 @@ impl Harness {
                 uploads_per_mailbox: UploadTracker::default(),
                 download_slots: Arc::new(Semaphore::new(8)),
                 downloads_per_mailbox: UploadTracker::default(),
+                upload_grace,
             },
             cors,
         );
@@ -190,8 +192,24 @@ fn sealed(mesh: &MeshSecret, msg: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::
 async fn harness(
     limits: StoreLimits,
 ) -> Result<(Harness, tempfile::TempDir), Box<dyn std::error::Error>> {
+    harness_with_grace(limits, UPLOAD_GRACE).await
+}
+
+/// The same harness with a short upload grace, for the trickle test: the production 15 s grace
+/// would make it wait a quarter of a minute for an answer the rule gives within a second or two.
+async fn harness_with_grace(
+    limits: StoreLimits,
+    grace: std::time::Duration,
+) -> Result<(Harness, tempfile::TempDir), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let h = Harness::start(dir.path(), limits, Arc::new(AtomicU64::new(START))).await?;
+    let h = Harness::start_with_cors(
+        dir.path(),
+        limits,
+        Arc::new(AtomicU64::new(START)),
+        &CorsOrigins::Disabled,
+        grace,
+    )
+    .await?;
     Ok((h, dir))
 }
 
@@ -673,7 +691,10 @@ async fn replayed_short_ttl_put_cannot_extend_its_life() -> TestResult {
 async fn trickled_upload_is_cut_off_after_the_grace_period() -> TestResult {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let (h, _dir) = harness(LIMITS).await?;
+    // The production grace is 15 s; a short one exercises the same rule in about a second. The
+    // rule is checked once per PROGRESS_TICK and counts whole seconds past the grace, so the cut
+    // lands on the third tick (1.5 s).
+    let (h, _dir) = harness_with_grace(LIMITS, std::time::Duration::from_millis(300)).await?;
     let mesh = MeshSecret::generate()?;
     let body = sealed(&mesh, b"slow")?;
     let scope = put_scope(&body);
@@ -697,12 +718,12 @@ async fn trickled_upload_is_cut_off_after_the_grace_period() -> TestResult {
     let started = std::time::Instant::now();
     let mut response = String::new();
     tokio::time::timeout(
-        std::time::Duration::from_secs(25),
+        std::time::Duration::from_secs(8),
         sock.read_to_string(&mut response),
     )
     .await??;
     assert!(response.starts_with("HTTP/1.1 408"), "{response}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
     Ok(())
 }
 
@@ -728,8 +749,14 @@ async fn cors_harness(
     cors: CorsOrigins,
 ) -> Result<(Harness, tempfile::TempDir), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let h = Harness::start_with_cors(dir.path(), LIMITS, Arc::new(AtomicU64::new(START)), &cors)
-        .await?;
+    let h = Harness::start_with_cors(
+        dir.path(),
+        LIMITS,
+        Arc::new(AtomicU64::new(START)),
+        &cors,
+        UPLOAD_GRACE,
+    )
+    .await?;
     Ok((h, dir))
 }
 

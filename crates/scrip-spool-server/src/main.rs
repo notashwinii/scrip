@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use scrip_proto::pow::{MAX_CLIENT_DIFFICULTY, NEW_MAILBOX_DIFFICULTY};
-use scrip_spool_server::http::UploadTracker;
+use scrip_spool_server::http::{UPLOAD_GRACE, UploadTracker};
 use scrip_spool_server::{
     AppState, CorsOrigins, Store, StoreLimits, router_with_cors, run_sweeper, system_clock,
 };
@@ -99,6 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             uploads_per_mailbox: UploadTracker::default(),
             download_slots: Arc::new(Semaphore::new(download_slots)),
             downloads_per_mailbox: UploadTracker::default(),
+            upload_grace: UPLOAD_GRACE,
         },
         &cors,
     );
