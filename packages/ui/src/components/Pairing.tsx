@@ -18,6 +18,11 @@ export interface PairingDialogProps {
   readonly api: ScripApi;
   /** Whether this device already belongs to a mesh (it can then only invite). */
   readonly paired: boolean;
+  /**
+   * An invite opened from a `scrip://pair/...` link. It pre-fills the join form; the person
+   * still presses Join and confirms the six-digit code.
+   */
+  readonly initialTicket?: string | undefined;
   readonly onClose: () => void;
   /** Called after a device joined or this device joined a mesh. */
   readonly onPaired: () => void;
@@ -28,12 +33,25 @@ export interface PairingDialogProps {
  * Adding a device. The inviting device shows an invite (text and QR); the joining device pastes
  * it. Both then show a six-digit code, and the person confirms on each that the codes match.
  */
-export function PairingDialog({ api, paired, onClose, onPaired, onCopy }: PairingDialogProps) {
+export function PairingDialog({
+  api,
+  paired,
+  initialTicket,
+  onClose,
+  onPaired,
+  onCopy,
+}: PairingDialogProps) {
   // An already-paired device cannot join, so the invite starts straight away.
-  const [step, setStep] = useState<Step>(() =>
-    paired ? { at: "inviting", ticket: null } : { at: "choose" },
-  );
-  const [ticketInput, setTicketInput] = useState("");
+  const [step, setStep] = useState<Step>(() => {
+    if (paired) {
+      return { at: "inviting", ticket: null };
+    }
+    if (initialTicket !== undefined && initialTicket.trim() !== "") {
+      return { at: "join-form", error: null };
+    }
+    return { at: "choose" };
+  });
+  const [ticketInput, setTicketInput] = useState(initialTicket?.trim() ?? "");
   const [showCode, setShowCode] = useState(false);
   const [expiresAtMs, setExpiresAtMs] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(Date.now);

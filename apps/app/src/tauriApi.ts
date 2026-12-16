@@ -9,6 +9,7 @@ import type {
 } from "@scrip/ui";
 import { toApiError } from "@scrip/ui";
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 /** What the native side sends while pairing (`PairingEvent` in src-tauri/src/view.rs). */
 export type PairingEvent =
@@ -60,14 +61,52 @@ function pairingChannel(session: string, handlers: PairingHandlers): Channel<Pai
   return events;
 }
 
-/** Whether the window is the Android app, where the service runs inside the app. */
-export function isAndroid(userAgent: string): boolean {
-  return /\bAndroid\b/.test(userAgent);
+/** Event the native side emits when a `scrip://pair/...` link opens (see `deeplink.rs`). */
+export const INVITE_EVENT = "scrip://invite";
+
+/** Whether the window runs on a phone, where the service runs inside the app. */
+export function isMobile(userAgent: string): boolean {
+  return /\b(Android|iPhone|iPad|iPod)\b/.test(userAgent);
+}
+
+/** The invite a cold-start deep link left for the window, if any. */
+export async function takeInvite(): Promise<string | null> {
+  const ticket = await invoke<string | null>("take_invite");
+  return typeof ticket === "string" && ticket.length > 0 ? ticket : null;
+}
+
+/**
+ * Follows `scrip://pair/...` links: registers first, then takes the invite a cold start kept,
+ * so a link that opened the app arrives exactly once. Every link that opens while the window
+ * runs is handed over too, and the native copy is drained at each one: otherwise the invite
+ * would be shown again the next time the app opens.
+ *
+ * A link only fills the join form; the person still presses Join and confirms the code.
+ * Returns the function that stops following; failures to listen (outside the app) leave links
+ * unhandled rather than breaking the window.
+ */
+export async function watchInvites(onInvite: (ticket: string) => void): Promise<() => void> {
+  const deliver = (ticket: string | null | undefined): void => {
+    if (typeof ticket === "string" && ticket !== "") {
+      onInvite(ticket);
+    }
+  };
+  const drain = (): void => {
+    void takeInvite().then(deliver, () => {
+      // No pending copy, or the command is not available here.
+    });
+  };
+  const stop = await listen<string>(INVITE_EVENT, (event) => {
+    drain();
+    deliver(event.payload);
+  });
+  drain();
+  return stop;
 }
 
 /**
  * The app's implementation: every call is a command handled by the app's native side, which
- * talks to `scripd` on the desktop and runs the service itself on Android (`embedded`). The
+ * talks to `scripd` on the desktop and runs the service itself on phones (`embedded`). The
  * commands are the same on both.
  */
 export function createTauriApi(options: { readonly embedded?: boolean } = {}): ScripApi {

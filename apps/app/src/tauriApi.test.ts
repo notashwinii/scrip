@@ -3,6 +3,23 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.fn();
 
+/** The window's event bus: the test plays the native side by emitting through it. */
+const bus = vi.hoisted(() => {
+  type Handler = (event: { readonly payload: unknown }) => void;
+  const listeners = new Map<string, Set<Handler>>();
+  return {
+    listeners,
+    emit(event: string, payload: unknown): void {
+      for (const handler of listeners.get(event) ?? []) {
+        handler({ payload });
+      }
+    },
+    clear(): void {
+      listeners.clear();
+    },
+  };
+});
+
 /** Stands in for Tauri's per-call channel: the test plays the native side through it. */
 class FakeChannel<T> {
   static last: FakeChannel<unknown> | null = null;
@@ -17,11 +34,27 @@ vi.mock("@tauri-apps/api/core", () => ({
   Channel: FakeChannel,
 }));
 
-const { createTauriApi, dispatchPairing, isAndroid } = await import("./tauriApi.js");
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (
+    event: string,
+    handler: (event: { readonly payload: unknown }) => void,
+  ): Promise<() => void> => {
+    const handlers = bus.listeners.get(event) ?? new Set<typeof handler>();
+    handlers.add(handler);
+    bus.listeners.set(event, handlers);
+    return () => {
+      handlers.delete(handler);
+    };
+  },
+}));
+
+const { INVITE_EVENT, createTauriApi, dispatchPairing, isMobile, takeInvite, watchInvites } =
+  await import("./tauriApi.js");
 
 describe("createTauriApi", () => {
   beforeEach(() => {
     invoke.mockReset();
+    bus.clear();
   });
 
   it("maps each call to its command and arguments", async () => {
@@ -55,13 +88,73 @@ describe("createTauriApi", () => {
     expect(createTauriApi().embedded).toBe(false);
     expect(createTauriApi({ embedded: true }).embedded).toBe(true);
     expect(
-      isAndroid(
+      isMobile(
         "Mozilla/5.0 (Linux; Android 15; Pixel 8 Build/AP3A; wv) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36",
       ),
     ).toBe(true);
     expect(
-      isAndroid("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko)"),
+      isMobile(
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+      ),
+    ).toBe(true);
+    expect(
+      isMobile("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko)"),
     ).toBe(false);
+    expect(INVITE_EVENT).toBe("scrip://invite");
+  });
+
+  it("takes the invite a link left for the window", async () => {
+    invoke.mockResolvedValueOnce("scrip://pair/from-a-link");
+    await expect(takeInvite()).resolves.toBe("scrip://pair/from-a-link");
+    expect(invoke).toHaveBeenLastCalledWith("take_invite", undefined);
+    invoke.mockResolvedValueOnce(null);
+    await expect(takeInvite()).resolves.toBeNull();
+    invoke.mockResolvedValueOnce("");
+    await expect(takeInvite()).resolves.toBeNull();
+  });
+
+  it("hands over the invite that opened a cold start", async () => {
+    invoke.mockResolvedValue("scrip://pair/cold-start");
+    const seen: string[] = [];
+    const stop = await watchInvites((ticket) => {
+      seen.push(ticket);
+    });
+    expect(bus.listeners.has(INVITE_EVENT)).toBe(true);
+    await vi.waitFor(() => {
+      expect(seen).toEqual(["scrip://pair/cold-start"]);
+    });
+    stop();
+    expect(bus.listeners.get(INVITE_EVENT)?.size).toBe(0);
+  });
+
+  it("follows links that open while running and drains the copy kept for next time", async () => {
+    invoke.mockResolvedValue(null);
+    const seen: string[] = [];
+    const stop = await watchInvites((ticket) => {
+      seen.push(ticket);
+    });
+    const before = invoke.mock.calls.length;
+
+    bus.emit(INVITE_EVENT, "scrip://pair/one");
+    await vi.waitFor(() => {
+      expect(seen).toEqual(["scrip://pair/one"]);
+    });
+    // The native side kept a copy for a cold start; it is taken now, so opening the app again
+    // does not show the same invite.
+    expect(invoke.mock.calls.length).toBeGreaterThan(before);
+    expect(invoke).toHaveBeenLastCalledWith("take_invite", undefined);
+
+    // Anything that is not a ticket is ignored.
+    bus.emit(INVITE_EVENT, 42);
+    bus.emit(INVITE_EVENT, "");
+    bus.emit(INVITE_EVENT, null);
+    await Promise.resolve();
+    expect(seen).toEqual(["scrip://pair/one"]);
+
+    stop();
+    bus.emit(INVITE_EVENT, "scrip://pair/two");
+    await Promise.resolve();
+    expect(seen).toEqual(["scrip://pair/one"]);
   });
 
   it("turns native errors into ApiErrors with their kind", async () => {

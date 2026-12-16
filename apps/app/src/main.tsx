@@ -1,8 +1,8 @@
 import "@scrip/ui/styles.css";
 import { ErrorBoundary, type ScripApi, ScripApp, createMockApi } from "@scrip/ui";
-import { StrictMode } from "react";
+import { StrictMode, useCallback, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { createTauriApi, isAndroid } from "./tauriApi.js";
+import { createTauriApi, isMobile, watchInvites } from "./tauriApi.js";
 
 /**
  * Inside the app window the native side answers; in a plain browser during development (or
@@ -19,7 +19,43 @@ function chooseApi(): ScripApi | null {
       latencyMs: 120,
     });
   }
-  return native ? createTauriApi({ embedded: isAndroid(navigator.userAgent) }) : null;
+  return native ? createTauriApi({ embedded: isMobile(navigator.userAgent) }) : null;
+}
+
+/**
+ * On a phone, opens the join form when a `scrip://pair/...` link arrives. The link only fills
+ * the form: the person still presses Join and confirms the six-digit code before anything joins.
+ */
+function DeepLinkApp({ api }: { readonly api: ScripApi }) {
+  const [invite, setInvite] = useState<string | null>(null);
+  const consumed = useCallback(() => setInvite(null), []);
+
+  useEffect(() => {
+    let alive = true;
+    let stop: (() => void) | undefined;
+    void watchInvites((ticket) => {
+      if (alive) {
+        setInvite(ticket);
+      }
+    }).then(
+      (unlisten) => {
+        if (alive) {
+          stop = unlisten;
+        } else {
+          unlisten();
+        }
+      },
+      () => {
+        // Events are unavailable outside the app; the window simply never gets a link.
+      },
+    );
+    return () => {
+      alive = false;
+      stop?.();
+    };
+  }, []);
+
+  return <ScripApp api={api} inviteFromLink={invite} onInviteConsumed={consumed} />;
 }
 
 const root = document.getElementById("root");
@@ -31,7 +67,7 @@ if (root !== null) {
         <p className="p-6">Open Scrip from its app window; this page needs the app around it.</p>
       ) : (
         <ErrorBoundary>
-          <ScripApp api={api} />
+          {api.embedded === true ? <DeepLinkApp api={api} /> : <ScripApp api={api} />}
         </ErrorBoundary>
       )}
     </StrictMode>,

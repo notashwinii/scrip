@@ -18,6 +18,13 @@ export interface ScripAppProps {
    */
   readonly pollMs?: number;
   readonly now?: () => number;
+  /**
+   * An invite a `scrip://pair/...` deep link opened. It only pre-fills the join form; the person
+   * still presses Join and confirms the six-digit code.
+   */
+  readonly inviteFromLink?: string | null;
+  /** Called once the invite above has been handed to the pairing dialog. */
+  readonly onInviteConsumed?: () => void;
 }
 
 type Connection =
@@ -26,7 +33,13 @@ type Connection =
   | { readonly state: "up" };
 
 /** The whole single-screen app, running against any {@link ScripApi}. */
-export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) {
+export function ScripApp({
+  api,
+  pollMs = 2000,
+  now = Date.now,
+  inviteFromLink = null,
+  onInviteConsumed,
+}: ScripAppProps) {
   const [connection, setConnection] = useState<Connection>({ state: "connecting" });
   const [status, setStatus] = useState<Status | null>(null);
   const [devices, setDevices] = useState<readonly Device[] | null>(null);
@@ -35,11 +48,23 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
   const [query, setQuery] = useState("");
   const [pad, setPad] = useState<string | null>(null);
   const [dialog, setDialog] = useState<"pair" | "settings" | null>(null);
+  const [linkInvite, setLinkInvite] = useState<string | null>(null);
   const [burning, setBurning] = useState<Item | null>(null);
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [syncing, setSyncing] = useState(false);
   const [nowMs, setNowMs] = useState(now);
   const { notices, push } = useNotices();
+
+  // A deep link only opens the join form; nothing runs until the person presses Join and the
+  // six-digit code is confirmed (in a system dialog on phones).
+  useEffect(() => {
+    if (inviteFromLink === null || inviteFromLink.trim() === "") {
+      return;
+    }
+    setLinkInvite(inviteFromLink);
+    setDialog("pair");
+    onInviteConsumed?.();
+  }, [inviteFromLink, onInviteConsumed]);
 
   const query$ = useRef(query);
   const feedSeq = useRef(0);
@@ -362,9 +387,14 @@ export function ScripApp({ api, pollMs = 2000, now = Date.now }: ScripAppProps) 
 
       {dialog === "pair" && status !== null && (
         <PairingDialog
+          key={linkInvite ?? "pair"}
           api={api}
           paired={status.paired}
-          onClose={() => setDialog(null)}
+          initialTicket={linkInvite ?? undefined}
+          onClose={() => {
+            setDialog(null);
+            setLinkInvite(null);
+          }}
           onPaired={() => void refresh()}
           onCopy={(text, what) => void copy(text, what)}
         />

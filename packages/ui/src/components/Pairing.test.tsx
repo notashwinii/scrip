@@ -151,6 +151,37 @@ describe("PairingDialog", () => {
     expect(props.onPaired).toHaveBeenCalled();
   });
 
+  it("opens a link's invite in the form and still waits for the code", async () => {
+    const user = userEvent.setup();
+    const m = manualApi();
+    render(
+      <PairingDialog
+        api={m.api}
+        paired={false}
+        initialTicket="scrip://pair/from-a-link"
+        onClose={vi.fn()}
+        onPaired={vi.fn()}
+        onCopy={vi.fn()}
+      />,
+    );
+    const field = screen.getByLabelText("Invite from the other device");
+    expect(field).toHaveValue("scrip://pair/from-a-link");
+    // Nothing joined just because the link opened.
+    expect(m.api.join).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Join" }));
+    expect(m.api.join).toHaveBeenCalledWith(
+      "scrip://pair/from-a-link",
+      expect.stringMatching(/^[0-9a-f]{32}$/),
+      expect.anything(),
+    );
+    // The system dialog answers on the phone; the window never approves for the person.
+    m.handlers().onConfirm({ peerId: "cd", peerName: "", code: "615-027", native: true });
+    expect(await screen.findByText("615-027")).toBeInTheDocument();
+    expect(screen.getByText(/answer in the system dialog/i)).toBeInTheDocument();
+    expect(m.api.answerPairing).not.toHaveBeenCalled();
+  });
+
   it("shows why a join failed and lets the person try again", async () => {
     const user = userEvent.setup();
     const m = manualApi();
