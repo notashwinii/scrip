@@ -7,13 +7,18 @@ on:
   push:
     branches: [main]
   pull_request:
+    # Only code the APK actually contains: the spool server is not part of it, so its changes do
+    # not rebuild the app.
     paths:
-      - apps/app/src-tauri/**
+      - apps/app/**
+      - apps/cli/**
       - packages/ui/**
-      - crates/**
+      - crates/scrip-core/**
+      - crates/scrip-proto/**
       - .github/workflows/android.yml
       - Cargo.toml
       - Cargo.lock
+      - pnpm-lock.yaml
   workflow_dispatch:
 
 permissions:

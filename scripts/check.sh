@@ -11,7 +11,9 @@ echo "==> [2/7] Rust static analysis (cargo clippy -D warnings)"
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
 echo "==> [3/7] Rust unit, integration & doc tests"
-cargo test --locked --workspace --all-targets
+# `--lib --tests` covers every unit test (lib and bins) and every integration test; it only
+# leaves out example and bench targets, which nothing here uses.
+cargo test --locked --workspace --lib --tests
 cargo test --locked --workspace --doc
 
 echo "==> [4/7] Frontend formatting & lint (Biome)"

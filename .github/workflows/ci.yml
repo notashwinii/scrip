@@ -41,16 +41,25 @@ jobs:
 
   rust:
     name: Rust Lint & Tests
+    # An edited title or body only affects the hygiene rules; do not rebuild everything.
+    if: github.event.action != 'edited'
     runs-on: ubuntu-latest
     env:
-      # The desktop app's dependencies make full debug info outgrow the runner's disk.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      # Debug info comes from the workspace profiles (line tables only); incremental builds are
+      # not worth the disk in CI.
       CARGO_INCREMENTAL: "0"
     steps:
-      - name: Free runner disk space (unused preinstalled toolchains)
+      # The preinstalled Android SDK, .NET and Haskell toolchains are never used here and are the
+      # only reason the runner can run out of disk. Deleting them takes a minute or more, so do it
+      # only when the runner actually starts short of space.
+      - name: Free runner disk space if it is tight
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          avail=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
+          if (( avail < 30 )); then
+            sudo rm -rf /usr/local/lib/android &
+            sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL &
+            wait
+          fi
           df -h /
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -71,12 +80,13 @@ jobs:
       - name: Clippy (-D warnings)
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Unit & Integration Tests
-        run: cargo test --locked --workspace --all-targets
+        run: cargo test --locked --workspace --lib --tests
       - name: Doc Tests
         run: cargo test --locked --workspace --doc
 
   audit:
     name: Dependency Audit
+    if: github.event.action != 'edited'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -90,6 +100,7 @@ jobs:
 
   frontend:
     name: Frontend Lint, Typecheck & Tests
+    if: github.event.action != 'edited'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
