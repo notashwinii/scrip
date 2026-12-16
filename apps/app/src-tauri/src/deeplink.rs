@@ -132,14 +132,13 @@ fn drop_link(url: &url::Url) -> Result<Link, LinkError> {
     if !matches!(url.path(), "" | "/") {
         return Err(LinkError::Malformed);
     }
-    let mut payload = None;
-    for (key, value) in url.query_pairs() {
-        if key == "payload" {
-            payload = Some(value.into_owned());
-            break;
-        }
-    }
-    let text = payload.ok_or(LinkError::BadPayload)?;
+    let raw = raw_query_value(url.query(), "payload").ok_or(LinkError::BadPayload)?;
+    // Percent triples only: form decoding would read a `+` in the text as a space, and a
+    // dropped `1+1` or a pasted password must arrive exactly as it was written.
+    let text = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .map_err(|_| LinkError::Malformed)?
+        .into_owned();
     if text.trim().is_empty() {
         return Err(LinkError::BadPayload);
     }
@@ -147,6 +146,15 @@ fn drop_link(url: &url::Url) -> Result<Link, LinkError> {
         return Err(LinkError::TooMuchText);
     }
     Ok(Link::Drop { text })
+}
+
+/// The still-encoded value of `key` in a query string (its first occurrence), so only the
+/// value is decoded and a literal `+` survives it.
+fn raw_query_value<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    query?.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then_some(value)
+    })
 }
 
 fn import_link(url: &url::Url) -> Result<Link, LinkError> {
@@ -269,6 +277,32 @@ mod tests {
         assert_eq!(parse("scrip://drop?other=1"), Err(LinkError::BadPayload));
         assert_eq!(parse("scrip://import?x=1"), Err(LinkError::Malformed));
         assert_eq!(parse("scrip://import/now"), Err(LinkError::Malformed));
+        Ok(())
+    }
+
+    #[test]
+    fn drop_text_keeps_a_plus_and_decodes_percent_triples() -> Result<(), LinkError> {
+        // An encoded plus and a literal one are both a plus: neither is a space.
+        assert_eq!(
+            parse("scrip://drop?payload=1%2B1")?,
+            Link::Drop { text: "1+1".into() }
+        );
+        assert_eq!(
+            parse("scrip://drop?payload=1+1")?,
+            Link::Drop { text: "1+1".into() }
+        );
+        // A space is still %20.
+        assert_eq!(
+            parse("scrip://drop?payload=hello%20world")?,
+            Link::Drop {
+                text: "hello world".into()
+            }
+        );
+        // A plus-only payload is text, not blank.
+        assert_eq!(
+            parse("scrip://drop?payload=%2B")?,
+            Link::Drop { text: "+".into() }
+        );
         Ok(())
     }
 

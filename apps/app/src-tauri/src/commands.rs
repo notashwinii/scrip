@@ -25,6 +25,9 @@ const EARLY_CANCELS: usize = 16;
 
 pub struct Scrip {
     backend: Backend,
+    /// The app's own data directories (its keys and database): a file under one of them is
+    /// never added, so nothing in the window's power can put them on other devices.
+    own_data_dirs: Vec<PathBuf>,
     /// The pairing in progress, if any (one at a time).
     pairing: Mutex<Option<Arc<PairingSession>>>,
     /// Sessions cancelled before their request registered them (the window may cancel while
@@ -38,10 +41,19 @@ impl Scrip {
     pub fn new(backend: Backend) -> Self {
         Self {
             backend,
+            own_data_dirs: Vec::new(),
             pairing: Mutex::new(None),
             early_cancels: Mutex::new(VecDeque::new()),
             native_confirm: None,
         }
+    }
+
+    /// Refuses files under these directories (the app's own data). On a phone the service keeps
+    /// its keys and database there, so a path pointing into them must never be read.
+    #[must_use]
+    pub fn with_own_data_dirs(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.own_data_dirs = dirs.into_iter().collect();
+        self
     }
 
     /// Confirms pairing codes with `confirm` (a system dialog) instead of the window.
@@ -107,8 +119,33 @@ impl Scrip {
     }
 
     pub async fn add_file(&self, path: &Path) -> CommandResult<ItemView> {
+        self.refuse_own_data(path)?;
         let item = self.backend.add_file(path).await?;
         Ok(ItemView::from_item(&item, true))
+    }
+
+    /// Refuses a file under one of [`Scrip::with_own_data_dirs`]'s directories. The path is
+    /// canonicalized first, so a symlink on the way cannot make the app's keys or database look
+    /// like somebody else's file.
+    fn refuse_own_data(&self, path: &Path) -> CommandResult<()> {
+        if self.own_data_dirs.is_empty() {
+            return Ok(());
+        }
+        let Ok(real) = path.canonicalize() else {
+            // Missing, unreadable or a loop: the open that follows says why.
+            return Ok(());
+        };
+        if self
+            .own_data_dirs
+            .iter()
+            .any(|dir| dir.canonicalize().is_ok_and(|dir| real.starts_with(dir)))
+        {
+            return Err(CommandError::failed(format!(
+                "{} is one of Scrip's own files and cannot be added",
+                path.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Adds a file item named `name` from an open source (e.g. a file shared from another app).
@@ -521,5 +558,50 @@ mod tests {
         assert!(!scrip.answer_pairing("s", true));
         scrip.cancel_pairing("s");
         scrip.cancel_current_pairing();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scrips_own_files_are_refused_even_through_a_symlink()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let app_data = dir.path().join("app");
+        let data = app_data.join("scrip");
+        std::fs::create_dir_all(&data)?;
+        let key = data.join("scrip.db");
+        std::fs::write(&key, b"device keys")?;
+        // Never started: a refused path must fail before anything waits for the service.
+        let (handle, _starter) = crate::backend::ServiceHandle::starting();
+        let scrip = Scrip::new(Backend::InProcess(handle)).with_own_data_dirs([app_data.clone()]);
+
+        let err = scrip
+            .add_file(&key)
+            .await
+            .err()
+            .ok_or("own file accepted")?;
+        assert!(err.message.contains("own files"), "{}", err.message);
+
+        // A link that points into the data directory is the same file.
+        let link = dir.path().join("innocent.txt");
+        std::os::unix::fs::symlink(&key, &link)?;
+        let err = scrip
+            .add_file(&link)
+            .await
+            .err()
+            .ok_or("own file accepted")?;
+        assert!(err.message.contains("own files"), "{}", err.message);
+
+        // A link pointing elsewhere is not the app's data, but it is still not a plain file.
+        let plain = dir.path().join("notes.txt");
+        std::fs::write(&plain, b"hi")?;
+        let outside = dir.path().join("link.txt");
+        std::os::unix::fs::symlink(&plain, &outside)?;
+        let err = scrip
+            .add_file(&outside)
+            .await
+            .err()
+            .ok_or("link accepted")?;
+        assert!(err.message.contains("cannot open"), "{}", err.message);
+        Ok(())
     }
 }

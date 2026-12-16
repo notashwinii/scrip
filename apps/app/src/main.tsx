@@ -31,18 +31,14 @@ function DeepLinkApp({ api }: { readonly api: ScripApi }) {
   const consumed = useCallback(() => setInvite(null), []);
 
   useEffect(() => {
-    let alive = true;
+    const stopped = new AbortController();
     let stop: (() => void) | undefined;
-    void watchInvites((ticket) => {
-      if (alive) {
-        setInvite(ticket);
-      }
-    }).then(
+    void watchInvites((ticket) => setInvite(ticket), { signal: stopped.signal }).then(
       (unlisten) => {
-        if (alive) {
-          stop = unlisten;
-        } else {
+        if (stopped.signal.aborted) {
           unlisten();
+        } else {
+          stop = unlisten;
         }
       },
       () => {
@@ -50,7 +46,9 @@ function DeepLinkApp({ api }: { readonly api: ScripApi }) {
       },
     );
     return () => {
-      alive = false;
+      // StrictMode mounts twice; the first watch must not take the cold-start invite into a
+      // callback whose window is already gone.
+      stopped.abort();
       stop?.();
     };
   }, []);

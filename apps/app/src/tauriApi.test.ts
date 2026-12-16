@@ -127,34 +127,76 @@ describe("createTauriApi", () => {
     expect(bus.listeners.get(INVITE_EVENT)?.size).toBe(0);
   });
 
-  it("follows links that open while running and drains the copy kept for next time", async () => {
+  it("hands over each warm link once and discards the copy kept for a cold start", async () => {
+    // A cold start with no copy waiting.
     invoke.mockResolvedValue(null);
     const seen: string[] = [];
     const stop = await watchInvites((ticket) => {
       seen.push(ticket);
     });
-    const before = invoke.mock.calls.length;
+    expect(invoke.mock.calls.filter((call) => call[0] === "take_invite")).toHaveLength(1);
 
+    // The native side keeps every link for a cold start, so `take_invite` now returns the
+    // same ticket the event carries. Taking it only discards it: the event alone is
+    // delivered, exactly once.
+    const pending: Array<(value: unknown) => void> = [];
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd !== "take_invite") {
+        return Promise.resolve(null);
+      }
+      return new Promise<unknown>((resolve) => {
+        pending.push(resolve);
+      });
+    });
     bus.emit(INVITE_EVENT, "scrip://pair/one");
     await vi.waitFor(() => {
       expect(seen).toEqual(["scrip://pair/one"]);
+      expect(pending).toHaveLength(1);
     });
-    // The native side kept a copy for a cold start; it is taken now, so opening the app again
-    // does not show the same invite.
-    expect(invoke.mock.calls.length).toBeGreaterThan(before);
-    expect(invoke).toHaveBeenLastCalledWith("take_invite", undefined);
+    pending[0]?.("scrip://pair/one");
+    await Promise.resolve();
+    expect(seen).toEqual(["scrip://pair/one"]);
+
+    // An older drain that resolves after a newer link adds nothing.
+    bus.emit(INVITE_EVENT, "scrip://pair/two");
+    await vi.waitFor(() => {
+      expect(seen).toEqual(["scrip://pair/one", "scrip://pair/two"]);
+      expect(pending).toHaveLength(2);
+    });
+    pending[1]?.("scrip://pair/one");
+    await Promise.resolve();
+    expect(seen).toEqual(["scrip://pair/one", "scrip://pair/two"]);
 
     // Anything that is not a ticket is ignored.
     bus.emit(INVITE_EVENT, 42);
     bus.emit(INVITE_EVENT, "");
     bus.emit(INVITE_EVENT, null);
     await Promise.resolve();
-    expect(seen).toEqual(["scrip://pair/one"]);
+    expect(seen).toEqual(["scrip://pair/one", "scrip://pair/two"]);
 
     stop();
-    bus.emit(INVITE_EVENT, "scrip://pair/two");
+    bus.emit(INVITE_EVENT, "scrip://pair/three");
     await Promise.resolve();
-    expect(seen).toEqual(["scrip://pair/one"]);
+    expect(seen).toEqual(["scrip://pair/one", "scrip://pair/two"]);
+  });
+
+  it("takes nothing when the watch is aborted before the listener is ready", async () => {
+    invoke.mockResolvedValue("scrip://pair/cold-start");
+    const seen: string[] = [];
+    const controller = new AbortController();
+    const watching = watchInvites(
+      (ticket) => {
+        seen.push(ticket);
+      },
+      { signal: controller.signal },
+    );
+    // StrictMode's simulated unmount happens while `listen` is still on its way.
+    controller.abort();
+    const stop = await watching;
+    expect(seen).toEqual([]);
+    expect(invoke).not.toHaveBeenCalled();
+    expect(bus.listeners.get(INVITE_EVENT)?.size).toBe(0);
+    stop();
   });
 
   it("turns native errors into ApiErrors with their kind", async () => {

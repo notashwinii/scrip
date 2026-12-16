@@ -5472,7 +5472,9 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "libc",
  "open",
+ "percent-encoding",
  "scrip-cli",
  "scrip-core",
  "scrip-proto",

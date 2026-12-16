@@ -7,13 +7,15 @@
 //!
 //! Every path is confirmed in a system dialog before anything is read or saved. A file the
 //! system opened in place may be security-scoped: if it cannot be read without a scope the
-//! import reports that, and the Inbox route stays available.
+//! import reports that, and the Inbox route stays available. What an import achieved, and why
+//! anything was refused, is shown in a system message: on iOS the window may be behind Files or
+//! Messages, so a log line alone would leave the person with no answer.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use tauri::{AppHandle, Manager};
-use tauri_plugin_dialog::{DialogExt, FilePath};
+use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::commands::Scrip;
@@ -112,26 +114,30 @@ pub(crate) async fn import_inbox(app: AppHandle) {
 }
 
 /// Asks once, then adds `paths`. Returns without reading anything if the person cancels.
+///
+/// Anything that was not saved is reported in a system message, so a refusal is never silent.
 async fn import_paths(app: AppHandle, paths: Vec<PathBuf>, remove_after: bool) {
     if paths.is_empty() {
         return;
     }
-    let gate = app.state::<share::PromptGate>();
-    let _guard = gate.lock().await;
-    let Some(scrip) = app.try_state::<Scrip>() else {
-        return;
-    };
-    let entries = paths
-        .iter()
-        .filter_map(|path| share::path_entry(path))
-        .collect();
-    let actions = share::plan(entries, &app.config().identifier);
-    let ask = |question: String| {
-        crate::handlers::ask_native(&app, "Add to Scrip?", question, "Add", "Cancel")
-    };
-    let Some(report) =
+    // The gate only covers asking and saving; the result is shown after it is released.
+    let report = {
+        let gate = app.state::<share::PromptGate>();
+        let _guard = gate.lock().await;
+        let Some(scrip) = app.try_state::<Scrip>() else {
+            return;
+        };
+        let entries = paths
+            .iter()
+            .filter_map(|path| share::path_entry(path))
+            .collect();
+        let actions = share::plan(entries, &app.config().identifier);
+        let ask = |question: String| {
+            crate::handlers::ask_native(&app, "Add to Scrip?", question, "Add", "Cancel")
+        };
         share::confirm_and_route(&scrip, actions, Arc::new(share::NoStreams), ask).await
-    else {
+    };
+    let Some(report) = report else {
         tracing::info!("opened files were not added");
         return;
     };
@@ -142,9 +148,28 @@ async fn import_paths(app: AppHandle, paths: Vec<PathBuf>, remove_after: bool) {
             }
         }
     }
-    if let Some(text) = report.summary() {
-        tracing::info!(message = %text, "scrip");
+    match report.summary() {
+        // The README promises a refusal is reported: with anything left unsaved, say so where
+        // the person can see it.
+        Some(text) if !report.failed.is_empty() => say(&app, text).await,
+        Some(text) => tracing::info!(message = %text, "scrip"),
+        None => {}
     }
+}
+
+/// Shows what happened in a system message. iOS has no toast, and the window may be behind
+/// another app when a document is opened from Files or Messages.
+pub(crate) async fn say(app: &AppHandle, text: String) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message(text)
+        .title("Scrip")
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::Ok)
+        .show(move |_ok| {
+            let _ = tx.send(());
+        });
+    let _ = rx.await;
 }
 
 /// A path from the system picker or save dialog.

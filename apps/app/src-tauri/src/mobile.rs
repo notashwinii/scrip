@@ -53,7 +53,10 @@ pub fn run() -> tauri::Result<()> {
             move |app| {
                 let data = app.path().app_data_dir()?;
                 let (service, starter) = ServiceHandle::starting();
+                // The service keeps its keys and database in `data`, so no path into it can be
+                // added as a file, whatever the window asks for.
                 let scrip = Scrip::new(Backend::InProcess(service))
+                    .with_own_data_dirs([data.clone()])
                     .with_native_confirm(native_confirm(app.handle().clone()));
                 app.manage(scrip);
                 app.manage(PromptGate::default());
@@ -189,14 +192,11 @@ async fn drop_text(app: AppHandle, text: String) {
     }
 }
 
-/// Says what happened where the platform has a quick way to (a toast on Android; iOS relies on
-/// the confirmation dialog and the feed).
+/// Says what happened where the platform has a quick way to (a toast on Android; a system
+/// message on iOS, which has neither a toast nor a place the window can be seen from).
 async fn say(app: &AppHandle, text: String) {
     #[cfg(target_os = "android")]
     crate::android::toast(app, text).await;
     #[cfg(target_os = "ios")]
-    {
-        let _ = app;
-        tracing::info!(message = %text, "scrip");
-    }
+    crate::ios::say(app, text).await;
 }

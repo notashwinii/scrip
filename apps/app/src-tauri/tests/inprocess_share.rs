@@ -51,7 +51,10 @@ async fn phone(
     name: &str,
 ) -> Result<(Arc<Scrip>, Arc<Service>), Box<dyn std::error::Error>> {
     let (handle, starter) = ServiceHandle::starting();
-    let scrip = Arc::new(Scrip::new(Backend::InProcess(handle.clone())));
+    // As the shell does: the app's own data directory is never a source of files.
+    let scrip = Arc::new(
+        Scrip::new(Backend::InProcess(handle.clone())).with_own_data_dirs([app_data.to_owned()]),
+    );
     // A request made while the service is starting waits for it.
     let early = tokio::spawn({
         let scrip = scrip.clone();
@@ -347,6 +350,48 @@ async fn an_opened_document_and_a_drop_link_become_items() -> TestResult {
         feed.iter()
             .any(|i| i.text.as_deref() == Some("a clip from the Shortcut"))
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_apps_own_data_is_never_added_as_a_file() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let app_data = dir.path().join("app");
+    let (scrip, _service) = phone(&app_data, "iPhone").await?;
+    let data = app_data.join(inprocess::DATA_SUBDIR);
+    let secret = data.join("keys.txt");
+    std::fs::write(&secret, b"the keys stay on this phone")?;
+
+    // A path into the app's own data is refused, and so is a link that reaches it.
+    let err = scrip
+        .add_file(&secret)
+        .await
+        .err()
+        .ok_or("own file accepted")?;
+    assert!(err.message.contains("own files"), "{}", err.message);
+    let link = dir.path().join("notes.txt");
+    std::os::unix::fs::symlink(&secret, &link)?;
+    let err = scrip
+        .add_file(&link)
+        .await
+        .err()
+        .ok_or("own file accepted")?;
+    assert!(err.message.contains("own files"), "{}", err.message);
+
+    // A link to somebody else's file is not read either (no symlink is followed), while a
+    // plain file outside the data directory still goes in.
+    let plain = dir.path().join("real.txt");
+    std::fs::write(&plain, b"hello")?;
+    let outside = dir.path().join("outside.txt");
+    std::os::unix::fs::symlink(&plain, &outside)?;
+    assert!(scrip.add_file(&outside).await.is_err());
+    let added = scrip.add_file(&plain).await?;
+    assert_eq!(
+        added.file.as_ref().map(|f| f.name.as_str()),
+        Some("real.txt")
+    );
+    assert!(scrip.feed(None, None).await?.len() == 1);
     Ok(())
 }
 

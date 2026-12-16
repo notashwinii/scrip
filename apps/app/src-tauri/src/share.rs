@@ -290,11 +290,13 @@ fn plan_one(entry: SharedEntry, own_package: &str) -> Option<ShareAction> {
 
 /// A [`SharedEntry::Path`] for a regular file, with its name and size. Directories, symlinks
 /// and unreadable paths are ignored, so an opened document is either a plain file or nothing.
+///
+/// The file is opened exactly as it will be read ([`crate::backend::open_regular_file`]: no
+/// symlink followed, metadata from the open handle), so a path swapped for a symlink after it
+/// was listed is refused at the open rather than read.
 pub fn path_entry(path: &std::path::Path) -> Option<SharedEntry> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    if !metadata.file_type().is_file() {
-        return None;
-    }
+    let file = crate::backend::open_regular_file(path).ok()?;
+    let size = file.metadata().ok()?.len();
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -302,7 +304,7 @@ pub fn path_entry(path: &std::path::Path) -> Option<SharedEntry> {
     Some(SharedEntry::Path {
         path: path.to_string_lossy().into_owned(),
         name,
-        size: Some(metadata.len()),
+        size: Some(size),
     })
 }
 

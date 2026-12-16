@@ -75,32 +75,51 @@ export async function takeInvite(): Promise<string | null> {
   return typeof ticket === "string" && ticket.length > 0 ? ticket : null;
 }
 
+/** Options for {@link watchInvites}. */
+export interface WatchInvitesOptions {
+  /** Stops following links as soon as it aborts, even before the listener is ready. */
+  readonly signal?: AbortSignal | undefined;
+}
+
 /**
  * Follows `scrip://pair/...` links: registers first, then takes the invite a cold start kept,
  * so a link that opened the app arrives exactly once. Every link that opens while the window
- * runs is handed over too, and the native copy is drained at each one: otherwise the invite
- * would be shown again the next time the app opens.
+ * runs is handed over once too, and the native copy is drained at each one: otherwise the
+ * invite would be shown again the next time the app opens.
  *
  * A link only fills the join form; the person still presses Join and confirms the code.
  * Returns the function that stops following; failures to listen (outside the app) leave links
  * unhandled rather than breaking the window.
  */
-export async function watchInvites(onInvite: (ticket: string) => void): Promise<() => void> {
+export async function watchInvites(
+  onInvite: (ticket: string) => void,
+  options: WatchInvitesOptions = {},
+): Promise<() => void> {
+  const signal = options.signal;
   const deliver = (ticket: string | null | undefined): void => {
     if (typeof ticket === "string" && ticket !== "") {
       onInvite(ticket);
     }
   };
-  const drain = (): void => {
-    void takeInvite().then(deliver, () => {
-      // No pending copy, or the command is not available here.
-    });
-  };
   const stop = await listen<string>(INVITE_EVENT, (event) => {
-    drain();
+    // `take_invite` returns the same ticket the event carries. Discarding it here keeps the
+    // next start clean; only the event is delivered, so one link never arrives twice and an
+    // older drain cannot resolve after a newer link.
+    void takeInvite().catch(() => {});
     deliver(event.payload);
   });
-  drain();
+  // A window that went away while `listen` was on its way takes nothing: the cold-start copy
+  // stays for the next start instead of being handed to a callback nobody reads.
+  if (signal?.aborted === true) {
+    stop();
+    return stop;
+  }
+  // The copy a cold start kept, taken once now that the window is listening.
+  const pending = await takeInvite().catch(() => null);
+  // The window may have gone away while the copy was on its way.
+  if (!signal?.aborted) {
+    deliver(pending);
+  }
   return stop;
 }
 
