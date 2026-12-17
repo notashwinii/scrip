@@ -1,0 +1,79 @@
+name: iOS
+
+# Builds the iOS app (arm64, release) on a macOS runner and uploads it as an unsigned .ipa.
+# Signing happens where the app is installed, with the installer's own Apple ID, so no
+# certificates or provisioning profiles live in this repository or its secrets.
+on:
+  push:
+    branches: [main, "ci/**"]
+    paths:
+      - apps/app/**
+      - packages/ui/**
+      - crates/scrip-core/**
+      - crates/scrip-proto/**
+      - .github/workflows/ios.yml
+      - Cargo.toml
+      - Cargo.lock
+      - pnpm-lock.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+# Third-party actions are pinned to full commit SHAs (tags can be moved); the comment names
+# the version each SHA corresponds to.
+jobs:
+  ipa:
+    name: iOS clippy & unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.98.0
+          targets: aarch64-apple-ios
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ios
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Clippy for iOS (-D warnings)
+        run: cargo clippy --locked --target aarch64-apple-ios -p scrip-app -- -D warnings
+      - name: Generate the Xcode project
+        run: pnpm --filter @scrip/app tauri ios init --ci
+      - name: Build the app without signing
+        working-directory: apps/app/src-tauri/gen/apple
+        run: |
+          project=$(ls -d ./*.xcodeproj | head -n 1)
+          scheme=$(xcodebuild -list -json -project "$project" | jq -r '.project.schemes[] | select(endswith("_iOS"))' | head -n 1)
+          echo "project=$project scheme=$scheme"
+          xcodebuild -project "$project" -scheme "$scheme" -configuration release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/scrip.xcarchive" \
+            archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Package the unsigned IPA
+        run: |
+          app=$(ls -d "$RUNNER_TEMP"/scrip.xcarchive/Products/Applications/*.app | head -n 1)
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$app" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry ../Scrip-unsigned.ipa Payload)
+          ls -l "$RUNNER_TEMP/Scrip-unsigned.ipa"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Scrip-unsigned-ipa
+          path: ${{ runner.temp }}/Scrip-unsigned.ipa
+          retention-days: 14
