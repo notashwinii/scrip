@@ -276,7 +276,12 @@ export function createMockApi(options: MockOptions = {}): MockApi {
         }
         spoolUrl = url ?? undefined;
       }),
-    mobileSettings: () => call("mobileSettings", () => ({ autoCopyNewest, autoAddCopied })),
+    mobileSettings: () =>
+      call("mobileSettings", () => ({
+        autoCopyNewest,
+        autoAddCopied,
+        platform: "android" as const,
+      })),
     setAutoCopyNewest: (on) =>
       call("setAutoCopyNewest", () => {
         autoCopyNewest = on;
