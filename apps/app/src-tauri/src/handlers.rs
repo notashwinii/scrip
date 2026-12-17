@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
@@ -267,6 +268,13 @@ fn mobile_settings(settings: State<'_, Arc<SettingsStore>>) -> MobileSettingsVie
     MobileSettingsView {
         auto_copy_newest: settings.auto_copy_newest(),
         auto_add_copied: settings.auto_add_copied(),
+        platform: if cfg!(target_os = "android") {
+            "android"
+        } else if cfg!(target_os = "ios") {
+            "ios"
+        } else {
+            "desktop"
+        },
     }
 }
 
@@ -285,22 +293,45 @@ fn set_auto_add_copied(settings: State<'_, Arc<SettingsStore>>, on: bool) -> Com
 }
 
 #[tauri::command]
-fn copy_text(app: AppHandle, text: String) -> CommandResult<()> {
-    app.clipboard()
-        .write_text(text.clone())
-        .map_err(|e| CommandError::failed(format!("copying failed: {e}")))?;
+async fn copy_text(app: AppHandle, text: String) -> CommandResult<()> {
+    write_clipboard_text(&app, text.clone()).await?;
     note_written(&app, &text);
     Ok(())
+}
+
+/// Puts `text` on the clipboard the way this platform needs: Android marks it sensitive, iOS
+/// keeps it local, the desktop uses the system clipboard through Tauri's plugin.
+pub(crate) async fn write_clipboard_text(app: &AppHandle, text: String) -> CommandResult<()> {
+    #[cfg(target_os = "android")]
+    let written = crate::android::write_text(app, text).await;
+    #[cfg(target_os = "ios")]
+    let written = crate::ios::write_text(app, text).await;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let written = app
+        .clipboard()
+        .write_text(text)
+        .map_err(|e| format!("copying failed: {e}"));
+    written.map_err(CommandError::failed)
 }
 
 /// Remembers text the app itself put on the clipboard, so the phone's add-on-open setting does
 /// not turn it back into a clip. Only the mobile shell tracks this; the desktop has no setting
 /// that reads the clipboard on open, so nothing is written there.
 pub(crate) fn note_written(app: &AppHandle, text: &str) {
+    note_hash(app, |written| written.note(text));
+}
+
+/// Remembers image bytes the app put on the clipboard, by their content hash.
+#[cfg(mobile)]
+pub(crate) fn note_written_bytes(app: &AppHandle, bytes: &[u8]) {
+    note_hash(app, |written| written.note_bytes(bytes));
+}
+
+fn note_hash(app: &AppHandle, note: impl FnOnce(&crate::autopaste::Written) -> String) {
     let Some(written) = app.try_state::<crate::autopaste::Written>() else {
         return;
     };
-    let hash = written.note(text);
+    let hash = note(&written);
     let Some(settings) = app.try_state::<Arc<SettingsStore>>() else {
         return;
     };

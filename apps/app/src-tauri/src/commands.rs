@@ -197,6 +197,11 @@ impl Scrip {
         Ok(path)
     }
 
+    /// An image clip's bytes for the clipboard; see [`Backend::read_image_bytes`].
+    pub async fn read_image_bytes(&self, id: &str) -> CommandResult<Vec<u8>> {
+        self.backend.read_image_bytes(id).await
+    }
+
     /// Writes file item `id` into `out`, a destination already open for writing (a document the
     /// person created in the system's file picker). Returns the bytes written.
     pub async fn write_file_into(&self, id: &str, out: std::fs::File) -> CommandResult<u64> {

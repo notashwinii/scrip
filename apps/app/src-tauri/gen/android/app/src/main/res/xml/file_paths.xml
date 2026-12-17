@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Only the web view's camera captures (getExternalFilesDir(DIRECTORY_PICTURES)) are ever
-     handed out through this provider; nothing else of the app's is reachable through it. -->
+<!-- Only two places are handed out through this provider, and nothing else of the app's is
+     reachable through it: the web view's camera captures (getExternalFilesDir(DIRECTORY_PICTURES))
+     and the one image the clipboard currently points at (cacheDir/clipboard). The clipboard file
+     is written by Rust, named for a random id, and replaced (deleted first) on every copy. -->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
   <external-files-path name="camera" path="Pictures/" />
+  <cache-path name="clipboard" path="clipboard/" />
 </paths>

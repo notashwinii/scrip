@@ -1,6 +1,8 @@
 package com.ashwini.scrip
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
@@ -12,6 +14,7 @@ import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
+import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
@@ -21,6 +24,7 @@ import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
 import java.io.InputStream
+import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ThreadFactory
@@ -41,6 +45,22 @@ class OpenStreamArgs {
 @InvokeArg
 class ToastArgs {
     lateinit var text: String
+}
+
+@InvokeArg
+class ClipboardDirArgs {
+    lateinit var dir: String
+}
+
+@InvokeArg
+class WriteClipboardTextArgs {
+    lateinit var text: String
+}
+
+@InvokeArg
+class WriteClipboardImageArgs {
+    lateinit var path: String
+    lateinit var mime: String
 }
 
 @InvokeArg
@@ -258,6 +278,16 @@ class ScripNativePlugin(activity: Activity) : Plugin(activity) {
         private const val CHUNK_SIZE = 64 * 1024
         private const val MAX_STREAM_BYTES = 1024L * 1024L * 1024L
 
+        /** Largest clipboard image handed over, as on the desktop and in Rust. */
+        private const val MAX_CLIPBOARD_IMAGE_BYTES = 50L * 1024L * 1024L
+
+        /** Cache directory holding the image the clipboard currently points at. */
+        private const val CLIPBOARD_DIR = "clipboard"
+
+        /** The label the system shows for a Scrip copy. */
+        private const val CLIP_LABEL = "Scrip"
+
+
         private fun daemonFactory(prefix: String): ThreadFactory {
             val nextId = AtomicInteger(1)
             return ThreadFactory { runnable ->
@@ -275,6 +305,8 @@ class ScripNativePlugin(activity: Activity) : Plugin(activity) {
             Executors.newFixedThreadPool(2, daemonFactory("scrip-stream-open"))
         private val pumpExecutor: ExecutorService =
             Executors.newFixedThreadPool(2, daemonFactory("scrip-stream-pump"))
+        private val clipboardExecutor: ExecutorService =
+            Executors.newSingleThreadExecutor(daemonFactory("scrip-clipboard"))
     }
 
     private fun minimalStreamEntry(uri: Uri): JSObject {
@@ -501,6 +533,167 @@ class ScripNativePlugin(activity: Activity) : Plugin(activity) {
             out[i] = ((hi shl 4) or lo).toByte()
         }
         return out
+    }
+
+    /**
+     * What the clipboard holds, unless it is sensitive: text, an image written into `dir` as a
+     * file (the bytes never travel through the bridge), or nothing. The description is checked
+     * first, so a sensitive copy is refused without reading it.
+     */
+    @Command
+    fun readClipboard(invoke: Invoke) {
+        val args = invoke.parseArgs(ClipboardDirArgs::class.java)
+        mainHandler.post {
+            when (val outcome = ClipboardRead.read(appContext)) {
+                is ClipboardRead.Outcome.Text -> {
+                    val reply = JSObject()
+                    reply.put("kind", "text")
+                    reply.put("text", outcome.text)
+                    invoke.resolve(reply)
+                }
+                is ClipboardRead.Outcome.Image -> readClipboardImage(invoke, outcome, args.dir)
+                ClipboardRead.Outcome.Sensitive,
+                ClipboardRead.Outcome.Empty -> invoke.resolve(emptyClipboard())
+            }
+        }
+    }
+
+    /** The empty reply: the clipboard holds nothing Scrip may read. */
+    private fun emptyClipboard(): JSObject {
+        val reply = JSObject()
+        reply.put("kind", "empty")
+        return reply
+    }
+
+    /**
+     * Opens the image's stream at once (the clipboard grant is only for the current clip) and
+     * copies it into the directory Rust named, on a worker thread. The file's name is its
+     * extension for the type and a random id; Rust checks the rest.
+     */
+    private fun readClipboardImage(
+        invoke: Invoke,
+        image: ClipboardRead.Outcome.Image,
+        dir: String,
+    ) {
+        val stream = try {
+            appContext.contentResolver.openInputStream(image.uri)
+        } catch (_: SecurityException) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+        if (stream == null) {
+            invoke.resolve(emptyClipboard())
+            return
+        }
+        clipboardExecutor.execute {
+            try {
+                val target = File(dir)
+                if (!target.exists() && !target.mkdirs()) {
+                    throw IllegalStateException("the clipboard directory cannot be created")
+                }
+                val file = File(
+                    target,
+                    UUID.randomUUID().toString().replace("-", "") +
+                        "." + ClipboardRead.extensionFor(image.mime),
+                )
+                var total = 0L
+                stream.use { input ->
+                    file.outputStream().use { out ->
+                        val buffer = ByteArray(CHUNK_SIZE)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            total += read
+                            if (total > MAX_CLIPBOARD_IMAGE_BYTES) {
+                                throw IllegalStateException(
+                                    "the clipboard image is larger than 50 MiB",
+                                )
+                            }
+                            out.write(buffer, 0, read)
+                        }
+                    }
+                }
+                if (total == 0L) throw IllegalStateException("the clipboard image is empty")
+                if (file.parentFile?.canonicalPath != target.canonicalPath) {
+                    throw IllegalStateException("the clipboard image was written in the wrong place")
+                }
+                val reply = JSObject()
+                reply.put("kind", "image")
+                reply.put("mime", image.mime)
+                reply.put("path", file.absolutePath)
+                reply.put("size", total)
+                invoke.resolve(reply)
+            } catch (e: Exception) {
+                invoke.reject(e.message ?: "the clipboard image cannot be read")
+            }
+        }
+    }
+
+    /**
+     * Puts text on the clipboard through the app's own `ClipData`, marked sensitive as Android
+     * requires of every app that writes the clipboard.
+     */
+    @Command
+    fun writeClipboardText(invoke: Invoke) {
+        val args = invoke.parseArgs(WriteClipboardTextArgs::class.java)
+        mainHandler.post {
+            try {
+                val manager = appContext.getSystemService(ClipboardManager::class.java)
+                    ?: throw IllegalStateException("the clipboard is not available")
+                val clip = ClipData.newPlainText(CLIP_LABEL, args.text)
+                ClipboardRead.markSensitive(clip)
+                manager.setPrimaryClip(clip)
+                invoke.resolve()
+            } catch (e: Exception) {
+                invoke.reject(e.message ?: "the clipboard cannot be written")
+            }
+        }
+    }
+
+    /**
+     * Puts image bytes written by Rust on the clipboard: a `content://` URI from the clipboard
+     * FileProvider (cache `clipboard/` only) and a `ClipData` marked sensitive. The previous
+     * image file, if any, is removed before the new one is written on the Rust side.
+     */
+    @Command
+    fun writeClipboardImage(invoke: Invoke) {
+        val args = invoke.parseArgs(WriteClipboardImageArgs::class.java)
+        val file = File(args.path)
+        val dir = File(appContext.cacheDir, CLIPBOARD_DIR)
+        val inside = try {
+            file.parentFile?.canonicalPath == dir.canonicalPath
+        } catch (_: Exception) {
+            false
+        }
+        if (!inside || !file.isFile) {
+            invoke.reject("only a clipboard image Scrip wrote can be copied")
+            return
+        }
+        if (!args.mime.startsWith("image/") ||
+            file.length() <= 0L ||
+            file.length() > MAX_CLIPBOARD_IMAGE_BYTES
+        ) {
+            invoke.reject("the image is empty or larger than 50 MiB")
+            return
+        }
+        mainHandler.post {
+            try {
+                val manager = appContext.getSystemService(ClipboardManager::class.java)
+                    ?: throw IllegalStateException("the clipboard is not available")
+                val uri = FileProvider.getUriForFile(
+                    appContext,
+                    "${appContext.packageName}.fileprovider",
+                    file,
+                )
+                val clip = ClipData.newUri(appContext.contentResolver, CLIP_LABEL, uri)
+                ClipboardRead.markSensitive(clip)
+                manager.setPrimaryClip(clip)
+                invoke.resolve()
+            } catch (e: Exception) {
+                invoke.reject(e.message ?: "the clipboard cannot be written")
+            }
+        }
     }
 
     @Command

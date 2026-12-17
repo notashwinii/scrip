@@ -6,12 +6,21 @@
 //!   off the UI thread, asks the person in a system dialog listing what will be saved, and only
 //!   then streams approved external `content://` URIs over single-use local Unix sockets on
 //!   background threads, showing the outcome as a toast.
+//! - **The clipboard:** text and images are read and written through the Kotlin plugin, never
+//!   through a generic clipboard API. One command decides what the clipboard holds, skips a
+//!   clip Android or another app marked sensitive, and hands an image over as a file (see
+//!   [`crate::clipboard_image`]); writes are marked sensitive as Android requires, so other apps
+//!   can skip them too.
 //! - **Files:** the system picker hands over `content://` URIs streamed the same way; "create
 //!   document" writes through an open descriptor from the content resolver (used from Rust only;
 //!   the window cannot reach it).
 //! - **Links:** `scrip://` URLs are declared in the manifest and handled by the shared shell.
+//! - **The Quick Settings tile** (`ScripTileService.kt` and `ClipboardActivity.kt`) reads the
+//!   clipboard only after the person taps it, while its own activity has focus, and hands it to
+//!   the same `ShareInbox` a share uses before opening the app to confirm. It never saves
+//!   anything on its own.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +30,9 @@ use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_dialog::{DialogExt, FilePath, PickerMode};
 use tauri_plugin_fs::{FsExt, OpenOptions};
 
+use crate::autopaste::Captured;
 use crate::backend::FileSource;
+use crate::clipboard_image::{self, Reply};
 use crate::commands::Scrip;
 use crate::error::{CommandError, CommandResult};
 use crate::share::{self, OpenFuture, SharedBatch, SharedEntry, StreamOpener};
@@ -55,6 +66,60 @@ pub(crate) async fn device_name(app: &AppHandle) -> String {
         Some(native) => native.device_name().await,
         None => crate::inprocess::device_name(None, None, None),
     }
+}
+
+/// What the clipboard holds, or `None` when it holds nothing Scrip may add: an Android flag or
+/// another app's sensitive mark is respected before any content is read, and an image's bytes
+/// are read at once (the grant is only for the current clip) through [`clipboard_image`].
+pub(crate) async fn read_clipboard(app: &AppHandle) -> Option<Captured> {
+    let native = native(app)?;
+    let dir = clipboard_image::clipboard_dir(app)?;
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::debug!(path = %dir.display(), error = %e, "cannot create the clipboard directory");
+        return None;
+    }
+    let reply = match native.read_clipboard(&dir).await {
+        Ok(reply) => reply,
+        Err(e) => {
+            tracing::debug!(error = %e, "reading the clipboard failed");
+            return None;
+        }
+    };
+    match reply {
+        Reply::Empty => None,
+        Reply::Text { text } => Some(Captured::Text(text)),
+        Reply::Image { mime, path, size } => {
+            match clipboard_image::read(&dir, &mime, &path, size) {
+                Ok(bytes) => Some(Captured::Image { mime, bytes }),
+                Err(e) => {
+                    tracing::debug!(error = %e, "the clipboard image could not be read");
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Puts text on the clipboard through the Kotlin plugin, marked sensitive as Android requires.
+pub(crate) async fn write_text(app: &AppHandle, text: String) -> Result<(), String> {
+    let native = native(app).ok_or_else(|| "the clipboard cannot be written here".to_owned())?;
+    native
+        .write_clipboard_text(&text)
+        .await
+        .map_err(|e| format!("copying failed: {e}"))
+}
+
+/// Puts image bytes on the clipboard through the Kotlin plugin: a file in the app's cache,
+/// exposed by the clipboard FileProvider and marked sensitive.
+pub(crate) async fn write_image(app: &AppHandle, mime: &str, bytes: &[u8]) -> Result<(), String> {
+    let native = native(app).ok_or_else(|| "the clipboard cannot be written here".to_owned())?;
+    let dir = clipboard_image::clipboard_dir(app)
+        .ok_or_else(|| "the app's cache is not available".to_owned())?;
+    let path = clipboard_image::write(&dir, mime, bytes)?;
+    native
+        .write_clipboard_image(&path, mime)
+        .await
+        .map_err(|e| format!("copying failed: {e}"))
 }
 
 /// Shows a short message over the app.
@@ -288,6 +353,22 @@ struct ToastArgs {
     text: String,
 }
 
+#[derive(Serialize)]
+struct ClipboardDirArgs<'a> {
+    dir: &'a str,
+}
+
+#[derive(Serialize)]
+struct WriteTextArgs<'a> {
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct WriteImageArgs<'a> {
+    path: &'a str,
+    mime: &'a str,
+}
+
 impl Native {
     async fn device_name(&self) -> String {
         let reply = self
@@ -309,6 +390,45 @@ impl Native {
 
     async fn take_shared(&self) -> Result<SharedBatch, tauri::plugin::mobile::PluginInvokeError> {
         self.0.run_mobile_plugin_async("takeShared", ()).await
+    }
+
+    /// What the clipboard holds (text, an image file the native side wrote in `dir`, or nothing).
+    async fn read_clipboard(
+        &self,
+        dir: &Path,
+    ) -> Result<Reply, tauri::plugin::mobile::PluginInvokeError> {
+        let dir = dir.to_string_lossy();
+        self.0
+            .run_mobile_plugin_async("readClipboard", ClipboardDirArgs { dir: &dir })
+            .await
+    }
+
+    /// Sets text on the clipboard, marked sensitive.
+    async fn write_clipboard_text(
+        &self,
+        text: &str,
+    ) -> Result<(), tauri::plugin::mobile::PluginInvokeError> {
+        self.0
+            .run_mobile_plugin_async::<serde::de::IgnoredAny>(
+                "writeClipboardText",
+                WriteTextArgs { text },
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// Sets an image file from the app's cache on the clipboard, marked sensitive.
+    async fn write_clipboard_image(
+        &self,
+        path: &Path,
+        mime: &str,
+    ) -> Result<(), tauri::plugin::mobile::PluginInvokeError> {
+        let path = path.to_string_lossy();
+        let args = WriteImageArgs { path: &path, mime };
+        self.0
+            .run_mobile_plugin_async::<serde::de::IgnoredAny>("writeClipboardImage", args)
+            .await
+            .map(|_| ())
     }
 
     async fn open_stream(
