@@ -32,7 +32,9 @@ export interface PairingDialogProps {
 
 /**
  * Adding a device. The inviting device shows an invite (text and QR); the joining device pastes
- * it. Both then show a six-digit code, and the person confirms on each that the codes match.
+ * it. Both then show the same six-digit code at the same time, and the person confirms on each
+ * that they match. When the app asks in a system dialog (`native`), the window leaves the code to
+ * that dialog instead of showing it a second time.
  */
 export function PairingDialog({
   api,
@@ -385,52 +387,49 @@ export function PairingDialog({
         </div>
       )}
 
-      {step.at === "confirm" && (
-        <div className="flex flex-col gap-3">
-          <p className="text-[13px] text-muted">
-            {step.role === "join"
-              ? "Continue only if the inviting device shows this exact code."
-              : `${step.code.peerName || "A device"} wants to join. Approve only if it shows this exact code.`}
-          </p>
-          <p className="rounded-xl bg-surface-subtle py-3 text-center font-mono text-[28px] font-semibold tracking-[0.14em] tabular-nums text-ink">
-            <span aria-hidden="true">{step.code.code}</span>
-            <span className="sr-only">
-              Code{" "}
-              {step.code.code
-                .replace(/[^0-9]/g, "")
-                .split("")
-                .join(" ")}
-            </span>
-          </p>
-          {step.code.native === true ? (
-            <>
-              <p className="rounded-lg bg-surface-subtle px-3 py-2 text-[12px] text-ink">
-                Answer in the system dialog Scrip opened. Choose “They differ” if they do not match.
-              </p>
-              <div className="flex">{cancelButton}</div>
-            </>
-          ) : (
-            <>
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  data-autofocus
-                  onClick={() => answer(true)}
-                >
-                  {step.role === "join" ? "Codes match" : "Codes match, approve"}
-                </button>
-                <button type="button" className="btn ml-auto" onClick={() => answer(false)}>
-                  They differ
-                </button>
-              </div>
-              <p className="text-[12px] text-muted">
-                A mismatch means someone else used the invite.
-              </p>
-            </>
-          )}
-        </div>
-      )}
+      {step.at === "confirm" &&
+        (step.code.native === true ? (
+          // The system dialog already shows the code; repeating it here would put it on screen
+          // twice and make a mismatch easier to miss.
+          <div className="flex flex-col gap-3">
+            <p className="text-[13px] text-muted">
+              Compare the code in the dialog with your other device.
+            </p>
+            <div className="flex">{cancelButton}</div>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-3">
+            <p className="text-[13px] text-muted">
+              {step.role === "join"
+                ? "Both devices show a code now. Continue only if the other device shows this exact code."
+                : `${step.code.peerName || "A device"} wants to join. Both devices show a code; approve only if it is exactly the same.`}
+            </p>
+            <p className="rounded-xl bg-surface-subtle py-3 text-center font-mono text-[28px] font-semibold tracking-[0.14em] tabular-nums text-ink">
+              <span aria-hidden="true">{step.code.code}</span>
+              <span className="sr-only">
+                Code{" "}
+                {step.code.code
+                  .replace(/[^0-9]/g, "")
+                  .split("")
+                  .join(" ")}
+              </span>
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                className="btn btn-primary"
+                data-autofocus
+                onClick={() => answer(true)}
+              >
+                {step.role === "join" ? "Codes match" : "Codes match, approve"}
+              </button>
+              <button type="button" className="btn ml-auto" onClick={() => answer(false)}>
+                They differ
+              </button>
+            </div>
+            <p className="text-[12px] text-muted">A mismatch means someone else used the invite.</p>
+          </div>
+        ))}
 
       {step.at === "finishing" && (
         <div className="flex flex-col gap-3">

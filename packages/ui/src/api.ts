@@ -88,8 +88,9 @@ export interface PairingCode {
   /** Six digits, e.g. `482-193`. */
   readonly code: string;
   /**
-   * The person answers in a system dialog the app shows; the window only displays the code
-   * and must not offer its own approve button.
+   * The person answers in a system dialog the app shows. The window must not offer its own
+   * approve button, and must not repeat the code (the dialog already shows it): only say to
+   * compare the dialog with the other device.
    */
   readonly native?: boolean;
 }

@@ -189,10 +189,14 @@ describe("PairingDialog", () => {
       expect.stringMatching(/^[0-9a-f]{32}$/),
       expect.anything(),
     );
-    // The system dialog answers on the phone; the window never approves for the person.
+    // The system dialog answers on the phone; the window never approves for the person, and
+    // does not repeat the code the dialog already shows.
     m.handlers().onConfirm({ peerId: "cd", peerName: "", code: "615-027", native: true });
-    expect(await screen.findByText("615-027")).toBeInTheDocument();
-    expect(screen.getByText(/answer in the system dialog/i)).toBeInTheDocument();
+    expect(
+      await screen.findByText("Compare the code in the dialog with your other device."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("615-027")).toBeNull();
+    expect(screen.queryByText(/answer in the system dialog/i)).toBeNull();
     expect(m.api.answerPairing).not.toHaveBeenCalled();
   });
 
@@ -254,14 +258,17 @@ describe("PairingDialog", () => {
     expect(m.api.cancelPairing).toHaveBeenCalled();
   });
 
-  it("only shows the code when the system dialog asks for the answer", async () => {
+  it("leaves the code to the system dialog instead of showing it twice", async () => {
     const user = userEvent.setup();
     const m = manualApi();
     renderDialog(m.api);
     await user.click(screen.getByRole("button", { name: "Show an invite" }));
     m.handlers().onConfirm({ peerId: "ab", peerName: "phone", code: "333-444", native: true });
-    expect(await screen.findByText("333-444")).toBeInTheDocument();
-    expect(screen.getByText(/answer in the system dialog/i)).toBeInTheDocument();
+    expect(
+      await screen.findByText("Compare the code in the dialog with your other device."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("333-444")).toBeNull();
+    expect(screen.queryByText(/Code 3 3 3/)).toBeNull();
     expect(screen.queryByRole("button", { name: /codes match/i })).toBeNull();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
     expect(m.api.answerPairing).not.toHaveBeenCalled();
