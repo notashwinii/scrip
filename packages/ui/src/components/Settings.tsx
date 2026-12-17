@@ -258,7 +258,8 @@ export function SettingsDialog({
           )}
           {last !== undefined && (
             <p className="mt-1.5 text-[12px] tabular-nums text-muted">
-              Last round {age(nowMs - last.atMs)} ago · sent {last.sent}, received {last.applied}
+              Last round {lastRoundAge(nowMs - last.atMs)} · sent {last.sent}, received{" "}
+              {last.applied}
               {last.error === undefined ? "" : ` · ${last.error}`}
             </p>
           )}
@@ -283,4 +284,10 @@ export function SettingsDialog({
       </button>
     </Dialog>
   );
+}
+
+/** "just now", or "5m ago": `age` says "now" for the first minute, which reads badly with "ago". */
+export function lastRoundAge(ms: number): string {
+  const short = age(ms);
+  return short === "now" ? "just now" : `${short} ago`;
 }

@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { ScripApi, Status } from "../api.js";
 import { createMockApi } from "../mock.js";
-import { SettingsDialog } from "./Settings.js";
+import { SettingsDialog, lastRoundAge } from "./Settings.js";
 
 const status: Status = {
   nodeId: "a1".repeat(32),
@@ -147,5 +147,12 @@ describe("SettingsDialog", () => {
 
     await user.click(screen.getByRole("button", { name: "Show walkthrough" }));
     expect(onShowWalkthrough).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("lastRoundAge", () => {
+  it("says just now for the first minute and adds ago after that", () => {
+    expect(lastRoundAge(5_000)).toBe("just now");
+    expect(lastRoundAge(5 * 60_000)).toBe("5m ago");
   });
 });
