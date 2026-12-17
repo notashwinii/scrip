@@ -98,8 +98,8 @@ pub(crate) fn native_confirm(app: AppHandle) -> NativeConfirm {
             ),
             Role::Joiner => (
                 format!(
-                    "Does the inviting device show this code?\n\n    {code}\n\n\
-                     Continue only if it is exactly the same."
+                    "Both devices show a code now. Does the other device show this one?\n\n    \
+                     {code}\n\nContinue only if it is exactly the same."
                 ),
                 "Codes match",
             ),

@@ -1,10 +1,10 @@
 //! Pairing needs the person twice: to see the invite, and to compare the six-digit code. A
 //! [`PairingSession`] carries both out to the frontend as [`PairingEvent`]s.
 //!
-//! The code is confirmed in a system dialog when the app provides one ([`NativeConfirm`], on
-//! the desktop), so a compromised web view cannot approve a stranger by itself; the window
-//! then only displays the code. Without one (tests, and later mobile), the window answers
-//! through [`PairingSession::answer`].
+//! The code is confirmed in a system dialog when the app provides one ([`NativeConfirm`], on the
+//! desktop and on phones), so a compromised web view cannot approve a stranger by itself; the
+//! window then only tells the person to compare the dialog with the other device, and does not
+//! repeat the code. Without one (tests), the window answers through [`PairingSession::answer`].
 //!
 //! Each session has an id chosen by the window before it starts the request; answers and
 //! cancellations name it, so a late click can never reach a newer session. Only one session
