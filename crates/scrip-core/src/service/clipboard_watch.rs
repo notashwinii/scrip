@@ -12,6 +12,8 @@ use crate::service::Service;
 
 /// How soon to retry when the session cannot start a watcher at all.
 const UNAVAILABLE_RETRY: Duration = Duration::from_secs(10);
+/// A watcher that ran this long is considered healthy: its next restart starts at 1 s again.
+const STABLE_RUN: Duration = Duration::from_secs(30);
 
 impl Service {
     /// Runs the clipboard watcher for as long as the service lives. Toggling the setting takes
@@ -21,16 +23,15 @@ impl Service {
         let mut failures = 0u32;
         let mut logged_reason: Option<String> = None;
         loop {
-            let retry_wait = Duration::from_secs((1u64 << failures.min(5)).min(30));
             if !*wake.borrow() {
                 if wake.changed().await.is_err() {
                     return;
                 }
                 continue;
             }
+            let started = std::time::Instant::now();
             let mut source = match WaylandClipboard::spawn() {
                 Ok(source) => {
-                    failures = 0;
                     logged_reason = None;
                     self.set_clipboard_runtime(true, None);
                     source
@@ -78,7 +79,11 @@ impl Service {
                     self.set_clipboard_runtime(false, Some(reason));
                 }
             }
-            if !wait_or_changed(&mut wake, retry_wait).await {
+            if started.elapsed() >= STABLE_RUN {
+                failures = 0;
+            }
+            let wait = Duration::from_secs((1u64 << failures.min(5)).min(30));
+            if !wait_or_changed(&mut wake, wait).await {
                 return;
             }
             failures = failures.saturating_add(1);
