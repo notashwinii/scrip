@@ -25,6 +25,7 @@ export {
   INVITE_TTL_MS,
   isoTime,
   looksLikeCode,
+  pairInviteLink,
   sortFeed,
   type Sortable,
 } from "./format.js";

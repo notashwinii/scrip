@@ -258,6 +258,25 @@ pub fn remaining(now: u64, expires_at: u64) -> String {
 /// Modules of quiet zone around a terminal QR code.
 const QR_QUIET: i32 = 2;
 
+/// The `scrip://pair/…` deep link a phone's camera opens for `ticket`.
+///
+/// `ticket` may be the canonical link or just its base64url body. It is checked with the same
+/// parser the app's deep-link handler uses, then returned in canonical form, so the QR code
+/// always opens Scrip straight into the join form.
+pub fn pair_link(ticket: &str) -> Result<String, String> {
+    use scrip_proto::ticket::{PairingTicket, TICKET_PREFIX};
+    let ticket = ticket.trim();
+    let link = if ticket.starts_with(TICKET_PREFIX) {
+        ticket.to_owned()
+    } else {
+        format!("{TICKET_PREFIX}{ticket}")
+    };
+    PairingTicket::decode(&link)
+        .map_err(|e| e.to_string())?
+        .encode()
+        .map_err(|e| e.to_string())
+}
+
 /// `text` as a QR code for a terminal: two module rows per line, drawn with upper half blocks
 /// whose foreground is the top module and background the bottom one, in explicit black and
 /// white so it scans whatever the terminal's colours.
@@ -434,6 +453,24 @@ mod tests {
         assert_eq!(remaining(0, 3599), "59m");
         assert_eq!(remaining(0, 3600), "1h 00m");
         assert_eq!(remaining(0, 86_400 - 60), "23h 59m");
+    }
+
+    #[test]
+    fn invite_links_round_trip_through_the_ticket_parser() -> Result<(), String> {
+        use scrip_proto::ticket::{PairingTicket, TICKET_PREFIX};
+        let ticket = PairingTicket::new([7; 32], 1_000, vec![], None)
+            .map_err(|e| e.to_string())?
+            .encode()
+            .map_err(|e| e.to_string())?;
+        // The canonical link is returned unchanged, and a bare body gains its prefix.
+        assert_eq!(pair_link(&ticket)?, ticket);
+        let body = ticket.strip_prefix(TICKET_PREFIX).ok_or("missing prefix")?;
+        assert_eq!(pair_link(body)?, ticket);
+        assert_eq!(pair_link(&format!(" {ticket}\n"))?, ticket);
+        // Anything the deep-link parser refuses is refused here too.
+        assert!(pair_link("not a ticket").is_err());
+        assert!(pair_link("scrip://pair/AAAA").is_err());
+        Ok(())
     }
 
     #[test]

@@ -83,8 +83,12 @@ enum Command {
     },
     /// Show this device's id, name and mesh.
     Status,
-    /// Invite another device: prints an invite and waits for it to join.
-    Invite,
+    /// Invite another device: prints an invite (and a QR code) and waits for it to join.
+    Invite {
+        /// Do not print the QR code.
+        #[arg(long)]
+        no_qr: bool,
+    },
     /// Join another device's mesh with its invite (this device must have no clips yet).
     Join { ticket: String },
     /// Share with someone who has no Scrip: makes a guest room and prints its link and QR
@@ -256,7 +260,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Spool {
             action: Some(SpoolAction::Off),
         } => Request::SetSpool { url: None },
-        Command::Invite => Request::Invite,
+        Command::Invite { .. } => Request::Invite,
         Command::Join { ticket } => Request::Join {
             ticket: ticket.clone(),
         },
@@ -270,6 +274,7 @@ fn run(cli: Cli) -> Result<()> {
     };
     let mut terminal = Terminal {
         joining: matches!(cli.command, Command::Join { .. }),
+        qr: matches!(cli.command, Command::Invite { no_qr: false }) && !cli.json,
     };
     let response = ipc::call(&socket, &request, &mut terminal)?;
     finish(&cli, response)
@@ -437,7 +442,14 @@ fn grab(socket: &Path, reference: Option<&str>, dir: &Path, force: bool, json: b
 /// Prints an item's content; a file's bytes only when stdout is not a terminal.
 fn get(socket: &Path, id: &str, json: bool) -> Result<()> {
     let request = Request::Get { id: id.to_owned() };
-    let response = ipc::call(socket, &request, &mut Terminal { joining: false })?;
+    let response = ipc::call(
+        socket,
+        &request,
+        &mut Terminal {
+            joining: false,
+            qr: false,
+        },
+    )?;
     if json {
         return print_json(&response);
     }
@@ -469,7 +481,14 @@ fn newest(socket: &Path, kind: ItemKind) -> Option<Result<Item>> {
         query: None,
         kinds: Some(vec![kind]),
     };
-    match ipc::call(socket, &request, &mut Terminal { joining: false }) {
+    match ipc::call(
+        socket,
+        &request,
+        &mut Terminal {
+            joining: false,
+            qr: false,
+        },
+    ) {
         Ok(Response::Items { items, .. }) => items.into_iter().next().map(Ok),
         Ok(_) => Some(Err(CoreError::Invalid(
             "unexpected reply from scripd".into(),
@@ -736,14 +755,30 @@ fn read_stdin() -> Result<String> {
 struct Terminal {
     /// This device is the one joining (it confirms first, before connecting).
     joining: bool,
+    /// Print a QR code for the invite (a terminal, not `--json` or `--no-qr`).
+    qr: bool,
 }
 
 impl ClientPrompts for Terminal {
     fn ticket(&mut self, ticket: &str) {
         println!("{ticket}");
+        if self.qr && std::io::stdout().is_terminal() {
+            // The QR opens the app from a phone's camera straight into pairing.
+            match scrip_cli::pair_link(ticket).and_then(|link| scrip_cli::qr_lines(&link)) {
+                Ok(lines) => {
+                    println!();
+                    for line in lines {
+                        println!("{line}");
+                    }
+                    println!();
+                }
+                Err(e) => eprintln!("no QR code: {e}"),
+            }
+        }
         let _ = std::io::stdout().flush();
         eprintln!();
         eprintln!("On the other device, run:  scrip join <the invite above>");
+        eprintln!("Or open the QR code with the phone's camera.");
         eprintln!("Waiting for it (the invite is valid for 10 minutes)…");
     }
 

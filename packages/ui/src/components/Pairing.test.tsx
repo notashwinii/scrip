@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ApiError, type PairingHandlers, type ScripApi } from "../api.js";
 import { createMockApi } from "../mock.js";
 import { PairingDialog } from "./Pairing.js";
+import { qrPath } from "./QrCode.js";
 
 /** An api whose pairing calls the test drives by hand. */
 function manualApi() {
@@ -47,8 +48,8 @@ function renderDialog(api: ScripApi, paired = false) {
     onPaired: vi.fn(),
     onCopy: vi.fn(),
   };
-  render(<PairingDialog api={api} paired={paired} {...props} />);
-  return props;
+  const view = render(<PairingDialog api={api} paired={paired} {...props} />);
+  return { ...props, container: view.container };
 }
 
 describe("PairingDialog", () => {
@@ -87,6 +88,19 @@ describe("PairingDialog", () => {
     m.finish({ peerName: "phone" });
     expect(await screen.findByText(/phone joined/)).toBeInTheDocument();
     expect(props.onPaired).toHaveBeenCalled();
+  });
+
+  it("encodes a scrip://pair link in the QR even for a bare ticket", async () => {
+    const user = userEvent.setup();
+    const m = manualApi();
+    renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Show an invite" }));
+    m.handlers().onTicket?.("abc123");
+    const qr = await screen.findByRole("img", { name: "Invite as a QR code" });
+    expect(qr.querySelector("path")?.getAttribute("d")).toBe(qrPath("scrip://pair/abc123")?.d);
+    // The code kept for copy/paste is still exactly what the service sent.
+    await user.click(screen.getByRole("button", { name: "View invite code" }));
+    expect(screen.getByText("abc123")).toBeInTheDocument();
   });
 
   it("declines when the codes differ and reports that nobody was added", async () => {

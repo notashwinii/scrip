@@ -22,6 +22,7 @@ path = "src/bin/scripd.rs"
 clap.workspace = true
 qrcodegen.workspace = true
 scrip-core = { path = "../../crates/scrip-core" }
+scrip-proto = { path = "../../crates/scrip-proto" }
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -29,6 +30,5 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
-scrip-proto = { path = "../../crates/scrip-proto" }
 scrip-spool-server = { path = "../../crates/scrip-spool-server" }
 tempfile.workspace = true

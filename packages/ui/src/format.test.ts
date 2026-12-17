@@ -10,6 +10,7 @@ import {
   formatInviteCountdown,
   formatSize,
   looksLikeCode,
+  pairInviteLink,
   sortFeed,
 } from "./format.js";
 
@@ -135,6 +136,14 @@ describe("looksLikeCode", () => {
 describe("INVITE_TTL_MS", () => {
   it("matches the protocol's ten-minute ticket lifetime", () => {
     expect(INVITE_TTL_MS).toBe(10 * 60_000);
+  });
+});
+
+describe("pairInviteLink", () => {
+  it("keeps a canonical link and prefixes a bare ticket body", () => {
+    expect(pairInviteLink("scrip://pair/abc123")).toBe("scrip://pair/abc123");
+    expect(pairInviteLink("abc123")).toBe("scrip://pair/abc123");
+    expect(pairInviteLink("  scrip://pair/abc123 \n")).toBe("scrip://pair/abc123");
   });
 });
 

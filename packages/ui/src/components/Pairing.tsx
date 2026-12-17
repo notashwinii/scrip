@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { type PairingCode, type ScripApi, newSessionId, toApiError } from "../api.js";
-import { INVITE_TTL_MS, formatInviteCountdown } from "../format.js";
+import { INVITE_TTL_MS, formatInviteCountdown, pairInviteLink } from "../format.js";
 import { Dialog } from "./Dialog.js";
 import { QrCode } from "./QrCode.js";
 
@@ -303,7 +303,7 @@ export function PairingDialog({
                     Scan this QR code on your other device.
                   </p>
                   <div className="rounded-2xl bg-white p-4">
-                    <QrCode text={step.ticket} label="Invite as a QR code" />
+                    <QrCode text={pairInviteLink(step.ticket)} label="Invite as a QR code" />
                   </div>
                   <p className={`text-[12px] tabular-nums ${countdownTone}`} aria-live="off">
                     Expires in {formatInviteCountdown(remainingSecs)} · single use
