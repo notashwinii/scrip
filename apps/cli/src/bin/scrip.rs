@@ -843,4 +843,9 @@ impl ClientPrompts for Terminal {
         }
         matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES")
     }
+
+    fn waiting(&mut self, _peer_name: &str) {
+        // The invite is only reported as done once the joining device has been admitted.
+        eprintln!("Waiting for the other device…");
+    }
 }
