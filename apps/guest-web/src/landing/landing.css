@@ -470,3 +470,13 @@ footer.wrap {
     transition: none;
   }
 }
+
+/*
+ * iOS Safari zooms the page when a field under 16px takes focus. The landing page's demo input
+ * is 15px, so touch and small screens get at least 16px. Pinch-zoom stays available.
+ */
+@media (pointer: coarse), (max-width: 40rem) {
+  :root :is(input, textarea, select) {
+    font-size: max(16px, 1em);
+  }
+}

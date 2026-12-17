@@ -207,6 +207,21 @@ describe("page hardening", () => {
     expect(read("./styles.css")).toContain(".composer-surface :focus-visible");
   });
 
+  it("keeps every field at 16px on touch and small screens without disabling zoom", () => {
+    const read = (path: string): string => readFileSync(new URL(path, import.meta.url), "utf8");
+    // iOS zooms a focused field under 16px, so both the shared components and the landing
+    // page raise inputs, textareas and selects on touch and narrow screens.
+    for (const css of ["../../../packages/ui/src/components.css", "./landing/landing.css"]) {
+      const source = read(css);
+      expect(source, css).toMatch(/@media \(pointer: coarse\), \(max-width: 40rem\)/);
+      expect(source, css).toMatch(/font-size:\s*max\(16px, 1em\)/);
+    }
+    // Pinch-zoom stays available: no maximum-scale and no user-scalable=no.
+    for (const page of ["../r/index.html", "../index.html"]) {
+      expect(read(page), page).not.toMatch(/maximum-scale|user-scalable=no/i);
+    }
+  });
+
   it("never parses room content as HTML and makes no third-party requests", () => {
     const dir = new URL(".", import.meta.url);
     for (const name of readdirSync(dir)) {

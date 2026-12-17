@@ -838,6 +838,17 @@
     }
   }
 
+  /*
+   * iOS Safari and WKWebView zoom the page when a field with a computed font-size under 16px
+   * takes focus. Touch and small screens get at least 16px; pinch-zoom is left alone (the
+   * viewport never sets maximum-scale or user-scalable=no).
+   */
+  @media (pointer: coarse), (max-width: 40rem) {
+    :root :is(input, textarea, select) {
+      font-size: max(16px, 1em);
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .item-card,
     .device-avatar,
