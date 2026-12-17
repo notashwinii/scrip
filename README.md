@@ -496,6 +496,15 @@ ignored). An update must be signed with the same key as the installed app.
 - **Sync** runs while the app is open: at once when it starts or comes back to the foreground,
   shortly after each change, and every minute. Downloads and the spool round work as on the
   desktop.
+- **Clipboard on open.** Two opt-in settings in the app's Settings, off by default and kept on
+  this phone. **Add what I copied when I open Scrip** adds text you copied in another app as a
+  clip when you come back to Scrip, and **Copy the newest clip when I open Scrip** puts the
+  newest text or link clip from another device on the clipboard. Adding runs first, so text
+  copied on the phone is added here and then never copied back (Scrip does not copy a clip this
+  device wrote). Text only: an image on the clipboard is ignored, and the app's own copies
+  (copy-on-open and the copy button) never come back as clips.
+  Phones do not mark passwords on the clipboard the way desktop password managers do, so with
+  this setting on, a password you copied and then opened Scrip with is sent like any other text.
 - The window respects the status bar, navigation bar, display cutouts and the keyboard, which
   never covers the text field you are typing in.
 
@@ -506,6 +515,9 @@ Permissions: network access and network/Wi-Fi state only.
 - **No sync while the app is closed or in the background.** Android pauses the app soon after
   you leave it. Use a spool so changes reach the phone (and leave it) the next time the app is
   opened. A periodic background job (WorkManager) is planned.
+- **The clipboard is read only while the app is open and focused.** Android lets the focused
+  app read the clipboard, so what you copied elsewhere is added when you come back to Scrip,
+  never while it is in the background.
 - **Large transfers stop when you leave the app.** A file download or upload in progress is
   resumed the next time the app is open (transfers resume where they stopped).
 - **Sharing opens Scrip.** The share is saved in the background, but the app comes to the
@@ -559,6 +571,13 @@ lives in `apps/app/src-tauri/Info.ios.plist`.
   provider).
 - **Sync** runs while the app is open: at once when it starts or comes back to the foreground,
   shortly after each change, and every minute.
+- **Clipboard on open.** The same two opt-in settings as on Android. **Add what I copied when I
+  open Scrip** reads the clipboard once when the app comes to the foreground and adds new text
+  as a clip, and **Copy the newest clip when I open Scrip** puts the newest text or link clip
+  from another device on the clipboard. Text only: images on the clipboard are ignored, and
+  Scrip's own copies never come back as clips.
+  Phones do not mark passwords on the clipboard the way desktop password managers do, so with
+  this setting on, a password you copied and then opened Scrip with is sent like any other text.
 
 ### Drop to Scrip (Shortcuts)
 
@@ -576,6 +595,9 @@ cover the same ground:
 
 - **No sync while the app is closed or in the background.** iOS suspends the app almost at once.
   Use a spool so changes reach the phone (and leave it) the next time the app is opened.
+- **The clipboard is read only while the app is open.** iOS gives apps no background clipboard
+  access, and reading another app's text can show the system's paste prompt: allow pasting for
+  Scrip under Settings › Scrip to skip it.
 - **Large transfers stop when you leave the app.** They resume the next time it opens.
 - **No share sheet.** Use "Open in Scrip" or the Shortcut above.
 - **Opened in place.** A document the system opens in place and does not let Scrip read is
