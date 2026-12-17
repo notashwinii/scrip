@@ -10,28 +10,35 @@
 //!   background (`WindowEvent::Suspended`). iOS suspends an app quickly, so nothing is promised
 //!   while it is closed; the spool covers delivery until the app is opened again.
 //! - **Clipboard on open:** phones only let an app read the clipboard while it is in the
-//!   foreground, so there is no watcher. Two opt-in settings stand in: first, new text on the
-//!   clipboard is added as a clip ([`crate::autopaste`]); then the newest clip from another
-//!   device is copied ([`crate::autocopy`]). Adding first means a copy made on the phone is
-//!   authored here, which the copy step then skips (it never copies a clip this device wrote).
+//!   foreground, so there is no watcher. Two opt-in settings stand in: first, new text or an
+//!   image on the clipboard is added as a clip ([`crate::autopaste`]); then the newest clip from
+//!   another device is copied ([`crate::autocopy`]). Adding first means a copy made on the phone
+//!   is authored here, which the copy step then skips (it never copies a clip this device wrote).
+//!   A foreground opened by a `scrip://` link or an "Open in Scrip" document does not read the
+//!   clipboard at all: the person came for that, not for what they copied before. Android skips
+//!   a clip another app (or Android itself) marked sensitive, and both platforms mark Scrip's own
+//!   writes sensitive or local-only, so they do not leak into other apps or other devices.
 //! - **Links:** `scrip://pair/…`, `scrip://drop?payload=…` and `scrip://import` arrive through
 //!   Tauri's deep-link plugin. A pair link only opens the join form: the person still confirms
 //!   the six-digit code in a system dialog before anything joins.
 //! - **Opened documents:** iOS hands files opened "in Scrip" to [`crate::ios`], which asks
-//!   before adding them.
-//! - Platform halves live in [`crate::android`] (share sheet, content URIs, toasts, device name)
-//!   and [`crate::ios`] (opened files, Inbox import, opener, device name).
+//!   before adding them; so does the outbox "Send to Scrip" leaves behind ([`crate::outbox`]).
+//! - Platform halves live in [`crate::android`] (share sheet, content URIs, the clipboard, the
+//!   Quick Settings tile, toasts, device name) and [`crate::ios`] (the Swift clipboard plugin,
+//!   opened files, Inbox and outbox import, opener, device name).
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use scrip_core::service::{NoPrompts, Request, Response, Service};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
-use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_deep_link::DeepLinkExt;
 use tokio::sync::Notify;
 
+use crate::autocopy::{self, CopyChoice};
+use crate::autopaste::{self, AddChoice, Captured};
 use crate::backend::{Backend, ServiceHandle, ServiceStarter};
 use crate::commands::Scrip;
 use crate::deeplink::{self, Link, PendingInvite};
@@ -61,22 +68,32 @@ const FOCUS_STEP_MAX: Duration = Duration::from_millis(300);
 struct Foreground {
     generation: std::sync::atomic::AtomicU64,
     handled: std::sync::atomic::AtomicU64,
+    /// The app was opened for a link or a document, not to look at what was copied: the next
+    /// clipboard read is skipped.
+    foreign: AtomicBool,
 }
 
 impl Foreground {
     /// Marks a new foreground.
     fn resume(&self) {
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.generation.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Whether the current foreground has not been handled yet; marks it handled when it had
     /// not been.
     fn claim(&self) -> bool {
-        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
-        self.handled
-            .swap(generation, std::sync::atomic::Ordering::SeqCst)
-            != generation
+        let generation = self.generation.load(Ordering::SeqCst);
+        self.handled.swap(generation, Ordering::SeqCst) != generation
+    }
+
+    /// Records that the app was opened by a `scrip://` link or an "Open in Scrip" document.
+    fn note_foreign_entry(&self) {
+        self.foreign.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the current foreground came from one of those, clearing the mark.
+    fn take_foreign_entry(&self) -> bool {
+        self.foreign.swap(false, Ordering::SeqCst)
     }
 }
 
@@ -102,8 +119,10 @@ pub fn run() -> tauri::Result<()> {
     let trigger = Arc::new(SyncTrigger::new(true));
     let rounds = Arc::new(Notify::new());
     let wake = Arc::new(Notify::new());
+    // The clipboard is not Tauri's plugin on a phone: each platform's own half reads and writes
+    // it (text and images), because only it can honour the sensitivity flags and local-only
+    // writes their stores require.
     let mut builder = tauri::Builder::default()
-        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_deep_link::init())
         // The camera is opened only to scan an invite QR code on the join form; the window gets
@@ -117,7 +136,9 @@ pub fn run() -> tauri::Result<()> {
     }
     #[cfg(target_os = "ios")]
     {
-        builder = builder.plugin(tauri_plugin_opener::init());
+        builder = builder
+            .plugin(tauri_plugin_opener::init())
+            .plugin(crate::ios::plugin());
     }
     let app = builder
         .setup({
@@ -299,18 +320,24 @@ async fn on_open_loop(
     }
 }
 
-/// Reads the clipboard once for `foreground` and adds new text as a clip, through the same path
-/// the composer uses (so a lone link becomes a link). Nothing is read twice for one foreground:
-/// Android occasionally delivers the resume that started the app twice, and on iOS every read
-/// may show the system's paste prompt.
+/// Reads the clipboard once for `foreground` and adds new text or a new image as a clip, through
+/// the same path the composer uses (so a lone link becomes a link). Nothing is read twice for one
+/// foreground: Android occasionally delivers the resume that started the app twice, and on iOS
+/// every read may show the system's paste prompt. A foreground that came from a link or an opened
+/// document is not read at all.
 async fn add_copied(
     app: &AppHandle,
     service: &Service,
     settings: &SettingsStore,
 ) -> Result<(), String> {
-    if let Some(foreground) = app.try_state::<Foreground>()
-        && !foreground.claim()
-    {
+    let Some(foreground) = app.try_state::<Foreground>() else {
+        return Ok(());
+    };
+    if !foreground.claim() {
+        return Ok(());
+    }
+    if foreground.take_foreign_entry() {
+        tracing::debug!("the app was opened for a link or a document, not for the clipboard");
         return Ok(());
     }
     #[cfg(target_os = "android")]
@@ -319,14 +346,9 @@ async fn add_copied(
         // is not allowed yet comes back empty or fails, which is skipped like anything else.
         tracing::debug!("no focus before reading the clipboard");
     }
-    // A denied read (the system's paste prompt, refused) is as quiet as an empty clipboard.
-    let clipboard = match app.clipboard().read_text() {
-        Ok(text) => Some(text),
-        Err(e) => {
-            tracing::debug!(error = %e, "reading the clipboard failed");
-            None
-        }
-    };
+    // A denied read (the system's paste prompt, refused) is as quiet as an empty clipboard; a
+    // clip marked sensitive is not read at all on Android.
+    let captured = read_clipboard(app).await;
     let mut prompts = NoPrompts;
     let feed = service
         .handle(
@@ -348,21 +370,74 @@ async fn add_copied(
         .unwrap_or_default();
     let last_written = settings.last_written_hash();
     let last_added = settings.last_auto_added();
-    let Some(choice) = crate::autopaste::decide(
+    let Some(choice) = autopaste::decide(
         settings.auto_add_copied(),
-        clipboard.as_deref(),
+        captured.as_ref(),
         &written,
         last_written.as_deref(),
         last_added.as_deref(),
         &items,
+        scrip_core::now_ms(),
     ) else {
         return Ok(());
     };
-    service
-        .add_text_clip(choice.text)
-        .await
-        .map_err(|e| e.to_string())?;
-    settings.remember_auto_added(&choice.hash)
+    match choice {
+        AddChoice::Text { text, hash } => {
+            service
+                .add_text_clip(text)
+                .await
+                .map_err(|e| e.to_string())?;
+            settings.remember_auto_added(&hash)?;
+        }
+        AddChoice::Image { name, hash } => {
+            let Some(Captured::Image { bytes, .. }) = captured else {
+                return Ok(());
+            };
+            service
+                .add_file_from_bytes(&name, bytes)
+                .await
+                .map_err(|e| e.to_string())?;
+            settings.remember_auto_added(&hash)?;
+        }
+    }
+    Ok(())
+}
+
+/// What the phone's clipboard holds, through its own native half.
+async fn read_clipboard(app: &AppHandle) -> Option<Captured> {
+    #[cfg(target_os = "android")]
+    {
+        crate::android::read_clipboard(app).await
+    }
+    #[cfg(target_os = "ios")]
+    {
+        crate::ios::read_clipboard(app).await
+    }
+}
+
+/// Writes text to the clipboard so the phone treats it as sensitive (Android) and keeps it off
+/// Universal Clipboard (iOS).
+async fn write_clipboard_text(app: &AppHandle, text: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        crate::android::write_text(app, text).await
+    }
+    #[cfg(target_os = "ios")]
+    {
+        crate::ios::write_text(app, text).await
+    }
+}
+
+/// Writes image bytes to the clipboard the same way.
+async fn write_clipboard_image(app: &AppHandle, mime: &str, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        crate::android::write_image(app, mime, bytes).await
+    }
+    #[cfg(target_os = "ios")]
+    {
+        crate::ios::write_image(app, mime, bytes).await
+    }
 }
 
 /// Waits until the window has input focus, or [`FOCUS_WAIT`] passes. Pauses double from
@@ -386,7 +461,8 @@ async fn wait_for_input_focus(app: &AppHandle) -> bool {
 }
 
 /// Reads the feed and copies the clip [`crate::autocopy::choose`] picks, remembering its id and
-/// the text it wrote to the clipboard.
+/// the content it wrote to the clipboard. Text goes in as text (a link without its tracking
+/// parameters); an image goes in as its bytes, which must already be on this device.
 async fn copy_newest(
     app: &AppHandle,
     service: &Service,
@@ -411,25 +487,39 @@ async fn copy_newest(
         )
         .await
         .map_err(|e| e.to_string())?;
-    let Response::Items { items, .. } = feed else {
+    let Response::Items { items, not_here } = feed else {
         return Ok(());
     };
     let last = settings.last_auto_copied();
-    let Some(choice) = crate::autocopy::choose(
+    let Some(choice) = autocopy::choose(
         settings.auto_copy_newest(),
         &status.name,
         last.as_deref(),
         &items,
+        &not_here,
     ) else {
         return Ok(());
     };
-    app.clipboard()
-        .write_text(choice.text.clone())
-        .map_err(|e| format!("copying failed: {e}"))?;
-    // Remember the write before the id: a failed second save only copies this clip once more,
-    // while a missed write would make the next open add Scrip's own copy as a new clip.
-    crate::handlers::note_written(app, &choice.text);
-    settings.remember_auto_copied(&choice.id)
+    match &choice {
+        CopyChoice::Text { text, .. } => {
+            write_clipboard_text(app, text.clone()).await?;
+            // Remember the write before the id: a failed second save only copies this clip once
+            // more, while a missed write would make the next open add Scrip's own copy as a new
+            // clip.
+            crate::handlers::note_written(app, text);
+        }
+        CopyChoice::Image { id, mime } => {
+            let Some(scrip) = app.try_state::<Scrip>() else {
+                return Ok(());
+            };
+            let bytes = scrip.read_image_bytes(id).await.map_err(|e| e.message)?;
+            write_clipboard_image(app, mime, &bytes).await?;
+            // The hash of the bytes, not of the file's name, is what the add-on-open setting
+            // compares against.
+            crate::handlers::note_written_bytes(app, &bytes);
+        }
+    }
+    settings.remember_auto_copied(choice.id())
 }
 
 /// The name other devices see. Android reads the phone's settings; iOS uses its fallback (see
@@ -446,10 +536,13 @@ async fn device_name(app: &AppHandle) -> String {
     }
 }
 
-/// Routes every URL the system opened: `scrip://` links, and files opened in Scrip (iOS).
+/// Routes every URL the system opened: `scrip://` links, and files opened in Scrip (iOS). Any of
+/// these is why the app came to the foreground, so that foreground does not read the clipboard:
+/// the person came for the link or the document, not for what they copied before.
 fn handle_urls(app: &AppHandle, urls: Vec<url::Url>) {
     for url in urls {
         if url.scheme() == "file" {
+            note_foreign_entry(app);
             #[cfg(target_os = "ios")]
             {
                 let app = app.clone();
@@ -461,6 +554,7 @@ fn handle_urls(app: &AppHandle, urls: Vec<url::Url>) {
         }
         match deeplink::parse(url.as_str()) {
             Ok(Link::Pair { ticket }) => {
+                note_foreign_entry(app);
                 if let Some(pending) = app.try_state::<PendingInvite>() {
                     pending.set(ticket.clone());
                 }
@@ -469,10 +563,12 @@ fn handle_urls(app: &AppHandle, urls: Vec<url::Url>) {
                 }
             }
             Ok(Link::Drop { text }) => {
+                note_foreign_entry(app);
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move { drop_text(app, text).await });
             }
             Ok(Link::Import) => {
+                note_foreign_entry(app);
                 #[cfg(target_os = "ios")]
                 {
                     let app = app.clone();
@@ -483,6 +579,13 @@ fn handle_urls(app: &AppHandle, urls: Vec<url::Url>) {
             }
             Err(e) => tracing::info!(link = %url, reason = e.message(), "ignored link"),
         }
+    }
+}
+
+/// Marks the next clipboard read as one the person did not open the app for.
+fn note_foreign_entry(app: &AppHandle) {
+    if let Some(foreground) = app.try_state::<Foreground>() {
+        foreground.note_foreign_entry();
     }
 }
 

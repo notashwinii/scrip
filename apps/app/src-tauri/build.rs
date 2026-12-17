@@ -2,6 +2,14 @@
 //! `capabilities/default.json`); anything not granted cannot be invoked from the frontend.
 
 fn main() {
+    // On iOS the app's own Swift (`ios/Swift`) is compiled by Xcode into the app target, so the
+    // `init_plugin_scrip_native` that `ios::plugin` calls only exists when the app itself links.
+    // Cargo still builds this crate's `cdylib` for the same target, and that link would fail on
+    // that one symbol; leaving it to be resolved when something loads the dylib is harmless,
+    // because iOS runs the static library the app links, never the dylib.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
+        println!("cargo::rustc-link-arg-cdylib=-Wl,-undefined,dynamic_lookup");
+    }
     let commands = &[
         "connect",
         "status",

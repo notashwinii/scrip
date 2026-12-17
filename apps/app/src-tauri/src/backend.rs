@@ -220,6 +220,42 @@ impl Backend {
         }
     }
 
+    /// Reads an image file item's bytes into memory for the clipboard, when they are on this
+    /// device. Only the in-process service has this: the phone's copy-on-open setting looks at
+    /// the feed first and never waits for a download, so a missing blob is refused rather than
+    /// fetched here.
+    pub async fn read_image_bytes(&self, id: &str) -> CommandResult<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let cap = scrip_core::clipboard::MAX_IMAGE_BYTES;
+        match self {
+            #[cfg(all(unix, desktop))]
+            Self::Socket { .. } => Err(CommandError::failed(
+                "reading an image into memory needs the in-process service",
+            )),
+            Self::InProcess(handle) => {
+                let service = handle.get().await?;
+                let (_, blob, mut reader) = service.open_file(id).await?;
+                if blob.size > cap {
+                    return Err(CommandError::failed(format!(
+                        "the image is larger than {} MiB",
+                        cap / (1024 * 1024)
+                    )));
+                }
+                let mut bytes = Vec::new();
+                (&mut reader).take(cap + 1).read_to_end(&mut bytes).await?;
+                if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > cap {
+                    return Err(CommandError::failed(
+                        "the stored image is larger than it says",
+                    ));
+                }
+                if bytes.len() as u64 != blob.size {
+                    return Err(CommandError::failed("the stored image is incomplete"));
+                }
+                Ok(bytes)
+            }
+        }
+    }
+
     /// Writes file item `id` into `out`, an already open destination (a document the person
     /// created through the system's file picker, which hands over a descriptor rather than a
     /// path). Only the in-process service writes this way. Returns the bytes written.

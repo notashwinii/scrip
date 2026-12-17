@@ -1,34 +1,60 @@
 //! The iOS half of the mobile shell (the shared Android/iOS shell is [`crate::mobile`]).
 //!
 //! A free Apple ID cannot use App Groups, so there is no Share Extension: Scrip receives what
-//! the person opens "in Scrip" (`CFBundleDocumentTypes`), and the "Drop to Scrip" Shortcut can
-//! leave files in `On My iPhone/Scrip/Inbox` (`UIFileSharingEnabled`) and then open
-//! `scrip://import`. Text and links from the Shortcut arrive as `scrip://drop?payload=…`.
+//! the person opens "in Scrip" (`CFBundleDocumentTypes`), and "Send to Scrip" (an App Intent)
+//! leaves its payload in the app's outbox and opens the app (see [`crate::outbox`]).
 //!
-//! Every path is confirmed in a system dialog before anything is read or saved. A file the
-//! system opened in place may be security-scoped: if it cannot be read without a scope the
-//! import reports that, and the Inbox route stays available. What an import achieved, and why
-//! anything was refused, is shown in a system message: on iOS the window may be behind Files or
-//! Messages, so a log line alone would leave the person with no answer.
+//! - **The clipboard** goes through the Swift plugin (`ios/Swift/ScripNativePlugin.swift`), not
+//!   through a generic clipboard API: the native side checks `hasStrings`/`hasImages` before
+//!   reading (so an empty clipboard costs no paste prompt), and every write is local-only
+//!   (`UIPasteboard.OptionsKey.localOnly`), so what Scrip copies does not follow the person to
+//!   another device through Universal Clipboard. An image is handed over as a file in the app's
+//!   cache (see [`crate::clipboard_image`]).
+//! - **Opened documents and the Inbox** are confirmed in a system dialog before anything is read
+//!   or saved; so is what the outbox holds. A file the system opened in place may be
+//!   security-scoped: if it cannot be read without a scope the import reports that, and the Inbox
+//!   route stays available.
+//!
+//! What an import achieved, and why anything was refused, is shown in a system message: on iOS
+//! the window may be behind Files or Messages, so a log line alone would leave the person with no
+//! answer.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tauri::{AppHandle, Manager};
+use tauri::plugin::{PluginHandle, TauriPlugin};
+use tauri::{AppHandle, Manager, Wry};
 use tauri_plugin_dialog::{
     DialogExt, FilePath, MessageDialogButtons, MessageDialogKind, PickerMode,
 };
 use tauri_plugin_opener::OpenerExt;
 
+use crate::autopaste::Captured;
+use crate::clipboard_image::{self, Reply};
 use crate::commands::Scrip;
 use crate::error::{CommandError, CommandResult};
 use crate::share;
 use crate::view::ItemView;
 
+#[cfg(target_os = "ios")]
+tauri::ios_plugin_binding!(init_plugin_scrip_native);
+
 /// The name other devices see. `UIDevice.name` needs an entitlement newer iOS versions do not
 /// grant to free Apple IDs, so this starts as `iPhone`; a setting can override it later.
 pub(crate) fn device_name() -> String {
     crate::inprocess::device_name(None, None, None)
+}
+
+/// Registers the Swift plugin: the clipboard image and text commands live there, because
+/// `UIPasteboard` has no Rust-safe API and its writes must be local-only.
+pub(crate) fn plugin() -> TauriPlugin<Wry> {
+    tauri::plugin::Builder::new("scrip-native")
+        .setup(|app, api| {
+            let handle = api.register_ios_plugin(init_plugin_scrip_native)?;
+            app.manage(Native(handle));
+            Ok(())
+        })
+        .build()
 }
 
 /// Creates the Inbox the Shortcut (and "Open in Scrip") writes into, so it is visible in the
@@ -47,6 +73,58 @@ pub(crate) fn inbox_dir(app: &AppHandle) -> Option<PathBuf> {
         .document_dir()
         .ok()
         .map(|documents| documents.join("Inbox"))
+}
+
+/// What the clipboard holds, or `None` when there is nothing to read (the Swift side checks
+/// `hasStrings`/`hasImages` first, so an empty clipboard costs no paste prompt).
+pub(crate) async fn read_clipboard(app: &AppHandle) -> Option<Captured> {
+    let native = native(app)?;
+    let dir = clipboard_image::clipboard_dir(app)?;
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::debug!(path = %dir.display(), error = %e, "cannot create the clipboard directory");
+        return None;
+    }
+    let reply = match native.read_clipboard(&dir).await {
+        Ok(reply) => reply,
+        Err(e) => {
+            tracing::debug!(error = %e, "reading the clipboard failed");
+            return None;
+        }
+    };
+    match reply {
+        Reply::Empty => None,
+        Reply::Text { text } => Some(Captured::Text(text)),
+        Reply::Image { mime, path, size } => {
+            match clipboard_image::read(&dir, &mime, &path, size) {
+                Ok(bytes) => Some(Captured::Image { mime, bytes }),
+                Err(e) => {
+                    tracing::debug!(error = %e, "the clipboard image could not be read");
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Puts text on the clipboard, local-only, through the Swift plugin.
+pub(crate) async fn write_text(app: &AppHandle, text: String) -> Result<(), String> {
+    let native = native(app).ok_or_else(|| "the clipboard cannot be written here".to_owned())?;
+    native
+        .write_clipboard_text(&text)
+        .await
+        .map_err(|e| format!("copying failed: {e}"))
+}
+
+/// Puts image bytes on the clipboard, local-only, through the Swift plugin.
+pub(crate) async fn write_image(app: &AppHandle, mime: &str, bytes: &[u8]) -> Result<(), String> {
+    let native = native(app).ok_or_else(|| "the clipboard cannot be written here".to_owned())?;
+    let dir = clipboard_image::clipboard_dir(app)
+        .ok_or_else(|| "the app's cache is not available".to_owned())?;
+    let path = clipboard_image::write(&dir, mime, bytes)?;
+    native
+        .write_clipboard_image(&path, mime)
+        .await
+        .map_err(|e| format!("copying failed: {e}"))
 }
 
 /// Lets the person pick files (or, with `photos`, photos and videos in the system photo picker,
@@ -189,5 +267,69 @@ fn path_of(file: FilePath) -> CommandResult<PathBuf> {
         FilePath::Url(url) => url
             .to_file_path()
             .map_err(|()| CommandError::failed("that file cannot be opened here")),
+    }
+}
+
+/// The Swift side: the clipboard, through `ScripNativePlugin.swift`.
+#[derive(Clone)]
+struct Native(PluginHandle<Wry>);
+
+fn native(app: &AppHandle) -> Option<Native> {
+    app.try_state::<Native>().map(|n| n.inner().clone())
+}
+
+#[derive(serde::Serialize)]
+struct ClipboardDirArgs<'a> {
+    dir: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct WriteTextArgs<'a> {
+    text: &'a str,
+}
+
+#[derive(serde::Serialize)]
+struct WriteImageArgs<'a> {
+    path: &'a str,
+    mime: &'a str,
+}
+
+impl Native {
+    async fn read_clipboard(
+        &self,
+        dir: &std::path::Path,
+    ) -> Result<Reply, tauri::plugin::mobile::PluginInvokeError> {
+        let dir = dir.to_string_lossy();
+        self.0
+            .run_mobile_plugin_async("readClipboard", ClipboardDirArgs { dir: &dir })
+            .await
+    }
+
+    async fn write_clipboard_text(
+        &self,
+        text: &str,
+    ) -> Result<(), tauri::plugin::mobile::PluginInvokeError> {
+        self.0
+            .run_mobile_plugin_async::<serde::de::IgnoredAny>(
+                "writeClipboardText",
+                WriteTextArgs { text },
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn write_clipboard_image(
+        &self,
+        path: &std::path::Path,
+        mime: &str,
+    ) -> Result<(), tauri::plugin::mobile::PluginInvokeError> {
+        let path = path.to_string_lossy();
+        self.0
+            .run_mobile_plugin_async::<serde::de::IgnoredAny>(
+                "writeClipboardImage",
+                WriteImageArgs { path: &path, mime },
+            )
+            .await
+            .map(|_| ())
     }
 }

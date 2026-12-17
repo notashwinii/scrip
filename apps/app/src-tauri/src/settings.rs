@@ -16,15 +16,15 @@ pub const FILE_NAME: &str = "settings.json";
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LocalSettings {
-    /// Copy the newest text or link clip from another device when the app opens.
+    /// Copy the newest text, link or image clip from another device when the app opens.
     pub auto_copy_newest: bool,
     /// The last clip id copied that way, so a resume does not copy it again.
     pub last_auto_copied: Option<String>,
-    /// Add text found on the clipboard as a clip when the app opens.
+    /// Add what the clipboard holds (text or an image) as a clip when the app opens.
     pub auto_add_copied: bool,
-    /// Hash of the text that setting added last, so a restart does not add it again.
+    /// Hash of the content that setting added last, so a restart does not add it again.
     pub last_auto_added: Option<String>,
-    /// Hash of the last text the app put on the clipboard itself, so opening the app does not
+    /// Hash of the last content the app put on the clipboard itself, so opening the app does not
     /// turn Scrip's own copy (copy-on-open or the copy button) back into a clip.
     pub last_written_hash: Option<String>,
 }
@@ -108,7 +108,8 @@ impl SettingsStore {
         Ok(())
     }
 
-    /// Records the hash of the text added from the clipboard, so a restart does not add it again.
+    /// Records the hash of the content added from the clipboard, so a restart does not add it
+    /// again.
     pub fn remember_auto_added(&self, hash: &str) -> Result<(), String> {
         let mut state = self.lock();
         let previous = state.last_auto_added.take();
@@ -124,7 +125,7 @@ impl SettingsStore {
         self.lock().last_written_hash.clone()
     }
 
-    /// Records the hash of text the app put on the clipboard itself.
+    /// Records the hash of content the app put on the clipboard itself.
     pub fn remember_written(&self, hash: &str) -> Result<(), String> {
         let mut state = self.lock();
         let previous = state.last_written_hash.take();

@@ -13,12 +13,16 @@
 //! - [`settings`]: settings that belong to this device only (never synced).
 //! - [`autocopy`]: choosing the clip to copy when a phone opens the app.
 //! - [`autopaste`]: deciding what a phone adds from its clipboard when the app opens.
+//! - [`clipboard_image`]: one clipboard image, checked and moved between a phone's native half
+//!   and this process.
 //! - Desktop only: `daemon` starts `scripd` when nothing answers on the socket; `desktop` is
 //!   the window and tray.
 //! - Mobile only: `mobile` is the shared Android/iOS shell; `android` adds the Kotlin plugin
-//!   (share inbox, content URIs, toasts); `ios` adds documents opened in place and links.
+//!   (share inbox, content URIs, the clipboard, the Quick Settings tile, toasts); `ios` adds the
+//!   Swift clipboard plugin, documents opened in place and outbox import.
 
 pub mod backend;
+pub mod clipboard_image;
 pub mod commands;
 #[cfg(desktop)]
 pub mod daemon;
