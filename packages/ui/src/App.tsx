@@ -8,6 +8,7 @@ import { PairingDialog } from "./components/Pairing.js";
 import { Scratchpad } from "./components/Scratchpad.js";
 import { SettingsDialog } from "./components/Settings.js";
 import { StatusBar } from "./components/StatusBar.js";
+import { trackFocusMode } from "./focus.js";
 import { sortFeed } from "./format.js";
 
 export interface ScripAppProps {
@@ -86,6 +87,9 @@ export function ScripApp({
   /** Bumped around every scratchpad save, so a read that raced a save is discarded. */
   const padEpoch = useRef(0);
   const up = connection.state === "up";
+
+  // One ring for keyboard users, none for a clicked text field (see `focus.ts`).
+  useEffect(() => trackFocusMode(), []);
 
   const lost = useCallback((error: unknown): boolean => {
     const e = toApiError(error);

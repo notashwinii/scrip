@@ -9,6 +9,7 @@
  */
 
 import "./styles.css";
+import { trackFocusMode } from "@scrip/ui/focus";
 import {
   age,
   avatarInitials,
@@ -38,6 +39,9 @@ import { sanitizeFileName } from "./names.js";
 import { Room, type RoomItem } from "./room.js";
 import { SpoolError, xhrPut } from "./spool.js";
 import { browserStorage, wipeExpired } from "./storage.js";
+
+// One ring for keyboard users, none for a clicked text field (see components.css).
+trackFocusMode();
 
 const POLL_MS = 5000;
 

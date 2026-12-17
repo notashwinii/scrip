@@ -40,10 +40,32 @@
     transition: background-color var(--duration-fast) ease;
   }
 
-  .composer-surface:focus-within,
-  .pad-surface:focus-within {
+  /*
+   * A surface that holds a focused control gets a quiet fill change, and a loud ring only when
+   * the focus came from the keyboard. Clicking a text field makes it match `:focus-visible` in
+   * some browsers (it accepts typing), so the page tracks the last input way (see `focus.ts`)
+   * and the ring waits for `data-focus-mode` to say keyboard, or to be absent.
+   */
+  :is(.composer-surface, .pad-surface):focus-within {
+    background-color: var(--surface-hover);
+  }
+
+  html:not([data-focus-mode="pointer"]) :is(.composer-surface, .pad-surface):has(:focus-visible) {
     outline: var(--focus-ring-width) solid var(--accent);
     outline-offset: var(--focus-ring-offset);
+  }
+
+  /* Without `:has`, fall back to any focus inside the surface. */
+  @supports not selector(:has(*)) {
+    html:not([data-focus-mode="pointer"]) :is(.composer-surface, .pad-surface):focus-within {
+      outline: var(--focus-ring-width) solid var(--accent);
+      outline-offset: var(--focus-ring-offset);
+    }
+  }
+
+  /* The surface carries the one ring: none of the controls inside it draw another. */
+  :is(.composer-surface, .pad-surface) :focus-visible {
+    outline: none;
   }
 
   .composer-textarea {

@@ -8,6 +8,7 @@
     "./components.css": "./src/components.css",
     "./styles.css": "./src/styles.css",
     "./text": "./src/text.ts",
+    "./focus": "./src/focus.ts",
     "./tokens.css": "./src/tokens.css"
   },
   "scripts": {

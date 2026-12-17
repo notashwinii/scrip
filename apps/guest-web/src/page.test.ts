@@ -197,6 +197,16 @@ describe("page hardening", () => {
     expect(css).not.toMatch(/--text-\d+\s*:/);
   });
 
+  it("shows one keyboard-only composer ring", () => {
+    const read = (path: string): string => readFileSync(new URL(path, import.meta.url), "utf8");
+    const shared = read("../../../packages/ui/src/components.css");
+    // The ring sits on the surface, and only while focus came from the keyboard.
+    expect(shared).toMatch(/html:not\(\[data-focus-mode="pointer"\]\)[^{]*:has\(:focus-visible\)/);
+    expect(shared).toMatch(/@supports not selector\(:has\(\*\)\)/);
+    // The guest page's unlayered global ring must not outline the inner control too.
+    expect(read("./styles.css")).toContain(".composer-surface :focus-visible");
+  });
+
   it("never parses room content as HTML and makes no third-party requests", () => {
     const dir = new URL(".", import.meta.url);
     for (const name of readdirSync(dir)) {

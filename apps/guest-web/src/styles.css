@@ -35,6 +35,14 @@ body {
   outline-offset: var(--focus-ring-offset);
 }
 
+/*
+ * The composer draws its one focus ring on the surrounding surface (see components.css). This
+ * page's global rule above is unlayered, so it would otherwise win inside the composer too.
+ */
+.composer-surface :focus-visible {
+  outline: none;
+}
+
 ::selection {
   background: var(--selection);
 }
