@@ -41,17 +41,47 @@ describe("SettingsDialog", () => {
     expect(await screen.findByLabelText(addLabel)).toBeInTheDocument();
   });
 
-  it("says what the phone's clipboard limits are", async () => {
+  it("says what the phone's clipboard reads and where the content goes", async () => {
+    renderSettings({ ...createMockApi(), embedded: true });
+    await screen.findByText(/Copies other apps mark as sensitive are skipped\./);
+    expect(
+      screen.getByText("Phones only let apps read the clipboard while they are open."),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /Scrip adds text you copied in any app — including passwords — to your feed/,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Copies other apps mark as sensitive are skipped\./),
+    ).toBeInTheDocument();
+    // The iPhone's paste prompt has nothing to do with Android.
+    expect(screen.queryByText(/allow pasting in Settings/)).toBeNull();
+  });
+
+  it("mentions the iPhone paste prompt only on iOS", async () => {
+    renderSettings({
+      ...createMockApi(),
+      embedded: true,
+      mobileSettings: async () => ({
+        autoCopyNewest: false,
+        autoAddCopied: false,
+        platform: "ios",
+      }),
+    });
+    await screen.findByText(/allow pasting in Settings › Scrip to skip the prompt\./);
+    expect(screen.queryByText(/mark as sensitive/)).toBeNull();
+  });
+
+  it("says images are read too, not only text", async () => {
     renderSettings({ ...createMockApi(), embedded: true });
     await screen.findByLabelText(addLabel);
     expect(
       screen.getByText(
-        "Phones only let apps read the clipboard while they are open. On iPhone, allow pasting in Settings › Scrip to skip the prompt.",
+        "Text, links and images from your other devices. Other files are never copied.",
       ),
     ).toBeInTheDocument();
-    expect(
-      screen.getByText("Text only: images on the clipboard are not read."),
-    ).toBeInTheDocument();
+    expect(screen.queryByText(/Text only/)).toBeNull();
   });
 
   it("reads the setting from this device and writes a change back", async () => {

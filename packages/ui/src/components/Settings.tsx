@@ -32,6 +32,7 @@ export function SettingsDialog({
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [autoCopy, setAutoCopy] = useState<boolean | null>(null);
   const [autoAdd, setAutoAdd] = useState<boolean | null>(null);
+  const [platform, setPlatform] = useState<"android" | "ios" | "desktop" | null>(null);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const mobile =
@@ -61,6 +62,7 @@ export function SettingsDialog({
         if (live) {
           setAutoCopy(settings.autoCopyNewest);
           setAutoAdd(settings.autoAddCopied);
+          setPlatform(settings.platform ?? null);
         }
       },
       (e: unknown) => live && setSettingsError(toApiError(e).message),
@@ -192,7 +194,7 @@ export function SettingsDialog({
             />
           </label>
           <p className="mt-1.5 text-[12px] text-muted">
-            Text and links from your other devices. Files are never copied.
+            Text, links and images from your other devices. Other files are never copied.
           </p>
           <label
             htmlFor={`${id}-auto-add`}
@@ -209,11 +211,15 @@ export function SettingsDialog({
             />
           </label>
           <p className="mt-1.5 text-[12px] text-muted">
-            Phones only let apps read the clipboard while they are open. On iPhone, allow pasting in
-            Settings › Scrip to skip the prompt.
+            Phones only let apps read the clipboard while they are open.
+            {platform === "ios"
+              ? " On iPhone, allow pasting in Settings › Scrip to skip the prompt."
+              : ""}
           </p>
           <p className="mt-1.5 text-[12px] text-muted">
-            Text only: images on the clipboard are not read.
+            Scrip adds text you copied in any app — including passwords — to your feed, so it
+            reaches your other devices.
+            {platform === "android" ? " Copies other apps mark as sensitive are skipped." : ""}
           </p>
           {settingsError !== null && (
             <p role="alert" className="mt-1.5 text-[13px] text-ink">

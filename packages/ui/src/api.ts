@@ -76,10 +76,12 @@ export interface SyncReport {
 
 /** Settings kept on this device only (a phone shows them in its Settings dialog). */
 export interface MobileSettings {
-  /** Copy the newest text or link from another device when the app opens. */
+  /** Copy the newest text, link or image from another device when the app opens. */
   readonly autoCopyNewest: boolean;
-  /** Add text found on the clipboard as a clip when the app opens (text only). */
+  /** Add text or an image found on the clipboard as a clip when the app opens. */
   readonly autoAddCopied: boolean;
+  /** Which phone this is, so the dialog can word its clipboard hints for it. */
+  readonly platform?: "android" | "ios" | "desktop";
 }
 
 export interface PairingCode {
