@@ -52,6 +52,31 @@
             </intent-filter>
         </activity>
 
+        <!-- The Quick Settings tile "Send to Scrip": it only starts the silent activity below
+             (Android 14 needs the PendingIntent form of startActivityAndCollapse). The system
+             binds it with BIND_QUICK_SETTINGS_TILE, so no other app can. -->
+        <service
+            android:name=".ScripTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_tile_send"
+            android:label="@string/tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- The tile's half: no UI and no place in recents. It reads the clipboard only after
+             the tile is tapped, while it has window focus, and then opens Scrip to confirm what
+             arrived. Only the tile starts it, so it is not exported. -->
+        <activity
+            android:name=".ClipboardActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.scrip_app.Clipboard" />
+
         <provider
           android:name="androidx.core.content.FileProvider"
           android:authorities="${applicationId}.fileprovider"

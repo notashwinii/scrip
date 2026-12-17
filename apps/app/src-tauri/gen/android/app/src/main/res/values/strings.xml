@@ -2,4 +2,9 @@
     <string name="app_name">"Scrip"</string>
     <string name="main_activity_title">"Scrip"</string>
     <string name="share_label">"Scrip"</string>
+    <string name="tile_label">"Send to Scrip"</string>
+    <string name="tile_sent">"Sent to Scrip"</string>
+    <string name="tile_empty">"Nothing to send"</string>
+    <string name="tile_sensitive">"Nothing sent: this copy is marked sensitive"</string>
+    <string name="tile_failed">"Could not open Scrip"</string>
 </resources>
