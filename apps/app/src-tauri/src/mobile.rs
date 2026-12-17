@@ -9,6 +9,11 @@
 //!   foreground, at once when it comes back (`WindowEvent::Resumed`), and pauses in the
 //!   background (`WindowEvent::Suspended`). iOS suspends an app quickly, so nothing is promised
 //!   while it is closed; the spool covers delivery until the app is opened again.
+//! - **Clipboard on open:** phones only let an app read the clipboard while it is in the
+//!   foreground, so there is no watcher. Two opt-in settings stand in: first, new text on the
+//!   clipboard is added as a clip ([`crate::autopaste`]); then the newest clip from another
+//!   device is copied ([`crate::autocopy`]). Adding first means a copy made on the phone is
+//!   authored here, which the copy step then skips (it never copies a clip this device wrote).
 //! - **Links:** `scrip://pair/…`, `scrip://drop?payload=…` and `scrip://import` arrive through
 //!   Tauri's deep-link plugin. A pair link only opens the join form: the person still confirms
 //!   the six-digit code in a system dialog before anything joins.
@@ -37,8 +42,60 @@ use crate::share::{self, PromptGate, SharedEntry};
 
 /// How long a resume waits for the sync round it started before looking at the feed anyway.
 const AUTO_COPY_WAIT: Duration = Duration::from_secs(2);
-/// Feed entries scanned for the newest clip (newest wins regardless of list order).
+/// Feed entries scanned for the newest clip, and for text that is already in the mesh (newest
+/// wins regardless of list order).
 const AUTO_COPY_SCAN: u32 = 50;
+/// How long a clipboard read waits for the window to take input focus on Android.
+#[cfg(target_os = "android")]
+const FOCUS_WAIT: Duration = Duration::from_millis(1500);
+/// The first pause between focus checks; it doubles up to [`FOCUS_STEP_MAX`].
+#[cfg(target_os = "android")]
+const FOCUS_STEP: Duration = Duration::from_millis(25);
+#[cfg(target_os = "android")]
+const FOCUS_STEP_MAX: Duration = Duration::from_millis(300);
+
+/// Which foreground the clipboard was read for. The first start and every resume begin one; a
+/// repeated resume (the system sometimes delivers the one that started the app twice) does not
+/// make it read twice.
+#[derive(Debug, Default)]
+struct Foreground {
+    generation: std::sync::atomic::AtomicU64,
+    handled: std::sync::atomic::AtomicU64,
+}
+
+impl Foreground {
+    /// Marks a new foreground.
+    fn resume(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the current foreground has not been handled yet; marks it handled when it had
+    /// not been.
+    fn claim(&self) -> bool {
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        self.handled
+            .swap(generation, std::sync::atomic::Ordering::SeqCst)
+            != generation
+    }
+}
+
+/// Whether the window has input focus. Android only lets the focused app read the clipboard, and
+/// focus arrives after `Resumed`, so the first read waits for this.
+#[cfg(target_os = "android")]
+#[derive(Debug, Default)]
+struct WindowFocus(std::sync::atomic::AtomicBool);
+
+#[cfg(target_os = "android")]
+impl WindowFocus {
+    fn set(&self, focused: bool) {
+        self.0.store(focused, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn is_focused(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 
 /// Runs the app on a phone until the system ends it.
 pub fn run() -> tauri::Result<()> {
@@ -75,10 +132,15 @@ pub fn run() -> tauri::Result<()> {
                 app.manage(scrip);
                 app.manage(PromptGate::default());
                 app.manage(PendingInvite::default());
+                app.manage(crate::autopaste::Written::default());
+                app.manage(Foreground::default());
                 let settings = Arc::new(SettingsStore::open(&data));
                 app.manage(settings.clone());
                 #[cfg(target_os = "android")]
-                crate::android::setup(app)?;
+                {
+                    app.manage(WindowFocus::default());
+                    crate::android::setup(app)?;
+                }
 
                 // A link that opened the app before the window existed is taken once by
                 // `take_invite`; one opened while it runs is also emitted here.
@@ -115,12 +177,14 @@ pub fn run() -> tauri::Result<()> {
         } = event
         {
             trigger.resume();
-            // A resume syncs at once; copy the newest clip once that round settles.
+            if let Some(foreground) = app.try_state::<Foreground>() {
+                foreground.resume();
+            }
+            // A resume syncs at once; add what was copied, then copy the newest clip once that
+            // round settles.
             wake.notify_one();
             #[cfg(target_os = "android")]
             tauri::async_runtime::spawn(crate::android::take_shares(app.clone()));
-            #[cfg(not(target_os = "android"))]
-            let _ = app;
         }
         if let RunEvent::WindowEvent {
             event: WindowEvent::Suspended,
@@ -128,6 +192,17 @@ pub fn run() -> tauri::Result<()> {
         } = event
         {
             trigger.suspend();
+        }
+        // Android only lets the app with input focus read the clipboard, and focus arrives after
+        // `Resumed`, so the first read waits for it.
+        #[cfg(target_os = "android")]
+        if let RunEvent::WindowEvent {
+            event: WindowEvent::Focused(focused),
+            ..
+        } = event
+            && let Some(focus) = app.try_state::<WindowFocus>()
+        {
+            focus.set(focused);
         }
     });
     Ok(())
@@ -155,7 +230,7 @@ async fn start(
         SYNC_INTERVAL,
         Some(rounds.clone()),
     ));
-    tauri::async_runtime::spawn(auto_copy_loop(
+    tauri::async_runtime::spawn(on_open_loop(
         app.clone(),
         service,
         settings,
@@ -164,6 +239,9 @@ async fn start(
         wake.clone(),
     ));
     // First start counts as coming to the foreground.
+    if let Some(foreground) = app.try_state::<Foreground>() {
+        foreground.resume();
+    }
     wake.notify_one();
     #[cfg(target_os = "android")]
     crate::android::after_start(&app).await;
@@ -171,9 +249,11 @@ async fn start(
     crate::ios::after_start(&app);
 }
 
-/// Copies the newest clip from another device after a resume (and on first start), when the
-/// person turned the setting on. Waits for the sync round the resume started, or two seconds.
-async fn auto_copy_loop(
+/// Runs the clipboard steps of a foreground (first start and every resume), on the settings the
+/// person turned on. The clipboard is read first, then the newest clip is copied, so text copied
+/// on the phone is added here and the copy step then skips it (a clip this device wrote is never
+/// copied).
+async fn on_open_loop(
     app: AppHandle,
     service: Arc<Service>,
     settings: Arc<SettingsStore>,
@@ -183,11 +263,27 @@ async fn auto_copy_loop(
 ) {
     loop {
         wake.notified().await;
-        if !settings.auto_copy_newest() {
+        if !trigger.is_foreground() {
+            continue;
+        }
+        let copy_on = settings.auto_copy_newest();
+        // Register for the round the resume started before the clipboard step, so a round that
+        // settles while the clipboard is being read is not missed.
+        let round = rounds.notified();
+        tokio::pin!(round);
+        if copy_on {
+            let _ = round.as_mut().enable();
+        }
+        if settings.auto_add_copied()
+            && let Err(e) = add_copied(&app, &service, &settings).await
+        {
+            tracing::debug!(error = %e, "adding the clipboard on open failed");
+        }
+        if !copy_on {
             continue;
         }
         tokio::select! {
-            () = rounds.notified() => {}
+            () = &mut round => {}
             () = tokio::time::sleep(AUTO_COPY_WAIT) => {}
         }
         // The app may have gone back to the background while the round ran.
@@ -200,7 +296,94 @@ async fn auto_copy_loop(
     }
 }
 
-/// Reads the feed and copies the clip [`crate::autocopy::choose`] picks, remembering its id.
+/// Reads the clipboard once for `foreground` and adds new text as a clip, through the same path
+/// the composer uses (so a lone link becomes a link). Nothing is read twice for one foreground:
+/// Android occasionally delivers the resume that started the app twice, and on iOS every read
+/// may show the system's paste prompt.
+async fn add_copied(
+    app: &AppHandle,
+    service: &Service,
+    settings: &SettingsStore,
+) -> Result<(), String> {
+    if let Some(foreground) = app.try_state::<Foreground>()
+        && !foreground.claim()
+    {
+        return Ok(());
+    }
+    #[cfg(target_os = "android")]
+    if !wait_for_input_focus(app).await {
+        // Read anyway: the window may be focused without the event reaching us, and a read that
+        // is not allowed yet comes back empty or fails, which is skipped like anything else.
+        tracing::debug!("no focus before reading the clipboard");
+    }
+    // A denied read (the system's paste prompt, refused) is as quiet as an empty clipboard.
+    let clipboard = match app.clipboard().read_text() {
+        Ok(text) => Some(text),
+        Err(e) => {
+            tracing::debug!(error = %e, "reading the clipboard failed");
+            None
+        }
+    };
+    let mut prompts = NoPrompts;
+    let feed = service
+        .handle(
+            Request::List {
+                limit: AUTO_COPY_SCAN,
+                query: None,
+                kinds: None,
+            },
+            &mut prompts,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let Response::Items { items, .. } = feed else {
+        return Ok(());
+    };
+    let written = app
+        .try_state::<crate::autopaste::Written>()
+        .map(|written| written.hashes())
+        .unwrap_or_default();
+    let last_written = settings.last_written_hash();
+    let last_added = settings.last_auto_added();
+    let Some(choice) = crate::autopaste::decide(
+        settings.auto_add_copied(),
+        clipboard.as_deref(),
+        &written,
+        last_written.as_deref(),
+        last_added.as_deref(),
+        &items,
+    ) else {
+        return Ok(());
+    };
+    service
+        .add_text_clip(choice.text)
+        .await
+        .map_err(|e| e.to_string())?;
+    settings.remember_auto_added(&choice.hash)
+}
+
+/// Waits until the window has input focus, or [`FOCUS_WAIT`] passes. Pauses double from
+/// [`FOCUS_STEP`] up to [`FOCUS_STEP_MAX`], so focus that arrives at once costs one short wait.
+#[cfg(target_os = "android")]
+async fn wait_for_input_focus(app: &AppHandle) -> bool {
+    let Some(focus) = app.try_state::<WindowFocus>() else {
+        return true;
+    };
+    let start = tokio::time::Instant::now();
+    let mut step = FOCUS_STEP;
+    while !focus.is_focused() {
+        let left = FOCUS_WAIT.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return false;
+        }
+        tokio::time::sleep(step.min(left)).await;
+        step = (step * 2).min(FOCUS_STEP_MAX);
+    }
+    true
+}
+
+/// Reads the feed and copies the clip [`crate::autocopy::choose`] picks, remembering its id and
+/// the text it wrote to the clipboard.
 async fn copy_newest(
     app: &AppHandle,
     service: &Service,
@@ -238,8 +421,11 @@ async fn copy_newest(
         return Ok(());
     };
     app.clipboard()
-        .write_text(choice.text)
+        .write_text(choice.text.clone())
         .map_err(|e| format!("copying failed: {e}"))?;
+    // Remember the write before the id: a failed second save only copies this clip once more,
+    // while a missed write would make the next open add Scrip's own copy as a new clip.
+    crate::handlers::note_written(app, &choice.text);
     settings.remember_auto_copied(&choice.id)
 }
 

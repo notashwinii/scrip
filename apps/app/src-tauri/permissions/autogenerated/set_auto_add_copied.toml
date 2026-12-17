@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-auto-add-copied"
+description = "Enables the set_auto_add_copied command without any pre-configured scope."
+commands.allow = ["set_auto_add_copied"]
+
+[[permission]]
+identifier = "deny-set-auto-add-copied"
+description = "Denies the set_auto_add_copied command without any pre-configured scope."
+commands.deny = ["set_auto_add_copied"]

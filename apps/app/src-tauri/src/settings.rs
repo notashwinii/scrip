@@ -20,6 +20,13 @@ pub struct LocalSettings {
     pub auto_copy_newest: bool,
     /// The last clip id copied that way, so a resume does not copy it again.
     pub last_auto_copied: Option<String>,
+    /// Add text found on the clipboard as a clip when the app opens.
+    pub auto_add_copied: bool,
+    /// Hash of the text that setting added last, so a restart does not add it again.
+    pub last_auto_added: Option<String>,
+    /// Hash of the last text the app put on the clipboard itself, so opening the app does not
+    /// turn Scrip's own copy (copy-on-open or the copy button) back into a clip.
+    pub last_written_hash: Option<String>,
 }
 
 /// This device's settings, kept in memory and written through to disk on every change.
@@ -75,6 +82,55 @@ impl SettingsStore {
         state.last_auto_copied = Some(id.to_owned());
         if let Err(e) = self.save(&state) {
             state.last_auto_copied = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn auto_add_copied(&self) -> bool {
+        self.lock().auto_add_copied
+    }
+
+    pub fn last_auto_added(&self) -> Option<String> {
+        self.lock().last_auto_added.clone()
+    }
+
+    /// Turns the add-on-open setting on or off. The last added text is kept, so turning it back
+    /// on does not add something that was already added this way.
+    pub fn set_auto_add_copied(&self, on: bool) -> Result<(), String> {
+        let mut state = self.lock();
+        let previous = state.auto_add_copied;
+        state.auto_add_copied = on;
+        if let Err(e) = self.save(&state) {
+            state.auto_add_copied = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Records the hash of the text added from the clipboard, so a restart does not add it again.
+    pub fn remember_auto_added(&self, hash: &str) -> Result<(), String> {
+        let mut state = self.lock();
+        let previous = state.last_auto_added.take();
+        state.last_auto_added = Some(hash.to_owned());
+        if let Err(e) = self.save(&state) {
+            state.last_auto_added = previous;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn last_written_hash(&self) -> Option<String> {
+        self.lock().last_written_hash.clone()
+    }
+
+    /// Records the hash of text the app put on the clipboard itself.
+    pub fn remember_written(&self, hash: &str) -> Result<(), String> {
+        let mut state = self.lock();
+        let previous = state.last_written_hash.take();
+        state.last_written_hash = Some(hash.to_owned());
+        if let Err(e) = self.save(&state) {
+            state.last_written_hash = previous;
             return Err(e);
         }
         Ok(())
@@ -143,6 +199,58 @@ mod tests {
         let reopened = SettingsStore::open(dir.path());
         assert!(!reopened.auto_copy_newest());
         assert_eq!(reopened.last_auto_copied().as_deref(), Some("clip-1"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_add_on_open_setting_and_its_hashes_survive_a_restart() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let store = SettingsStore::open(dir.path());
+        assert!(!store.auto_add_copied());
+        assert_eq!(store.last_auto_added(), None);
+        assert_eq!(store.last_written_hash(), None);
+
+        store.set_auto_add_copied(true)?;
+        store.remember_auto_added("hash-added")?;
+        store.remember_written("hash-written")?;
+
+        let reopened = SettingsStore::open(dir.path());
+        assert!(reopened.auto_add_copied());
+        assert_eq!(reopened.last_auto_added().as_deref(), Some("hash-added"));
+        assert_eq!(
+            reopened.last_written_hash().as_deref(),
+            Some("hash-written")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn turning_add_on_open_off_keeps_the_last_added_text() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let store = SettingsStore::open(dir.path());
+        store.remember_auto_added("hash-added")?;
+        store.set_auto_add_copied(true)?;
+        store.set_auto_add_copied(false)?;
+
+        let reopened = SettingsStore::open(dir.path());
+        assert!(!reopened.auto_add_copied());
+        assert_eq!(reopened.last_auto_added().as_deref(), Some("hash-added"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_older_file_without_the_new_fields_reads_as_off() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        std::fs::write(
+            dir.path().join(FILE_NAME),
+            r#"{"autoCopyNewest":true,"lastAutoCopied":"clip-1"}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        let store = SettingsStore::open(dir.path());
+        assert!(store.auto_copy_newest());
+        assert!(!store.auto_add_copied());
+        assert_eq!(store.last_auto_added(), None);
+        assert_eq!(store.last_written_hash(), None);
         Ok(())
     }
 }

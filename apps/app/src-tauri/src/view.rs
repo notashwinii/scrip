@@ -152,6 +152,8 @@ impl From<Status> for StatusView {
 pub struct MobileSettingsView {
     /// Copy the newest clip from another device when the app opens.
     pub auto_copy_newest: bool,
+    /// Add text found on the clipboard as a clip when the app opens.
+    pub auto_add_copied: bool,
 }
 
 /// The last round with the mesh's spool.

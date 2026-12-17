@@ -54,6 +54,7 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         open_link,
         mobile_settings,
         set_auto_copy_newest,
+        set_auto_add_copied,
     ]
 }
 
@@ -250,6 +251,7 @@ fn take_invite(app: AppHandle) -> Option<String> {
 fn mobile_settings(settings: State<'_, Arc<SettingsStore>>) -> MobileSettingsView {
     MobileSettingsView {
         auto_copy_newest: settings.auto_copy_newest(),
+        auto_add_copied: settings.auto_add_copied(),
     }
 }
 
@@ -261,10 +263,35 @@ fn set_auto_copy_newest(settings: State<'_, Arc<SettingsStore>>, on: bool) -> Co
 }
 
 #[tauri::command]
+fn set_auto_add_copied(settings: State<'_, Arc<SettingsStore>>, on: bool) -> CommandResult<()> {
+    settings
+        .set_auto_add_copied(on)
+        .map_err(CommandError::failed)
+}
+
+#[tauri::command]
 fn copy_text(app: AppHandle, text: String) -> CommandResult<()> {
     app.clipboard()
-        .write_text(text)
-        .map_err(|e| CommandError::failed(format!("copying failed: {e}")))
+        .write_text(text.clone())
+        .map_err(|e| CommandError::failed(format!("copying failed: {e}")))?;
+    note_written(&app, &text);
+    Ok(())
+}
+
+/// Remembers text the app itself put on the clipboard, so the phone's add-on-open setting does
+/// not turn it back into a clip. Only the mobile shell tracks this; the desktop has no setting
+/// that reads the clipboard on open, so nothing is written there.
+pub(crate) fn note_written(app: &AppHandle, text: &str) {
+    let Some(written) = app.try_state::<crate::autopaste::Written>() else {
+        return;
+    };
+    let hash = written.note(text);
+    let Some(settings) = app.try_state::<Arc<SettingsStore>>() else {
+        return;
+    };
+    if let Err(e) = settings.remember_written(&hash) {
+        tracing::warn!(error = %e, "could not remember what was put on the clipboard");
+    }
 }
 
 /// Opens an http(s) link in the default browser; anything else is refused.

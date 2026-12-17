@@ -12,6 +12,7 @@
 //! - [`inprocess`]: configuring, starting and syncing a service owned by the app.
 //! - [`settings`]: settings that belong to this device only (never synced).
 //! - [`autocopy`]: choosing the clip to copy when a phone opens the app.
+//! - [`autopaste`]: deciding what a phone adds from its clipboard when the app opens.
 //! - Desktop only: `daemon` starts `scripd` when nothing answers on the socket; `desktop` is
 //!   the window and tray.
 //! - Mobile only: `mobile` is the shared Android/iOS shell; `android` adds the Kotlin plugin
@@ -30,6 +31,7 @@ pub mod share;
 pub mod view;
 
 pub mod autocopy;
+pub mod autopaste;
 
 #[cfg(target_os = "android")]
 mod android;

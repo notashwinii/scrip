@@ -25,6 +25,7 @@ fn main() {
         "open_link",
         "mobile_settings",
         "set_auto_copy_newest",
+        "set_auto_add_copied",
     ];
     // Without Tauri's `custom-protocol` feature the window loads the development server with
     // the development CSP. That is fine for `cargo build` / `cargo test`, never for a release:

@@ -26,6 +26,7 @@
     "allow-copy-text",
     "allow-open-link",
     "allow-mobile-settings",
-    "allow-set-auto-copy-newest"
+    "allow-set-auto-copy-newest",
+    "allow-set-auto-add-copied"
   ]
 }
