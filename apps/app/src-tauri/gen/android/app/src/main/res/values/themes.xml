@@ -4,4 +4,15 @@
     <style name="Theme.scrip_app" parent="Theme.Material3.DayNight.NoActionBar">
         <item name="android:windowBackground">@color/paper</item>
     </style>
+
+    <!-- The Quick Settings tile's activity has no UI: it is transparent, shows no preview, and
+         leaves no trace in the recents list. -->
+    <style name="Theme.scrip_app.Clipboard" parent="android:Theme.Translucent.NoTitleBar">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
 </resources>

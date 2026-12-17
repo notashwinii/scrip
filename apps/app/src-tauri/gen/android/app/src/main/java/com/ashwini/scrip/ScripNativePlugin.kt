@@ -180,6 +180,31 @@ internal object ShareInbox {
         }
     }
 
+    /**
+     * Queues what the Quick Settings tile read, under the same limits and rules as a share: a
+     * sensitive copy never reaches here ([ClipboardRead] refuses it before any content is read).
+     */
+    fun receiveClipboard(text: String?, image: Uri?) = synchronized(lock) {
+        if (pending.size >= MAX_PENDING) {
+            dropped += 1
+            return
+        }
+        when {
+            !text.isNullOrBlank() -> {
+                val bytes = text.toByteArray(Charsets.UTF_8).size
+                if (text.length > MAX_SINGLE_TEXT_BYTES || bytes > MAX_SINGLE_TEXT_BYTES) {
+                    oversizedTexts += 1
+                } else if (pendingTextBytes + bytes > MAX_PENDING_TEXT_BYTES) {
+                    dropped += 1
+                } else {
+                    pending.add(Shared.Text(text, bytes))
+                    pendingTextBytes += bytes
+                }
+            }
+            image != null -> pending.add(Shared.Stream(image))
+        }
+    }
+
     fun drain(): Batch = synchronized(lock) {
         val batch = Batch(pending.toList(), dropped, oversizedTexts)
         pending.clear()
