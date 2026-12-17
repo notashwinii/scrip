@@ -212,6 +212,7 @@ export function StatusBar({
             disabled={status === null}
             aria-label="Add device"
             title="Add device"
+            data-walkthrough="add-device"
           >
             <svg aria-hidden="true" viewBox="0 0 16 16" className="size-4" fill="none">
               <path
@@ -231,6 +232,7 @@ export function StatusBar({
             disabled={status === null}
             aria-label="Settings"
             title="Settings"
+            data-walkthrough="settings"
           >
             <svg aria-hidden="true" viewBox="0 0 20 20" className="size-4" fill="none">
               <path

@@ -10,6 +10,8 @@ export interface SettingsDialogProps {
   readonly onClose: () => void;
   readonly onCopy: (text: string, what: string) => void;
   readonly onChanged: (message: string) => void;
+  /** Re-opens the short first-run tour. */
+  readonly onShowWalkthrough: () => void;
 }
 
 /** This device, the mesh's devices, and the mesh-wide spool. */
@@ -20,6 +22,7 @@ export function SettingsDialog({
   onClose,
   onCopy,
   onChanged,
+  onShowWalkthrough,
 }: SettingsDialogProps) {
   const id = useId();
   const [url, setUrl] = useState(status.spoolUrl ?? "");
@@ -274,6 +277,10 @@ export function SettingsDialog({
           </div>
         </form>
       </section>
+
+      <button type="button" className="btn btn-quiet mt-4 -ml-3" onClick={onShowWalkthrough}>
+        Show walkthrough
+      </button>
     </Dialog>
   );
 }

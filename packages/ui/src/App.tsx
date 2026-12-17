@@ -8,6 +8,7 @@ import { PairingDialog } from "./components/Pairing.js";
 import { Scratchpad } from "./components/Scratchpad.js";
 import { SettingsDialog } from "./components/Settings.js";
 import { StatusBar } from "./components/StatusBar.js";
+import { Walkthrough, walkthroughSeen } from "./components/Walkthrough.js";
 import { trackFocusMode } from "./focus.js";
 import { sortFeed } from "./format.js";
 
@@ -55,6 +56,7 @@ export function ScripApp({
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [syncing, setSyncing] = useState(false);
   const [nowMs, setNowMs] = useState(now);
+  const [walkthrough, setWalkthrough] = useState(false);
   const { notices, push } = useNotices();
 
   // A deep link only opens the join form; nothing runs until the person presses Join and the
@@ -62,6 +64,8 @@ export function ScripApp({
   // waited for, and a device that is already in a mesh turns the link down rather than opening
   // a dialog over a pairing already under way.
   const handledLink = useRef<string | null>(null);
+  /** The first-run tour gets one attempt, once the service is up. */
+  const walkthroughTried = useRef(false);
   useEffect(() => {
     if (inviteFromLink === null || inviteFromLink.trim() === "") {
       handledLink.current = null;
@@ -90,6 +94,19 @@ export function ScripApp({
 
   // One ring for keyboard users, none for a clicked text field (see `focus.ts`).
   useEffect(() => trackFocusMode(), []);
+
+  // The first-run tour waits for the service, and never opens over a pairing prompt or an
+  // invite that just arrived from a link.
+  useEffect(() => {
+    if (!up || status === null || walkthroughTried.current) {
+      return;
+    }
+    walkthroughTried.current = true;
+    if (dialog !== null || inviteFromLink !== null || walkthroughSeen()) {
+      return;
+    }
+    setWalkthrough(true);
+  }, [up, status, dialog, inviteFromLink]);
 
   const lost = useCallback((error: unknown): boolean => {
     const e = toApiError(error);
@@ -428,6 +445,17 @@ export function ScripApp({
             push(message);
             void refresh();
           }}
+          onShowWalkthrough={() => {
+            setDialog(null);
+            setWalkthrough(true);
+          }}
+        />
+      )}
+
+      {walkthrough && (
+        <Walkthrough
+          platform={api.embedded === true ? "phone" : "desktop"}
+          onClose={() => setWalkthrough(false)}
         />
       )}
 

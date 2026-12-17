@@ -585,6 +585,19 @@
     }
   }
 
+  /* The first-run tour: a small card that floats near a control, never a modal backdrop. */
+  .walkthrough-card {
+    opacity: 1;
+    transform: translateY(0);
+    transition: opacity var(--duration-base) var(--ease-out), transform var(--duration-base)
+      var(--ease-out);
+
+    @starting-style {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+  }
+
   /*
    * Item cards: one row of content, then a footer with the author on the left and the actions
    * on the right. Both the app and the guest page render exactly these classes.
@@ -881,6 +894,16 @@
     }
 
     .dialog-panel {
+      transition: opacity var(--duration-fast) ease;
+      transform: none;
+
+      @starting-style {
+        opacity: 0;
+        transform: none;
+      }
+    }
+
+    .walkthrough-card {
       transition: opacity var(--duration-fast) ease;
       transform: none;
 

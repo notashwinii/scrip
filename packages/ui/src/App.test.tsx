@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ScripApp } from "./App.js";
 import { ApiError } from "./api.js";
+import { markWalkthroughSeen } from "./components/Walkthrough.js";
 import { createMockApi } from "./mock.js";
 
 /** Long enough that polling never fires during a test. */
@@ -347,5 +348,38 @@ describe("ScripApp", () => {
     await user.click(screen.getByRole("button", { name: "Add files" }));
     expect(addFiles).toHaveBeenCalledTimes(1);
     expect(await screen.findByText("File added")).toBeInTheDocument();
+  });
+
+  it("shows the walkthrough once the app is ready, not while connecting", async () => {
+    render(<ScripApp api={createMockApi()} pollMs={NO_POLL} />);
+    expect(screen.queryByRole("dialog", { name: "Your clips" })).toBeNull();
+    expect(await screen.findByRole("dialog", { name: "Your clips" })).toBeInTheDocument();
+  });
+
+  it("does not show the walkthrough once it was seen on this device", async () => {
+    markWalkthroughSeen();
+    render(<ScripApp api={createMockApi()} pollMs={NO_POLL} />);
+    expect(await screen.findByText("No clips yet")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Your clips" })).toBeNull();
+  });
+
+  it("does not show the walkthrough over a pairing prompt", async () => {
+    render(<ScripApp api={createMockApi()} pollMs={NO_POLL} inviteFromLink="scrip://pair/first" />);
+    expect(await screen.findByLabelText("Invite from the other device")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Your clips" })).toBeNull();
+  });
+
+  it("re-opens the walkthrough from Settings", async () => {
+    const user = userEvent.setup();
+    markWalkthroughSeen();
+    render(<ScripApp api={createMockApi({ seed: true })} pollMs={NO_POLL} />);
+    await clips();
+
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    await user.click(within(settings).getByRole("button", { name: "Show walkthrough" }));
+
+    expect(await screen.findByRole("dialog", { name: "Your clips" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull();
   });
 });

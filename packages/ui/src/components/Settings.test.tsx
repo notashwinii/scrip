@@ -25,6 +25,7 @@ function renderSettings(api: ScripApi) {
       onClose={vi.fn()}
       onCopy={vi.fn()}
       onChanged={vi.fn()}
+      onShowWalkthrough={vi.fn()}
     />,
   );
 }
@@ -127,5 +128,24 @@ describe("SettingsDialog", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent("cannot write settings");
     expect(box).not.toBeChecked();
+  });
+
+  it("re-opens the walkthrough from settings", async () => {
+    const user = userEvent.setup();
+    const onShowWalkthrough = vi.fn();
+    render(
+      <SettingsDialog
+        api={createMockApi()}
+        status={status}
+        nowMs={Date.now()}
+        onClose={vi.fn()}
+        onCopy={vi.fn()}
+        onChanged={vi.fn()}
+        onShowWalkthrough={onShowWalkthrough}
+      />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Show walkthrough" }));
+    expect(onShowWalkthrough).toHaveBeenCalledTimes(1);
   });
 });

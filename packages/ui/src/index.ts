@@ -16,6 +16,16 @@ export {
 export { SettingsDialog } from "./components/Settings.js";
 export { StatusBar, meshLabel, meshState, meshStateLabel } from "./components/StatusBar.js";
 export {
+  markWalkthroughSeen,
+  placeNear,
+  WALKTHROUGH_KEY,
+  Walkthrough,
+  type WalkthroughPlatform,
+  type WalkthroughStep,
+  walkthroughSeen,
+  walkthroughSteps,
+} from "./components/Walkthrough.js";
+export {
   age,
   avatarInitials,
   domainInitial,

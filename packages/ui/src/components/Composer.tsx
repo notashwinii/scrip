@@ -31,6 +31,7 @@ export function Composer({ onAdd, onAddFiles, inputRef }: ComposerProps) {
   return (
     <form
       className="composer-surface"
+      data-walkthrough="composer"
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
