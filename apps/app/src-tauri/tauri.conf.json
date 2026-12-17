@@ -54,7 +54,7 @@
     },
     "iOS": {
       "minimumSystemVersion": "15.0",
-      "template": "ios/project.yml"
+      "template": "src-tauri/ios/project.yml"
     },
     "category": "Utility",
     "shortDescription": "Clips, links, notes and files between your own devices",
