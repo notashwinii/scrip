@@ -91,6 +91,19 @@ enum Command {
     /// code. Anyone with the link can read the room and add to it until it expires.
     /// `scrip guest pull` imports what they send back.
     Guest(GuestArgs),
+    /// Watch this device's clipboard (Linux) so copied text and images become clips.
+    Clipboard {
+        #[command(subcommand)]
+        action: Option<ClipboardAction>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ClipboardAction {
+    /// Save what you copy from now on, and again after `scripd` restarts.
+    On,
+    /// Stop watching the clipboard.
+    Off,
 }
 
 #[derive(Args, Debug)]
@@ -247,6 +260,13 @@ fn run(cli: Cli) -> Result<()> {
         Command::Join { ticket } => Request::Join {
             ticket: ticket.clone(),
         },
+        Command::Clipboard { action: None } => Request::Clipboard,
+        Command::Clipboard {
+            action: Some(ClipboardAction::On),
+        } => Request::SetClipboard { enabled: true },
+        Command::Clipboard {
+            action: Some(ClipboardAction::Off),
+        } => Request::SetClipboard { enabled: false },
     };
     let mut terminal = Terminal {
         joining: matches!(cli.command, Command::Join { .. }),
@@ -656,6 +676,9 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
                  for {} more.",
                 scrip_cli::remaining(now, forget_at)
             )?;
+        }
+        (_, Response::Clipboard { status }) => {
+            writeln!(out, "{}", scrip_cli::clipboard_line(&status))?;
         }
         (_, Response::Done) => {}
     }

@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use scrip_core::clipboard::ClipboardStatus;
 use scrip_core::files::format_size;
 use scrip_core::model::MAX_INLINE_TEXT;
 use scrip_core::service::{SpoolOutcome, SyncOutcome};
@@ -198,6 +199,27 @@ pub fn sync_line(outcome: &SyncOutcome) -> String {
             outcome.received, outcome.sent
         ),
         Some(e) => format!("{who}: not reached ({})", terminal_safe(e, false)),
+    }
+}
+
+/// One line describing clipboard watching: `off`, `on`, or why it cannot run.
+pub fn clipboard_line(status: &ClipboardStatus) -> String {
+    if status.active {
+        return "clipboard watching is on".to_owned();
+    }
+    if !status.enabled {
+        return if status.supported {
+            "clipboard watching is off".to_owned()
+        } else {
+            "clipboard watching is off (not supported on this platform)".to_owned()
+        };
+    }
+    match &status.detail {
+        Some(detail) => format!(
+            "clipboard watching is unavailable: {}",
+            terminal_safe(detail, false)
+        ),
+        None => "clipboard watching is on (starting)".to_owned(),
     }
 }
 
@@ -452,6 +474,44 @@ mod tests {
             ..ok
         };
         assert_eq!(sync_line(&down), "abababab: not reached (peer unreachable)");
+    }
+
+    #[test]
+    fn clipboard_lines_say_what_is_happening() {
+        let off = ClipboardStatus {
+            enabled: false,
+            supported: true,
+            active: false,
+            detail: None,
+        };
+        assert_eq!(clipboard_line(&off), "clipboard watching is off");
+        let unsupported = ClipboardStatus {
+            supported: false,
+            ..off.clone()
+        };
+        assert!(clipboard_line(&unsupported).ends_with("(not supported on this platform)"));
+        let on = ClipboardStatus {
+            enabled: true,
+            active: true,
+            ..off.clone()
+        };
+        assert_eq!(clipboard_line(&on), "clipboard watching is on");
+        let starting = ClipboardStatus {
+            enabled: true,
+            ..off
+        };
+        assert_eq!(
+            clipboard_line(&starting),
+            "clipboard watching is on (starting)"
+        );
+        let unavailable = ClipboardStatus {
+            enabled: true,
+            detail: Some("wl-paste is not installed\u{1b}[2J".into()),
+            ..starting
+        };
+        let line = clipboard_line(&unavailable);
+        assert!(line.starts_with("clipboard watching is unavailable: wl-paste"));
+        assert!(!line.contains('\u{1b}'));
     }
 
     #[test]

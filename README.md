@@ -97,6 +97,7 @@ To add a third device, run `scrip invite` on any device that is already paired.
 | `scrip list` (`ls`) | Show recent clips, newest first. `-n 50` shows more, `-q word` searches. |
 | `scrip get REF` | Print one clip's content. A file's bytes are printed only into a pipe or redirect. |
 | `scrip paste` | Print the newest text or link clip. |
+| `scrip clipboard on` / `off` / `clipboard` | Watch this device's clipboard so copied text and images become clips (Linux/Wayland), or show whether watching is on. |
 | `scrip burn REF` | Destroy a clip on every device. |
 | `scrip pin REF` / `scrip unpin REF` | Pinned clips never expire. Others expire after 7 days. |
 | `scrip pad` | Print the shared scratchpad. |
@@ -139,6 +140,25 @@ Piped input is stored exactly as given, and when the output is piped, `scrip get
 `scrip paste` and `scrip pad` write it back byte for byte. On a terminal, they add a missing final
 newline, and they replace control characters that could rewrite the screen with `?` (clips
 come from other devices). `scrip list` always shows one cleaned-up line per clip.
+
+### Save what you copy (Linux)
+
+`scrip clipboard on` makes `scripd` watch the Wayland clipboard: text you copy becomes a text
+clip (a lone link becomes a link), and a copied image becomes a file clip named
+`copied-YYYYMMDD-HHMMSS.png`. The setting is per device and never synced, and it stays on across
+restarts until `scrip clipboard off`. `scrip clipboard` shows whether watching is on, or why it
+cannot run.
+
+It needs `wl-clipboard` (the `wl-paste` program) and a Wayland session; X11 is not supported.
+It skips:
+
+- text that a password manager marks as sensitive
+- empty or whitespace-only text, text over 32 KiB, and images over 50 MiB
+- duplicates, including copies of content Scrip recently added or showed, so the app's copy
+  button and `scrip paste | wl-copy` do not create a second clip
+
+Phones cannot watch the clipboard in the background: iOS and Android block clipboard access
+unless the app is in the foreground.
 
 ## Configuration
 

@@ -32,6 +32,9 @@ fn spawn_scripd(data: &Path, socket: &Path, name: &str) -> std::io::Result<Child
         .args(["--sync-interval", "3600"])
         .env_remove("SCRIP_DATA_DIR")
         .env_remove("SCRIP_SOCKET")
+        // Tests do not run in a desktop session; the watcher must stay out of the way.
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -712,6 +715,46 @@ fn a_guest_room_round_trip_through_the_cli() -> TestResult {
         !scrip_with_input(&laptop, &["guest", "pull", &room], "")?
             .status
             .success()
+    );
+    Ok(())
+}
+
+/// The clipboard setting is per device, defaults off, and survives a daemon restart. The
+/// watcher itself needs a Wayland session, so this only drives the setting over the socket.
+#[cfg(target_os = "linux")]
+#[test]
+fn clipboard_watching_is_opt_in_and_survives_a_restart() -> TestResult {
+    let mut laptop = daemon("laptop")?;
+    let off = scrip_json(&laptop, &["clipboard"])?;
+    assert_eq!(off["status"]["enabled"], false);
+    assert_eq!(off["status"]["supported"], true);
+    assert_eq!(off["status"]["active"], false);
+    assert!(scrip(&laptop, &["clipboard"])?.contains("is off"));
+
+    let on = scrip_json(&laptop, &["clipboard", "on"])?;
+    assert_eq!(on["status"]["enabled"], true);
+    // No Wayland session in the test environment: the setting is on but nothing is running.
+    assert_eq!(on["status"]["active"], false);
+    assert!(
+        on["status"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("WAYLAND_DISPLAY")),
+        "{on}"
+    );
+    assert!(scrip(&laptop, &["clipboard"])?.starts_with("clipboard watching is unavailable:"));
+
+    laptop.restart("laptop")?;
+    let after = scrip_json(&laptop, &["clipboard"])?;
+    assert_eq!(after["status"]["enabled"], true);
+    assert_eq!(after["status"]["supported"], true);
+
+    let off = scrip_json(&laptop, &["clipboard", "off"])?;
+    assert_eq!(off["status"]["enabled"], false);
+    assert_eq!(off["status"]["detail"], serde_json::Value::Null);
+    laptop.restart("laptop")?;
+    assert_eq!(
+        scrip_json(&laptop, &["clipboard"])?["status"]["enabled"],
+        false
     );
     Ok(())
 }

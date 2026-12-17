@@ -85,16 +85,22 @@ async fn run(args: Args) -> Result<()> {
         service.clone(),
         Duration::from_secs(args.sync_interval.max(5)),
     ));
+    #[cfg(target_os = "linux")]
+    let mut clipboard = tokio::spawn(service.clone().clipboard_loop());
+    #[cfg(not(target_os = "linux"))]
+    let mut clipboard = tokio::spawn(std::future::pending::<()>());
     // Either task ending means the daemon can no longer do its job: exit with an error so a
     // supervisor restarts it, rather than running on half-dead.
     let failed = tokio::select! {
         () = shutdown_signal() => None,
         _ = &mut server => Some("the CLI socket server stopped"),
         _ = &mut syncer => Some("the sync loop stopped"),
+        _ = &mut clipboard => Some("the clipboard watcher stopped"),
     };
     tracing::info!("shutting down");
     server.abort();
     syncer.abort();
+    clipboard.abort();
     let _ = std::fs::remove_file(&socket);
     // Wait for in-flight requests to let go of the service, but not forever.
     for _ in 0..50 {
