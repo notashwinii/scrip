@@ -10,6 +10,7 @@ type Step =
   | { readonly at: "join-form"; readonly error: string | null }
   | { readonly at: "joining" }
   | { readonly at: "confirm"; readonly code: PairingCode; readonly role: "invite" | "join" }
+  | { readonly at: "waiting" }
   | { readonly at: "finishing" }
   | { readonly at: "done"; readonly message: string }
   | { readonly at: "failed"; readonly message: string };
@@ -135,6 +136,16 @@ export function PairingDialog({
       onConfirm: (code: PairingCode) => {
         if (session.current === id) {
           show({ at: "confirm", code, role });
+        }
+      },
+      onWaiting: () => {
+        if (session.current === id && live.current) {
+          show({ at: "waiting" });
+        }
+      },
+      onCancelled: () => {
+        if (session.current === id && live.current) {
+          show({ at: "finishing" });
         }
       },
     };
@@ -269,9 +280,11 @@ export function PairingDialog({
   const title =
     step.at === "confirm"
       ? "Check the code"
-      : step.at === "join-form" || step.at === "joining"
-        ? "Join another device"
-        : "Add device";
+      : step.at === "waiting"
+        ? "Waiting for the other device"
+        : step.at === "join-form" || step.at === "joining"
+          ? "Join another device"
+          : "Add device";
 
   return (
     <Dialog
@@ -422,6 +435,15 @@ export function PairingDialog({
         <div className="flex flex-col gap-3">
           <p className="py-8 text-center text-[13px] text-muted" aria-busy="true">
             Reaching the inviting device…
+          </p>
+          <div className="flex">{cancelButton}</div>
+        </div>
+      )}
+
+      {step.at === "waiting" && (
+        <div className="flex flex-col gap-3">
+          <p className="py-8 text-center text-[13px] text-muted" aria-busy="true">
+            Waiting for the other device…
           </p>
           <div className="flex">{cancelButton}</div>
         </div>

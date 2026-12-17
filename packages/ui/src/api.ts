@@ -101,6 +101,10 @@ export interface PairingHandlers {
   readonly onTicket?: (ticket: string) => void;
   /** Ask the person to compare `code`, then call `answerPairing` (unless `code.native`). */
   readonly onConfirm: (code: PairingCode) => void;
+  /** The person approved here; this device is waiting for the other device's answer. */
+  readonly onWaiting?: (peerName: string) => void;
+  /** The question ended before it was answered; stop showing it. */
+  readonly onCancelled?: () => void;
 }
 
 export interface ScripApi {

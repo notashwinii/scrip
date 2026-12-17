@@ -90,6 +90,9 @@ describe("PairingDialog", () => {
     expect(session).toMatch(/^[0-9a-f]{32}$/);
     expect(m.api.answerPairing).toHaveBeenCalledWith(session, true);
 
+    // The device is admitted only once the other person approves too.
+    m.handlers().onWaiting?.("phone");
+    expect(await screen.findByText("Waiting for the other device…")).toBeInTheDocument();
     m.finish({ peerName: "phone" });
     expect(await screen.findByText(/phone joined/)).toBeInTheDocument();
     expect(props.onPaired).toHaveBeenCalled();
@@ -106,6 +109,20 @@ describe("PairingDialog", () => {
     // The code kept for copy/paste is still exactly what the service sent.
     await user.click(screen.getByRole("button", { name: "View invite code" }));
     expect(screen.getByText("abc123")).toBeInTheDocument();
+  });
+
+  it("stops showing a question the pairing no longer needs", async () => {
+    const user = userEvent.setup();
+    const m = manualApi();
+    renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Show an invite" }));
+    m.handlers().onConfirm({ peerId: "ab", peerName: "phone", code: "482-193" });
+    expect(await screen.findByText("482-193")).toBeInTheDocument();
+    // The joining device declined (or the exchange ended): the question goes away, and the
+    // command's result shows what happened.
+    m.handlers().onCancelled?.();
+    expect(await screen.findByText("Finishing…")).toBeInTheDocument();
+    expect(screen.queryByText("482-193")).toBeNull();
   });
 
   it("declines when the codes differ and reports that nobody was added", async () => {
