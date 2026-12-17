@@ -1,6 +1,7 @@
 import type {
   Device,
   Item,
+  MobileSettings,
   PairingCode,
   PairingHandlers,
   ScripApi,
@@ -143,6 +144,8 @@ export function createTauriApi(options: { readonly embedded?: boolean } = {}): S
     setPad: (text, base) => call<void>("set_pad", { text, base: base ?? null }),
     sync: () => call<SyncReport>("sync"),
     setSpool: (url) => call<void>("set_spool", { url }),
+    mobileSettings: () => call<MobileSettings>("mobile_settings"),
+    setAutoCopyNewest: (on) => call<void>("set_auto_copy_newest", { on }),
     saveFile: (id) => call<string | null>("save_file", { id }),
     copyText: (text) => call<void>("copy_text", { text }),
     openLink: (url) => call<void>("open_link", { url }),

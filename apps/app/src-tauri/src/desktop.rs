@@ -3,6 +3,7 @@
 //! local `scripd` over its socket, starting it if needed.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::menu::{Menu, MenuItem};
@@ -15,6 +16,7 @@ use crate::commands::Scrip;
 use crate::daemon::Launcher;
 use crate::error::{CommandError, CommandResult};
 use crate::handlers::native_confirm;
+use crate::settings::SettingsStore;
 use crate::view::ItemView;
 
 /// Whether a tray icon exists, so closing the window may hide it instead of quitting.
@@ -32,6 +34,9 @@ pub fn run() -> tauri::Result<()> {
             let scrip = Scrip::new(Backend::socket(socket.clone(), Launcher::default()))
                 .with_native_confirm(native_confirm(app.handle().clone()));
             app.manage(scrip);
+            if let Ok(data) = app.path().app_data_dir() {
+                app.manage(Arc::new(SettingsStore::open(&data)));
+            }
             match build_tray(app.handle()) {
                 Ok(()) => app.state::<Tray>().0.store(true, Ordering::SeqCst),
                 // No tray (e.g. no indicator support): closing the window quits instead.

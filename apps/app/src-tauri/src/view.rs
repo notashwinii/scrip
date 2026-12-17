@@ -146,6 +146,14 @@ impl From<Status> for StatusView {
     }
 }
 
+/// Settings stored on this device only (shown by the phone app's settings dialog).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MobileSettingsView {
+    /// Copy the newest clip from another device when the app opens.
+    pub auto_copy_newest: bool,
+}
+
 /// The last round with the mesh's spool.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -19,20 +19,32 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
+use scrip_core::service::{NoPrompts, Request, Response, Service};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
+use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_deep_link::DeepLinkExt;
+use tokio::sync::Notify;
 
 use crate::backend::{Backend, ServiceHandle, ServiceStarter};
 use crate::commands::Scrip;
 use crate::deeplink::{self, Link, PendingInvite};
 use crate::handlers::native_confirm;
 use crate::inprocess::{SYNC_INTERVAL, SyncTrigger};
+use crate::settings::SettingsStore;
 use crate::share::{self, PromptGate, SharedEntry};
+
+/// How long a resume waits for the sync round it started before looking at the feed anyway.
+const AUTO_COPY_WAIT: Duration = Duration::from_secs(2);
+/// Feed entries scanned for the newest clip (newest wins regardless of list order).
+const AUTO_COPY_SCAN: u32 = 50;
 
 /// Runs the app on a phone until the system ends it.
 pub fn run() -> tauri::Result<()> {
     let trigger = Arc::new(SyncTrigger::new(true));
+    let rounds = Arc::new(Notify::new());
+    let wake = Arc::new(Notify::new());
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
@@ -50,6 +62,8 @@ pub fn run() -> tauri::Result<()> {
     let app = builder
         .setup({
             let trigger = trigger.clone();
+            let rounds = rounds.clone();
+            let wake = wake.clone();
             move |app| {
                 let data = app.path().app_data_dir()?;
                 let (service, starter) = ServiceHandle::starting();
@@ -61,6 +75,8 @@ pub fn run() -> tauri::Result<()> {
                 app.manage(scrip);
                 app.manage(PromptGate::default());
                 app.manage(PendingInvite::default());
+                let settings = Arc::new(SettingsStore::open(&data));
+                app.manage(settings.clone());
                 #[cfg(target_os = "android")]
                 crate::android::setup(app)?;
 
@@ -76,7 +92,15 @@ pub fn run() -> tauri::Result<()> {
                     Err(e) => tracing::debug!(error = %e, "no deep link at startup"),
                 }
 
-                tauri::async_runtime::spawn(start(app.handle().clone(), data, starter, trigger));
+                tauri::async_runtime::spawn(start(
+                    app.handle().clone(),
+                    data,
+                    starter,
+                    trigger,
+                    settings,
+                    wake,
+                    rounds,
+                ));
                 Ok(())
             }
         })
@@ -91,6 +115,8 @@ pub fn run() -> tauri::Result<()> {
         } = event
         {
             trigger.resume();
+            // A resume syncs at once; copy the newest clip once that round settles.
+            wake.notify_one();
             #[cfg(target_os = "android")]
             tauri::async_runtime::spawn(crate::android::take_shares(app.clone()));
             #[cfg(not(target_os = "android"))]
@@ -108,17 +134,113 @@ pub fn run() -> tauri::Result<()> {
 }
 
 /// Starts the service under `data`, then the sync loop, then anything the platform held back.
-async fn start(app: AppHandle, data: PathBuf, starter: ServiceStarter, trigger: Arc<SyncTrigger>) {
+#[allow(clippy::too_many_arguments)]
+async fn start(
+    app: AppHandle,
+    data: PathBuf,
+    starter: ServiceStarter,
+    trigger: Arc<SyncTrigger>,
+    settings: Arc<SettingsStore>,
+    wake: Arc<Notify>,
+    rounds: Arc<Notify>,
+) {
     let name = device_name(&app).await;
     let config = crate::inprocess::service_config(&data, name);
     let Some(service) = crate::inprocess::start(config, starter).await else {
         return;
     };
-    tauri::async_runtime::spawn(crate::inprocess::sync_loop(service, trigger, SYNC_INTERVAL));
+    tauri::async_runtime::spawn(crate::inprocess::sync_loop(
+        service.clone(),
+        trigger.clone(),
+        SYNC_INTERVAL,
+        Some(rounds.clone()),
+    ));
+    tauri::async_runtime::spawn(auto_copy_loop(
+        app.clone(),
+        service,
+        settings,
+        trigger,
+        rounds,
+        wake.clone(),
+    ));
+    // First start counts as coming to the foreground.
+    wake.notify_one();
     #[cfg(target_os = "android")]
     crate::android::after_start(&app).await;
     #[cfg(target_os = "ios")]
     crate::ios::after_start(&app);
+}
+
+/// Copies the newest clip from another device after a resume (and on first start), when the
+/// person turned the setting on. Waits for the sync round the resume started, or two seconds.
+async fn auto_copy_loop(
+    app: AppHandle,
+    service: Arc<Service>,
+    settings: Arc<SettingsStore>,
+    trigger: Arc<SyncTrigger>,
+    rounds: Arc<Notify>,
+    wake: Arc<Notify>,
+) {
+    loop {
+        wake.notified().await;
+        if !settings.auto_copy_newest() {
+            continue;
+        }
+        tokio::select! {
+            () = rounds.notified() => {}
+            () = tokio::time::sleep(AUTO_COPY_WAIT) => {}
+        }
+        // The app may have gone back to the background while the round ran.
+        if !trigger.is_foreground() {
+            continue;
+        }
+        if let Err(e) = copy_newest(&app, &service, &settings).await {
+            tracing::debug!(error = %e, "copy on open failed");
+        }
+    }
+}
+
+/// Reads the feed and copies the clip [`crate::autocopy::choose`] picks, remembering its id.
+async fn copy_newest(
+    app: &AppHandle,
+    service: &Service,
+    settings: &SettingsStore,
+) -> Result<(), String> {
+    let mut prompts = NoPrompts;
+    let status = service
+        .handle(Request::Status, &mut prompts)
+        .await
+        .map_err(|e| e.to_string())?;
+    let Response::Status(status) = status else {
+        return Ok(());
+    };
+    let feed = service
+        .handle(
+            Request::List {
+                limit: AUTO_COPY_SCAN,
+                query: None,
+                kinds: None,
+            },
+            &mut prompts,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    let Response::Items { items, .. } = feed else {
+        return Ok(());
+    };
+    let last = settings.last_auto_copied();
+    let Some(choice) = crate::autocopy::choose(
+        settings.auto_copy_newest(),
+        &status.name,
+        last.as_deref(),
+        &items,
+    ) else {
+        return Ok(());
+    };
+    app.clipboard()
+        .write_text(choice.text)
+        .map_err(|e| format!("copying failed: {e}"))?;
+    settings.remember_auto_copied(&choice.id)
 }
 
 /// The name other devices see. Android reads the phone's settings; iOS uses its fallback (see

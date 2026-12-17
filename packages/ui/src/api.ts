@@ -74,6 +74,12 @@ export interface SyncReport {
   readonly spool?: SpoolInfo;
 }
 
+/** Settings kept on this device only (a phone shows them in its Settings dialog). */
+export interface MobileSettings {
+  /** Copy the newest text or link from another device when the app opens. */
+  readonly autoCopyNewest: boolean;
+}
+
 export interface PairingCode {
   readonly peerId: string;
   readonly peerName: string;
@@ -121,6 +127,10 @@ export interface ScripApi {
   sync(): Promise<SyncReport>;
   /** Sets the spool for every device; `null` turns it off. */
   setSpool(url: string | null): Promise<void>;
+  /** Settings kept on this device alone; absent where the platform has none. */
+  mobileSettings?(): Promise<MobileSettings>;
+  /** Turns copy-on-open on or off on this device alone. */
+  setAutoCopyNewest?(on: boolean): Promise<void>;
   /** Asks where to save a file item and saves it; `null` if the person cancelled. */
   saveFile?(id: string): Promise<string | null>;
   copyText(text: string): Promise<void>;

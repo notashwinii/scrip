@@ -460,6 +460,7 @@ async fn the_sync_loop_carries_shares_to_a_paired_device() -> TestResult {
         phone_service.clone(),
         trigger.clone(),
         Duration::from_secs(3600),
+        None,
     ));
     let report = share::route(
         &phone_app,

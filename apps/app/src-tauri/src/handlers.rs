@@ -23,8 +23,10 @@ use crate::error::{CommandError, CommandResult};
 #[cfg(target_os = "ios")]
 use crate::ios as platform;
 use crate::pairing::{ConfirmFuture, NativeConfirm, Role};
+use crate::settings::SettingsStore;
 use crate::view::{
-    DeviceInfo, InviteResult, ItemView, JoinResult, PairingEvent, StatusView, SyncView,
+    DeviceInfo, InviteResult, ItemView, JoinResult, MobileSettingsView, PairingEvent, StatusView,
+    SyncView,
 };
 
 /// Every command the window may call (each is also granted in `capabilities/default.json`).
@@ -50,6 +52,8 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         take_invite,
         copy_text,
         open_link,
+        mobile_settings,
+        set_auto_copy_newest,
     ]
 }
 
@@ -239,6 +243,21 @@ fn cancel_pairing(scrip: State<'_, Scrip>, session: String) {
 #[tauri::command]
 fn take_invite(app: AppHandle) -> Option<String> {
     app.try_state::<crate::deeplink::PendingInvite>()?.take()
+}
+
+/// Settings kept on this device only, for the phone settings dialog.
+#[tauri::command]
+fn mobile_settings(settings: State<'_, Arc<SettingsStore>>) -> MobileSettingsView {
+    MobileSettingsView {
+        auto_copy_newest: settings.auto_copy_newest(),
+    }
+}
+
+#[tauri::command]
+fn set_auto_copy_newest(settings: State<'_, Arc<SettingsStore>>, on: bool) -> CommandResult<()> {
+    settings
+        .set_auto_copy_newest(on)
+        .map_err(CommandError::failed)
 }
 
 #[tauri::command]

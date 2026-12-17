@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-auto-copy-newest"
+description = "Enables the set_auto_copy_newest command without any pre-configured scope."
+commands.allow = ["set_auto_copy_newest"]
+
+[[permission]]
+identifier = "deny-set-auto-copy-newest"
+description = "Denies the set_auto_copy_newest command without any pre-configured scope."
+commands.deny = ["set_auto_copy_newest"]

@@ -27,6 +27,13 @@ export function SettingsDialog({
   const [error, setError] = useState<string | null>(null);
   const [devices, setDevices] = useState<Device[] | null>(null);
   const [devicesError, setDevicesError] = useState<string | null>(null);
+  const [autoCopy, setAutoCopy] = useState<boolean | null>(null);
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const mobile =
+    api.embedded === true &&
+    typeof api.mobileSettings === "function" &&
+    typeof api.setAutoCopyNewest === "function";
 
   useEffect(() => {
     let live = true;
@@ -38,6 +45,36 @@ export function SettingsDialog({
       live = false;
     };
   }, [api]);
+
+  useEffect(() => {
+    if (!mobile) {
+      return;
+    }
+    let live = true;
+    api.mobileSettings?.().then(
+      (settings) => live && setAutoCopy(settings.autoCopyNewest),
+      (e: unknown) => live && setSettingsError(toApiError(e).message),
+    );
+    return () => {
+      live = false;
+    };
+  }, [api, mobile]);
+
+  async function setCopyOnOpen(on: boolean) {
+    if (api.setAutoCopyNewest === undefined) {
+      return;
+    }
+    setSettingsBusy(true);
+    setSettingsError(null);
+    try {
+      await api.setAutoCopyNewest(on);
+      setAutoCopy(on);
+    } catch (e) {
+      setSettingsError(toApiError(e).message);
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
 
   async function apply(next: string | null) {
     setBusy(true);
@@ -108,6 +145,36 @@ export function SettingsDialog({
           </button>
         </div>
       </section>
+
+      {mobile && (
+        <section aria-labelledby={`${id}-phone`} className="mb-5">
+          <h3 id={`${id}-phone`} className="mb-2 text-[13px] font-semibold text-ink">
+            On this phone
+          </h3>
+          <label
+            htmlFor={`${id}-auto-copy`}
+            className="flex items-center justify-between gap-3 rounded-xl bg-surface-subtle px-3.5 py-2.5 text-[13px] text-ink"
+          >
+            <span>Copy the newest clip when I open Scrip</span>
+            <input
+              id={`${id}-auto-copy`}
+              type="checkbox"
+              className="size-4 shrink-0 accent-[var(--accent)]"
+              checked={autoCopy === true}
+              disabled={autoCopy === null || settingsBusy}
+              onChange={(e) => void setCopyOnOpen(e.target.checked)}
+            />
+          </label>
+          <p className="mt-1.5 text-[12px] text-muted">
+            Text and links from your other devices. Files are never copied.
+          </p>
+          {settingsError !== null && (
+            <p role="alert" className="mt-1.5 text-[13px] text-ink">
+              {settingsError}
+            </p>
+          )}
+        </section>
+      )}
 
       <section aria-labelledby={`${id}-spool`}>
         <h3 id={`${id}-spool`} className="mb-1 text-[13px] font-semibold text-ink">

@@ -74,6 +74,7 @@ export function createMockApi(options: MockOptions = {}): MockApi {
   let items: Item[] = [];
   let pad = "";
   let spoolUrl: string | undefined;
+  let autoCopyNewest = false;
   let paired = false;
   const devices: Device[] = [{ nodeId: "a1".repeat(32), name: "arch-laptop", thisDevice: true }];
   /** The running pairing session (as the app's native side tracks it). */
@@ -273,6 +274,11 @@ export function createMockApi(options: MockOptions = {}): MockApi {
           throw new ApiError("failed", "the spool URL must use https");
         }
         spoolUrl = url ?? undefined;
+      }),
+    mobileSettings: () => call("mobileSettings", () => ({ autoCopyNewest })),
+    setAutoCopyNewest: (on) =>
+      call("setAutoCopyNewest", () => {
+        autoCopyNewest = on;
       }),
     saveFile: (id) =>
       call("saveFile", () => {

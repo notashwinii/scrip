@@ -24,6 +24,8 @@
     "allow-cancel-pairing",
     "allow-take-invite",
     "allow-copy-text",
-    "allow-open-link"
+    "allow-open-link",
+    "allow-mobile-settings",
+    "allow-set-auto-copy-newest"
   ]
 }

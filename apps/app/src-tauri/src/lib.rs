@@ -10,6 +10,8 @@
 //!   back.
 //! - [`share`]: what other apps share into Scrip, checked and added.
 //! - [`inprocess`]: configuring, starting and syncing a service owned by the app.
+//! - [`settings`]: settings that belong to this device only (never synced).
+//! - [`autocopy`]: choosing the clip to copy when a phone opens the app.
 //! - Desktop only: `daemon` starts `scripd` when nothing answers on the socket; `desktop` is
 //!   the window and tray.
 //! - Mobile only: `mobile` is the shared Android/iOS shell; `android` adds the Kotlin plugin
@@ -23,8 +25,11 @@ pub mod deeplink;
 pub mod error;
 pub mod inprocess;
 pub mod pairing;
+pub mod settings;
 pub mod share;
 pub mod view;
+
+pub mod autocopy;
 
 #[cfg(target_os = "android")]
 mod android;

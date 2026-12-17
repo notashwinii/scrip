@@ -192,8 +192,14 @@ impl SyncTrigger {
 }
 
 /// Syncs with every device (and the mesh's spool) when `trigger` says so, after housekeeping,
-/// until the task is dropped. The first round runs at once.
-pub async fn sync_loop(service: Arc<Service>, trigger: Arc<SyncTrigger>, interval: Duration) {
+/// until the task is dropped. The first round runs at once. `rounds` is signalled after every
+/// attempt, so work that waits for fresh data (copy-on-open) can continue as soon as it lands.
+pub async fn sync_loop(
+    service: Arc<Service>,
+    trigger: Arc<SyncTrigger>,
+    interval: Duration,
+    rounds: Option<Arc<Notify>>,
+) {
     let changed = service.changed();
     let mut first = true;
     loop {
@@ -206,7 +212,11 @@ pub async fn sync_loop(service: Arc<Service>, trigger: Arc<SyncTrigger>, interva
         if !service.is_paired().await.unwrap_or(false) {
             continue;
         }
-        match service.sync_round().await {
+        let result = service.sync_round().await;
+        if let Some(rounds) = &rounds {
+            rounds.notify_waiters();
+        }
+        match result {
             Ok((results, spool)) => {
                 let reached = results.iter().filter(|r| r.error.is_none()).count();
                 tracing::debug!(reached, devices = results.len(), "background sync");
