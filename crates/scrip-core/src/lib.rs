@@ -1,6 +1,7 @@
 //! Core Tauri-free P2P + CRDT + SQLite engine for Scrip.
 
 pub mod blobs;
+pub mod clipboard;
 pub mod db;
 pub mod doc;
 pub mod engine;

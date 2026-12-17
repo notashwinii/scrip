@@ -14,6 +14,8 @@
 //! confirm the six-digit code. An inviting device approves joiners only while an
 //! [`Request::Invite`] is running, so a leaked invite is useless once nobody is waiting on it.
 
+#[cfg(target_os = "linux")]
+mod clipboard_watch;
 mod guest;
 #[cfg(unix)]
 pub mod ipc;
@@ -24,16 +26,17 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use bytes::Bytes;
 use futures_util::Stream;
 use iroh_blobs::api::blobs::BlobReader;
 
 use crate::blobs::BlobStore;
+use crate::clipboard::{self, ClipboardStatus, Recent};
 use crate::engine::{BLOB_DIR, DB_FILE, Engine, now_ms};
 use crate::error::{CoreError, Result};
 use crate::files::OutputFile;
@@ -124,6 +127,10 @@ pub enum Request {
     /// Closes a guest room: deletes its items, leaves a closing marker, and keeps deleting
     /// what link holders add until the key is forgotten.
     GuestClose { room: String },
+    /// This device's clipboard watching setting and whether a watcher is running.
+    Clipboard,
+    /// Turns clipboard watching on or off on this device only.
+    SetClipboard { enabled: bool },
 }
 
 /// What a [`Request`] returns.
@@ -179,6 +186,10 @@ pub enum Response {
         deleted: usize,
         /// Until when (unix seconds) this device keeps deleting what link holders add.
         forget_at: u64,
+    },
+    /// This device's clipboard watching setting and watcher state.
+    Clipboard {
+        status: ClipboardStatus,
     },
     Done,
 }
@@ -366,6 +377,11 @@ pub struct Service {
     spool_last: Mutex<Option<SpoolOutcome>>,
     /// One guest-room operation at a time (they rewrite the stored room list).
     guest: tokio::sync::Mutex<()>,
+    /// Clipboard watching: the current status, a listener for toggles, and recently added or
+    /// shown content whose copy must not come back as a new clip.
+    clipboard: Mutex<ClipboardStatus>,
+    clipboard_wake: watch::Sender<bool>,
+    clipboard_recent: Mutex<Recent>,
     /// Held for the service's lifetime: one owner per data directory.
     #[cfg(unix)]
     _lock: std::fs::File,
@@ -387,6 +403,13 @@ impl Service {
         let engine = tokio::task::spawn_blocking(move || Engine::open(&dir, name))
             .await
             .map_err(|e| CoreError::Invalid(e.to_string()))??;
+        let clipboard_enabled = engine.clipboard_watch()?;
+        let clipboard_detail = if clipboard_enabled {
+            clipboard::unavailable_reason()
+        } else {
+            None
+        };
+        let (clipboard_wake, _) = watch::channel(clipboard_enabled);
         let blobs = BlobStore::open(&config.data_dir.join(BLOB_DIR)).await?;
         let engine: SharedEngine = Arc::new(Mutex::new(engine));
         let approver = Arc::new(Approver::default());
@@ -425,6 +448,9 @@ impl Service {
             offline: config.offline,
             spool_last: Mutex::new(None),
             guest: tokio::sync::Mutex::new(()),
+            clipboard: Mutex::new(ClipboardStatus::idle(clipboard_enabled, clipboard_detail)),
+            clipboard_wake,
+            clipboard_recent: Mutex::new(Recent::default()),
             #[cfg(unix)]
             _lock: lock,
         })
@@ -448,9 +474,7 @@ impl Service {
         match request {
             Request::Status => self.status().await.map(Response::Status),
             Request::Add { text } => {
-                let new = new_item(&text)?;
-                let item = with_engine(&self.engine, move |e| e.add(new, now)).await?;
-                self.changed.notify_one();
+                let item = self.add_text_clip(text).await?;
                 Ok(Response::Item { item })
             }
             Request::List {
@@ -471,12 +495,14 @@ impl Service {
                     {
                         not_here.push(item.id.clone());
                     }
+                    self.note_item_content(item);
                 }
                 Ok(Response::Items { items, not_here })
             }
             Request::Get { id } => {
                 let id = self.resolve(&id).await?;
                 let item = with_engine(&self.engine, move |e| e.item(&id)).await?;
+                self.note_item_content(&item);
                 Ok(Response::Item { item })
             }
             Request::Burn { id } => {
@@ -534,6 +560,13 @@ impl Service {
             Request::GuestRooms => self.guest_list().await,
             Request::GuestPull { room } => self.guest_pull(room).await,
             Request::GuestClose { room } => self.guest_close(&room).await,
+            Request::Clipboard => Ok(Response::Clipboard {
+                status: self.clipboard_status(),
+            }),
+            Request::SetClipboard { enabled } => self
+                .set_clipboard(enabled)
+                .await
+                .map(|status| Response::Clipboard { status }),
             Request::AddFile { .. } | Request::ReadFile { .. } | Request::GuestAddFile { .. } => {
                 Err(CoreError::Invalid(
                     "file requests carry their bytes as a stream; use add_file, open_file or \
@@ -552,8 +585,105 @@ impl Service {
         S: Stream<Item = std::io::Result<Bytes>> + Send + 'static,
     {
         let item = self.node.add_file(name, data).await?;
+        self.note_item_content(&item);
         self.changed.notify_one();
         Ok(item)
+    }
+
+    /// Adds text the way `scrip add` does: a lone http(s) URL becomes a link, anything else
+    /// text.
+    pub async fn add_text_clip(&self, text: String) -> Result<Item> {
+        let new = new_item(&text)?;
+        let now = now_ms();
+        let item = with_engine(&self.engine, move |e| e.add(new, now)).await?;
+        self.note_item_content(&item);
+        self.changed.notify_one();
+        Ok(item)
+    }
+
+    /// Adds a file item whose bytes are already in memory (a clipboard image).
+    pub async fn add_file_from_bytes(&self, name: &str, data: Vec<u8>) -> Result<Item> {
+        let stream = futures_util::stream::once(async move { Ok(Bytes::from(data)) });
+        self.add_file(name, stream).await
+    }
+
+    /// Whether `hash` is content Scrip added or showed recently (see [`Recent`]).
+    pub fn clipboard_seen_recently(&self, hash: &str) -> bool {
+        self.clipboard_recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(hash, Instant::now())
+    }
+
+    /// Remembers clipboard content by hash, so copying it back is not a new clip.
+    pub fn note_clipboard_hash(&self, hash: String) {
+        self.clipboard_recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(hash, Instant::now());
+    }
+
+    /// Remembers an item's content by hash: it is already in the mesh, so a clipboard copy of it
+    /// (from the app, `scrip paste | wl-copy`, or `scrip get`) must not echo back as a clip.
+    fn note_item_content(&self, item: &Item) {
+        let Some(content) = item.content.as_ref() else {
+            return;
+        };
+        let hash = match item.kind {
+            ItemKind::Text => content
+                .inline_text
+                .as_deref()
+                .map(|t| clipboard::content_hash(t.as_bytes())),
+            ItemKind::Link => content
+                .raw_url
+                .as_deref()
+                .map(|u| clipboard::content_hash(u.as_bytes())),
+            ItemKind::File => content.blob.as_ref().map(|b| b.hash.clone()),
+        };
+        if let Some(hash) = hash {
+            self.note_clipboard_hash(hash);
+        }
+    }
+
+    /// This device's clipboard watching setting and watcher state.
+    pub fn clipboard_status(&self) -> ClipboardStatus {
+        self.clipboard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Turns clipboard watching on or off, taking effect at once.
+    pub async fn set_clipboard(&self, enabled: bool) -> Result<ClipboardStatus> {
+        if enabled && !clipboard::platform_supported() {
+            return Err(CoreError::Invalid(
+                "clipboard watching is only available on Linux".into(),
+            ));
+        }
+        with_engine(&self.engine, move |e| e.set_clipboard_watch(enabled)).await?;
+        let detail = if enabled {
+            clipboard::unavailable_reason()
+        } else {
+            None
+        };
+        let status = ClipboardStatus::idle(enabled, detail);
+        *self.clipboard.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
+        // A watcher that is already running picks this up and stops or starts.
+        let _ = self.clipboard_wake.send(enabled);
+        Ok(status)
+    }
+
+    /// Records whether the watcher is running, and why not when it is not.
+    #[cfg(target_os = "linux")]
+    fn set_clipboard_runtime(&self, active: bool, detail: Option<String>) {
+        let mut status = self.clipboard.lock().unwrap_or_else(|e| e.into_inner());
+        status.active = active && status.enabled;
+        status.supported = clipboard::platform_supported();
+        status.detail = if status.enabled && !status.active {
+            detail
+        } else {
+            None
+        };
     }
 
     /// A file item (by full id or unique suffix) and a reader for its bytes, downloading them
@@ -1007,6 +1137,8 @@ mod tests {
                 name: "photo.jpg".into(),
             },
             Request::ReadFile { id: "abcd".into() },
+            Request::Clipboard,
+            Request::SetClipboard { enabled: true },
         ];
         for r in requests {
             let json = serde_json::to_string(&r).map_err(|e| CoreError::Invalid(e.to_string()))?;

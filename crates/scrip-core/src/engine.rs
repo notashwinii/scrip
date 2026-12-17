@@ -49,6 +49,8 @@ const SPOOL_FULL_TRY_KEY: &str = "spool_full_try";
 const SPOOL_LOCAL_URL_KEY: &str = "spool_url_local";
 /// This device's guest rooms (JSON, secrets included; see [`crate::guest`]). Local only.
 const GUEST_ROOMS_KEY: &str = "guest_rooms";
+/// Whether this device watches its system clipboard. Local only, never synced.
+const CLIPBOARD_WATCH_KEY: &str = "clipboard_watch";
 /// Upload records kept in `spool_sent`.
 const SENT_BURN: &str = "burn";
 const SENT_CONTENT: &str = "content";
@@ -1103,6 +1105,22 @@ impl Engine {
             return None;
         }
         Some(url)
+    }
+
+    /// Whether this device watches its clipboard for new clips. A local setting: other devices
+    /// neither read nor change it.
+    pub fn clipboard_watch(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .meta_get(CLIPBOARD_WATCH_KEY)?
+            .as_deref()
+            .is_some_and(|v| v == b"1"))
+    }
+
+    /// Turns clipboard watching on or off on this device only.
+    pub fn set_clipboard_watch(&mut self, enabled: bool) -> Result<()> {
+        self.db
+            .meta_put(CLIPBOARD_WATCH_KEY, if enabled { b"1" } else { b"0" })
     }
 
     /// This device's stored guest rooms (see [`crate::guest`]), if any.
@@ -2378,6 +2396,24 @@ mod tests {
         assert_eq!(ids, std::slice::from_ref(&item.id));
         assert!(acc.delete.is_empty(), "{:?}", acc.delete);
         assert_eq!(acc.put.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn clipboard_watching_is_off_by_default_and_stays_local() -> Result<()> {
+        let mut engine = Engine::in_memory("laptop")?;
+        assert!(!engine.clipboard_watch()?);
+        engine.set_clipboard_watch(true)?;
+        assert!(engine.clipboard_watch()?);
+        // The setting lives in this device's meta table, not the replicated document.
+        assert!(
+            engine
+                .spool_outbox(TEST_TARGET, TEST_NOW, false, usize::MAX)?
+                .updates
+                .is_empty()
+        );
+        engine.set_clipboard_watch(false)?;
+        assert!(!engine.clipboard_watch()?);
         Ok(())
     }
 }
