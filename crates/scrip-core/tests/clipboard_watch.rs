@@ -108,6 +108,18 @@ async fn copied_text_and_images_become_clips_and_duplicates_are_skipped() -> Res
     });
 
     let text_type = || vec!["text/plain;charset=utf-8".to_owned()];
+
+    // What is already on the clipboard when watching starts is not saved, and copying it
+    // again later is not taken for something new.
+    events
+        .send(Offered {
+            types: text_type(),
+            bytes: b"copied before watching".to_vec(),
+        })
+        .map_err(|_| scrip_core::CoreError::Invalid("watcher stopped early".into()))?;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(items(&service, None).await?.is_empty());
+
     events
         .send(Offered {
             types: text_type(),

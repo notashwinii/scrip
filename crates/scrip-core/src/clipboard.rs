@@ -4,6 +4,9 @@
 //! each change is read back as text or an image. The decision of what to save is kept separate
 //! from the process I/O ([`ClipboardSource`]), so it can be tested without a desktop session.
 //!
+//! Whatever is on the clipboard when watching starts is only remembered, never saved: turning
+//! the setting on (or scripd starting at login) must not sync a password copied earlier.
+//!
 //! What is deliberately skipped: content a password manager marks as sensitive, empty text,
 //! content over the normal clip limits (32 KiB for text, 50 MiB for images), duplicates of what
 //! Scrip recently added or showed, and changes that arrive within [`DEBOUNCE`] of each other.
@@ -150,6 +153,7 @@ pub enum Skip {
     TextTooLarge,
     ImageTooLarge,
     Duplicate,
+    BeforeWatching,
 }
 
 impl Skip {
@@ -162,6 +166,7 @@ impl Skip {
             Self::TextTooLarge => "the text is larger than a clip",
             Self::ImageTooLarge => "the image is larger than 50 MiB",
             Self::Duplicate => "it is already the newest clip or was just seen",
+            Self::BeforeWatching => "it was on the clipboard before watching started",
         }
     }
 }
@@ -225,10 +230,12 @@ pub trait ClipboardSource {
 ///
 /// Changes within [`DEBOUNCE`] of each other are coalesced: the last state is what gets saved.
 pub async fn run_source<S: ClipboardSource>(service: &Service, source: &mut S) -> Result<()> {
+    let mut first = true;
     loop {
         source.next_change().await?;
         wait_for_quiet(source).await?;
-        match capture(service, source).await {
+        let save = !std::mem::take(&mut first);
+        match capture(service, source, save).await {
             Ok(Some(skip)) => tracing::debug!(reason = skip.reason(), "clipboard change ignored"),
             Ok(None) => {}
             // A clipboard that stops answering is worth a warning, not the watcher's life.
@@ -252,8 +259,13 @@ pub fn text_too_large(len: usize) -> bool {
     len > MAX_INLINE_TEXT
 }
 
-/// Saves one change, or says why it was skipped.
-async fn capture<S: ClipboardSource>(service: &Service, source: &S) -> Result<Option<Skip>> {
+/// Saves one change, or says why it was skipped. With `save` false the content is only
+/// remembered, so the same content copied again later is not taken for something new.
+async fn capture<S: ClipboardSource>(
+    service: &Service,
+    source: &S,
+    save: bool,
+) -> Result<Option<Skip>> {
     let types = source.types().await?;
     if any_sensitive(&types) {
         return Ok(Some(Skip::Sensitive));
@@ -274,6 +286,10 @@ async fn capture<S: ClipboardSource>(service: &Service, source: &S) -> Result<Op
                 return Ok(Some(Skip::EmptyText));
             }
             let hash = content_hash(text.as_bytes());
+            if !save {
+                service.note_clipboard_hash(hash);
+                return Ok(Some(Skip::BeforeWatching));
+            }
             if service.clipboard_seen_recently(&hash) {
                 return Ok(Some(Skip::Duplicate));
             }
@@ -287,6 +303,10 @@ async fn capture<S: ClipboardSource>(service: &Service, source: &S) -> Result<Op
                 return Ok(Some(Skip::ImageTooLarge));
             }
             let hash = content_hash(&bytes);
+            if !save {
+                service.note_clipboard_hash(hash);
+                return Ok(Some(Skip::BeforeWatching));
+            }
             if service.clipboard_seen_recently(&hash) {
                 return Ok(Some(Skip::Duplicate));
             }
@@ -348,8 +368,8 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 pub fn unavailable_reason() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        if std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty()) {
-            return Some("WAYLAND_DISPLAY is not set (only Wayland is supported)".to_owned());
+        if wayland_display().is_none() {
+            return Some("no Wayland session found (only Wayland is supported)".to_owned());
         }
         if find_executable("wl-paste").is_none() {
             return Some("wl-paste is not installed (install wl-clipboard)".to_owned());
@@ -360,6 +380,37 @@ pub fn unavailable_reason() -> Option<String> {
     {
         Some("clipboard watching is only available on Linux".to_owned())
     }
+}
+
+/// The Wayland display to talk to: `WAYLAND_DISPLAY`, or else the first `wayland-N` socket in
+/// `XDG_RUNTIME_DIR`. `scripd` often starts at login before the compositor has exported its
+/// environment, so the variable alone would leave the watcher unavailable for the whole session.
+#[cfg(target_os = "linux")]
+pub fn wayland_display() -> Option<std::ffi::OsString> {
+    if let Some(display) = std::env::var_os("WAYLAND_DISPLAY").filter(|v| !v.is_empty()) {
+        return Some(display);
+    }
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    find_wayland_socket(Path::new(&runtime))
+}
+
+/// The first `wayland-N` socket (by name) in `dir`, skipping lock files.
+#[cfg(target_os = "linux")]
+fn find_wayland_socket(dir: &Path) -> Option<std::ffi::OsString> {
+    use std::os::unix::fs::FileTypeExt;
+    let mut names: Vec<std::ffi::OsString> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_socket()))
+        .map(|entry| entry.file_name())
+        .filter(|name| {
+            name.to_str()
+                .and_then(|n| n.strip_prefix("wayland-"))
+                .is_some_and(|rest| !rest.is_empty() && !rest.ends_with(".lock"))
+        })
+        .collect();
+    names.sort();
+    names.into_iter().next()
 }
 
 /// Finds `name` in `PATH`, if it is an executable file.
@@ -388,6 +439,7 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(target_os = "linux")]
 pub struct WaylandClipboard {
     wl_paste: PathBuf,
+    display: std::ffi::OsString,
     _child: tokio::process::Child,
     lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
 }
@@ -404,7 +456,10 @@ impl WaylandClipboard {
         let wl_paste = find_executable("wl-paste").ok_or_else(|| {
             CoreError::Invalid("wl-paste is not installed (install wl-clipboard)".into())
         })?;
+        let display = wayland_display()
+            .ok_or_else(|| CoreError::Invalid("no Wayland session found".into()))?;
         let mut child = Command::new(&wl_paste)
+            .env("WAYLAND_DISPLAY", &display)
             .args(["--watch", "echo", "changed"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -418,6 +473,7 @@ impl WaylandClipboard {
             .ok_or_else(|| CoreError::Invalid("wl-paste has no output".into()))?;
         Ok(Self {
             wl_paste,
+            display,
             _child: child,
             lines: tokio::io::BufReader::new(stdout).lines(),
         })
@@ -425,6 +481,7 @@ impl WaylandClipboard {
 
     async fn query(&self, args: &[&str]) -> Result<Vec<u8>> {
         let out = tokio::process::Command::new(&self.wl_paste)
+            .env("WAYLAND_DISPLAY", &self.display)
             .args(args)
             .output()
             .await
@@ -467,6 +524,22 @@ impl ClipboardSource for WaylandClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn finds_the_first_wayland_socket_and_skips_locks_and_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("wayland-0.lock"), b"").unwrap();
+        std::fs::write(dir.path().join("wayland-9"), b"not a socket").unwrap();
+        assert_eq!(find_wayland_socket(dir.path()), None);
+        let _b = std::os::unix::net::UnixListener::bind(dir.path().join("wayland-2")).unwrap();
+        let _a = std::os::unix::net::UnixListener::bind(dir.path().join("wayland-1")).unwrap();
+        assert_eq!(
+            find_wayland_socket(dir.path()),
+            Some(std::ffi::OsString::from("wayland-1"))
+        );
+    }
 
     fn types(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()

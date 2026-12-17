@@ -152,6 +152,8 @@ cannot run.
 It needs `wl-clipboard` (the `wl-paste` program) and a Wayland session; X11 is not supported.
 It skips:
 
+- whatever was already on the clipboard when watching started (turning it on, or `scripd`
+  starting at login, never saves something you copied earlier)
 - text that a password manager marks as sensitive
 - empty or whitespace-only text, text over 32 KiB, and images over 50 MiB
 - duplicates, including copies of content Scrip recently added or showed, so the app's copy

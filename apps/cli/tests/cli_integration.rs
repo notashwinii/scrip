@@ -35,6 +35,8 @@ fn spawn_scripd(data: &Path, socket: &Path, name: &str) -> std::io::Result<Child
         // Tests do not run in a desktop session; the watcher must stay out of the way.
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("DISPLAY")
+        // The watcher also looks for a `wayland-N` socket here; the real one must not be found.
+        .env("XDG_RUNTIME_DIR", data)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -738,7 +740,7 @@ fn clipboard_watching_is_opt_in_and_survives_a_restart() -> TestResult {
     assert!(
         on["status"]["detail"]
             .as_str()
-            .is_some_and(|d| d.contains("WAYLAND_DISPLAY")),
+            .is_some_and(|d| d.contains("no Wayland session")),
         "{on}"
     );
     assert!(scrip(&laptop, &["clipboard"])?.starts_with("clipboard watching is unavailable:"));
