@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use scrip_core::clipboard::{ClipboardSource, run_source};
+use scrip_core::clipboard::{ClipboardSource, content_hash, run_source};
 use scrip_core::service::{NoPrompts, Request, Response, Service, ServiceConfig};
 use scrip_core::{Item, ItemKind, Result};
 
@@ -194,6 +194,54 @@ async fn copied_text_and_images_become_clips_and_duplicates_are_skipped() -> Res
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert_eq!(items(&service, None).await?.len(), 2);
 
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn content_written_by_the_incoming_direction_is_not_saved_back() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let service = Arc::new(service(dir.path()).await?);
+
+    let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn({
+        let service = service.clone();
+        async move {
+            let mut source = FakeClipboard {
+                events: receiver,
+                current: Offered::default(),
+            };
+            run_source(&service, &mut source).await
+        }
+    });
+
+    let text_type = || vec!["text/plain;charset=utf-8".to_owned()];
+
+    // The first change is only remembered, so the watcher is watching from here on.
+    events
+        .send(Offered {
+            types: text_type(),
+            bytes: b"copied before watching".to_vec(),
+        })
+        .map_err(|_| scrip_core::CoreError::Invalid("watcher stopped early".into()))?;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    // The incoming direction records the hash before it writes a clip with `wl-copy`; the
+    // watcher must treat the resulting clipboard change as something Scrip just showed.
+    let written = b"https://example.com/from-phone";
+    service.note_clipboard_hash(content_hash(written));
+    events
+        .send(Offered {
+            types: text_type(),
+            bytes: written.to_vec(),
+        })
+        .map_err(|_| scrip_core::CoreError::Invalid("watcher stopped early".into()))?;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    assert!(
+        items(&service, None).await?.is_empty(),
+        "a clip written by the incoming direction came back as a new clip"
+    );
     task.abort();
     Ok(())
 }

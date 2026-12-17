@@ -362,6 +362,10 @@ async fn ask(tx: &mpsc::Sender<Ask>, prompt: PairingPrompt) -> bool {
 pub struct Service {
     engine: SharedEngine,
     node: MeshNode,
+    /// This device's name, which is also the author recorded on clips it creates.
+    device_name: String,
+    /// Signalled when a sync round or an inbound sync may have brought in new clips.
+    imports: Arc<Notify>,
     approver: Arc<Approver>,
     /// Makes opening a session, withdrawing older invites and minting the new one atomic with
     /// respect to other invites, so the invite shown is always the one that is live.
@@ -399,7 +403,8 @@ impl Service {
         })
         .await
         .map_err(|e| CoreError::Invalid(e.to_string()))??;
-        let name = config.device_name.clone();
+        let device_name = config.device_name.clone();
+        let name = device_name.clone();
         let engine = tokio::task::spawn_blocking(move || Engine::open(&dir, name))
             .await
             .map_err(|e| CoreError::Invalid(e.to_string()))??;
@@ -425,6 +430,7 @@ impl Service {
                 })
             })
         };
+        let imports: Arc<Notify> = Arc::default();
         let node = MeshNode::spawn(
             engine.clone(),
             blobs,
@@ -434,12 +440,15 @@ impl Service {
                 bind: config.bind,
                 approve_joiner,
                 pair_retry_backoff: PAIR_RETRY_BACKOFF,
+                imported: Some(imports.clone()),
             },
         )
         .await?;
         Ok(Self {
             engine,
             node,
+            device_name,
+            imports,
             approver,
             invite_setup: tokio::sync::Mutex::new(()),
             changed: Arc::default(),
@@ -459,6 +468,17 @@ impl Service {
     /// Signalled whenever local data changes, so a background loop can sync soon.
     pub fn changed(&self) -> Arc<Notify> {
         self.changed.clone()
+    }
+
+    /// Signalled after a sync round or an inbound sync, so the incoming clipboard direction can
+    /// look for clips that just arrived.
+    pub fn imports(&self) -> Arc<Notify> {
+        self.imports.clone()
+    }
+
+    /// This device's name, which is also the author recorded on clips it creates.
+    pub fn device_name(&self) -> &str {
+        &self.device_name
     }
 
     pub async fn is_paired(&self) -> Result<bool> {
@@ -623,6 +643,58 @@ impl Service {
             .insert(hash, Instant::now());
     }
 
+    /// The newest clips, for deciding what to put on the clipboard. Unlike [`Request::List`], it
+    /// does not mark their content as recently shown to the outgoing watcher.
+    pub async fn incoming_items(&self, limit: u32) -> Result<Vec<Item>> {
+        let now = now_ms();
+        with_engine(&self.engine, move |e| e.feed(now, None, limit, 0)).await
+    }
+
+    /// The clip this device last put on the clipboard from another device, if any.
+    pub async fn last_pasted_clip(&self) -> Result<Option<String>> {
+        with_engine(&self.engine, |e| e.clipboard_pasted()).await
+    }
+
+    /// Remembers the clip this device last put on the clipboard from another device.
+    pub async fn set_last_pasted_clip(&self, id: Option<&str>) -> Result<()> {
+        let id = id.map(str::to_owned);
+        with_engine(&self.engine, move |e| e.set_clipboard_pasted(id.as_deref())).await
+    }
+
+    /// An image clip's bytes, downloading them from another device first if they are not here
+    /// yet. Gives up after [`crate::clipboard_incoming::IMAGE_FETCH_TIMEOUT`] or when the stored
+    /// bytes do not match the clip's size.
+    pub async fn clipboard_image(&self, id: &str, blob: &BlobRef) -> Result<Option<Vec<u8>>> {
+        use tokio::io::AsyncReadExt;
+
+        if clipboard::image_too_large(blob.size) {
+            return Ok(None);
+        }
+        if !self.node.blobs().has(blob).await? {
+            match tokio::time::timeout(
+                crate::clipboard_incoming::IMAGE_FETCH_TIMEOUT,
+                self.node.fetch_file(id),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::debug!(error = %e, "fetching an image clip failed");
+                    return Ok(None);
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+        let reader = self.node.blobs().reader(blob).await?;
+        let mut bytes = Vec::new();
+        let mut limited = reader.take(blob.size.saturating_add(1));
+        limited.read_to_end(&mut bytes).await?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != blob.size {
+            return Ok(None);
+        }
+        Ok(Some(bytes))
+    }
+
     /// Remembers an item's content by hash: it is already in the mesh, so a clipboard copy of it
     /// (from the app, `scrip paste | wl-copy`, or `scrip get`) must not echo back as a clip.
     fn note_item_content(&self, item: &Item) {
@@ -657,7 +729,7 @@ impl Service {
     pub async fn set_clipboard(&self, enabled: bool) -> Result<ClipboardStatus> {
         if enabled && !clipboard::platform_supported() {
             return Err(CoreError::Invalid(
-                "clipboard watching is only available on Linux".into(),
+                "clipboard sync is only available on Linux".into(),
             ));
         }
         with_engine(&self.engine, move |e| e.set_clipboard_watch(enabled)).await?;
@@ -789,6 +861,13 @@ impl Service {
     /// then pushes what some unreached device may lack to the spool. When every device was
     /// reached, nothing is uploaded and the outbox is recorded as delivered.
     pub async fn sync_round(&self) -> Result<(Vec<SyncOutcome>, Option<SpoolOutcome>)> {
+        let result = self.sync_round_inner().await;
+        // Whatever arrived is stored now; the incoming clipboard direction may have work to do.
+        self.imports.notify_one();
+        result
+    }
+
+    async fn sync_round_inner(&self) -> Result<(Vec<SyncOutcome>, Option<SpoolOutcome>)> {
         let spool = if self.is_paired().await? {
             self.spool_client().await?
         } else {
@@ -1000,6 +1079,7 @@ impl Service {
             Err(e) => return Err(e),
         };
         self.changed.notify_one();
+        self.imports.notify_one();
         Ok(Response::Joined { inviter_id, synced })
     }
 }

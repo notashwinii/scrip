@@ -150,6 +150,7 @@ async fn start(dir: &Path, name: &str) -> Result<Peer> {
         offline: true,
         approve_joiner: approve_all(),
         pair_retry_backoff: Duration::from_millis(1),
+        imported: None,
         bind: "127.0.0.1:0".parse().map_err(err)?,
     };
     let blobs = BlobStore::open_with(&dir.join("blobs"), Duration::from_millis(200)).await?;

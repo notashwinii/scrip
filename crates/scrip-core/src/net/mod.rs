@@ -203,6 +203,9 @@ pub struct NetConfig {
     /// Delay before retrying a failed pairing exchange, multiplied by the attempt number.
     /// Production uses [`PAIR_RETRY_BACKOFF`]; tests shorten it so a retry does not stall them.
     pub pair_retry_backoff: Duration,
+    /// Signalled after an inbound sync applied new clips, so the service can react without
+    /// waiting for its own next round (the incoming clipboard direction uses this).
+    pub imported: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl std::fmt::Debug for NetConfig {
@@ -312,6 +315,7 @@ impl MeshNode {
                     slots: Arc::new(Semaphore::new(MAX_INBOUND_SYNC)),
                     blobs: blobs.clone(),
                     fetcher: fetcher.clone(),
+                    imported: config.imported.clone(),
                 },
             )
             .accept(
@@ -942,6 +946,8 @@ struct SyncHandler {
     blobs: BlobStore,
     /// Fetches file blobs from the peer after its sync, in the background.
     fetcher: blobs::Fetcher,
+    /// Told when an inbound sync brought in new clips.
+    imported: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl SyncHandler {
@@ -999,7 +1005,12 @@ impl ProtocolHandler for SyncHandler {
         .map_err(|_| CoreError::Net("sync timed out".into()))
         .and_then(|r| r);
         match outcome {
-            Ok(_) => {
+            Ok(report) => {
+                if (report.crdt_changed || report.content_received > 0)
+                    && let Some(imported) = &self.imported
+                {
+                    imported.notify_one();
+                }
                 // Let the peer read our last frame, but never wait on it forever.
                 let _ = tokio::time::timeout(CLOSE_GRACE, connection.closed()).await;
                 self.after_sync(connection.remote_id()).await;

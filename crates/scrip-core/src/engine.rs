@@ -51,6 +51,8 @@ const SPOOL_LOCAL_URL_KEY: &str = "spool_url_local";
 const GUEST_ROOMS_KEY: &str = "guest_rooms";
 /// Whether this device watches its system clipboard. Local only, never synced.
 const CLIPBOARD_WATCH_KEY: &str = "clipboard_watch";
+/// The clip this device last put on its clipboard from another device. Local only.
+const CLIPBOARD_PASTED_KEY: &str = "clipboard_pasted";
 /// Upload records kept in `spool_sent`.
 const SENT_BURN: &str = "burn";
 const SENT_CONTENT: &str = "content";
@@ -1121,6 +1123,22 @@ impl Engine {
     pub fn set_clipboard_watch(&mut self, enabled: bool) -> Result<()> {
         self.db
             .meta_put(CLIPBOARD_WATCH_KEY, if enabled { b"1" } else { b"0" })
+    }
+
+    /// The clip this device last put on the clipboard from another device, if any. Local only:
+    /// it exists so a restart does not write the same clip again.
+    pub fn clipboard_pasted(&self) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .meta_get(CLIPBOARD_PASTED_KEY)?
+            .and_then(|value| String::from_utf8(value).ok())
+            .filter(|id| !id.is_empty()))
+    }
+
+    /// Remembers the clip this device last put on the clipboard from another device.
+    pub fn set_clipboard_pasted(&mut self, id: Option<&str>) -> Result<()> {
+        self.db
+            .meta_put(CLIPBOARD_PASTED_KEY, id.unwrap_or_default().as_bytes())
     }
 
     /// This device's stored guest rooms (see [`crate::guest`]), if any.
@@ -2414,6 +2432,12 @@ mod tests {
         );
         engine.set_clipboard_watch(false)?;
         assert!(!engine.clipboard_watch()?);
+        // The last clip put on the clipboard from another device is remembered locally too.
+        assert_eq!(engine.clipboard_pasted()?, None);
+        engine.set_clipboard_pasted(Some("item-1"))?;
+        assert_eq!(engine.clipboard_pasted()?.as_deref(), Some("item-1"));
+        engine.set_clipboard_pasted(None)?;
+        assert_eq!(engine.clipboard_pasted()?, None);
         Ok(())
     }
 }

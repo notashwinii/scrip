@@ -2,6 +2,7 @@
 
 pub mod blobs;
 pub mod clipboard;
+pub mod clipboard_incoming;
 pub mod db;
 pub mod doc;
 pub mod engine;

@@ -1,13 +1,16 @@
-//! The supervisor that starts and stops the Linux clipboard watcher.
+//! The supervisors that run the two directions of the Linux clipboard setting.
 //!
-//! `scripd` owns one of these. It follows the per-device setting, starts `wl-paste --watch`
-//! when the setting is on, restarts it with backoff when it exits, and records why the watcher
-//! cannot run (no Wayland session, no `wl-paste`) so `scrip clipboard` can say so.
+//! `scripd` owns one of each. Both follow the per-device setting: the outgoing supervisor starts
+//! `wl-paste --watch` so copies here become clips, and the incoming supervisor puts new clips
+//! from other devices on the clipboard with `wl-copy`. They restart with backoff when a child
+//! exits, and record why they cannot run (no Wayland session, no `wl-clipboard`) so
+//! `scrip clipboard` can say so.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::clipboard::{WaylandClipboard, run_source};
+use crate::clipboard_incoming::{WlCopy, run};
 use crate::service::Service;
 
 /// How soon to retry when the session cannot start a watcher at all.
@@ -87,6 +90,74 @@ impl Service {
                 return;
             }
             failures = failures.saturating_add(1);
+        }
+    }
+}
+
+impl Service {
+    /// Runs the incoming direction for as long as the service lives: while the setting is on,
+    /// new clips from other devices are put on the Wayland clipboard. Toggling the setting takes
+    /// effect here within a moment, without a restart.
+    pub async fn clipboard_incoming_loop(self: Arc<Self>) {
+        let mut wake = self.clipboard_wake.subscribe();
+        let mut logged_reason: Option<String> = None;
+        loop {
+            if !*wake.borrow() {
+                if wake.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            let writer = match WlCopy::detect() {
+                Ok(writer) => {
+                    logged_reason = None;
+                    writer
+                }
+                Err(e) => {
+                    let reason = e.to_string();
+                    if logged_reason.as_deref() != Some(reason.as_str()) {
+                        tracing::info!(
+                            reason,
+                            "putting clips from other devices on the clipboard is unavailable"
+                        );
+                        logged_reason = Some(reason);
+                    }
+                    if !wait_or_changed(&mut wake, UNAVAILABLE_RETRY).await {
+                        return;
+                    }
+                    continue;
+                }
+            };
+            // Only clips created from now on are written: enabling the setting (or scripd
+            // starting at login) must not put old history on the clipboard.
+            let started_at_ms = crate::now_ms();
+            let running = run(&self, &writer, started_at_ms);
+            tokio::pin!(running);
+            let stopped = loop {
+                tokio::select! {
+                    result = &mut running => break result,
+                    changed = wake.changed() => {
+                        if changed.is_err() || !*wake.borrow() {
+                            break Ok(());
+                        }
+                    }
+                }
+            };
+            if !*wake.borrow() {
+                continue;
+            }
+            match stopped {
+                Ok(()) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "putting clips from other devices on the clipboard stopped"
+                    );
+                    if !wait_or_changed(&mut wake, UNAVAILABLE_RETRY).await {
+                        return;
+                    }
+                }
+            }
         }
     }
 }

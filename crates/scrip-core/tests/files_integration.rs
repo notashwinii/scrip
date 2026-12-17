@@ -36,6 +36,7 @@ async fn peer_with_gc(name: &str, gc_interval: Duration) -> Result<Peer> {
         offline: true,
         approve_joiner: approve_all(),
         pair_retry_backoff: Duration::from_millis(1),
+        imported: None,
         bind: "127.0.0.1:0".parse().map_err(io)?,
     };
     let node = MeshNode::spawn(engine.clone(), blobs, config).await?;
@@ -723,6 +724,7 @@ async fn a_restarted_node_serves_from_the_start() -> Result<()> {
             offline: true,
             approve_joiner: approve_all(),
             pair_retry_backoff: Duration::from_millis(1),
+            imported: None,
             bind: "127.0.0.1:0".parse().map_err(io)?,
         },
     )

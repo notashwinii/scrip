@@ -10,6 +10,9 @@
 //! What is deliberately skipped: content a password manager marks as sensitive, empty text,
 //! content over the normal clip limits (32 KiB for text, 50 MiB for images), duplicates of what
 //! Scrip recently added or showed, and changes that arrive within [`DEBOUNCE`] of each other.
+//!
+//! The other direction of the same setting, putting clips from other devices on the clipboard,
+//! lives in [`crate::clipboard_incoming`].
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -44,16 +47,18 @@ const SENSITIVE_TYPES: [&str; 3] = [
     "org.nspasteboard.concealedtype",
 ];
 
-/// Whether this device's clipboard setting is on, and whether a watcher can run right now.
+/// Whether this device's clipboard setting is on, and whether it can run right now. The setting
+/// covers both directions: what is copied here becomes clips, and clips from other devices are
+/// put on the clipboard.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardStatus {
     /// The stored per-device setting.
     pub enabled: bool,
-    /// Whether this platform can watch the clipboard at all.
+    /// Whether this platform can sync the clipboard at all.
     pub supported: bool,
-    /// Whether a watcher is running now.
+    /// Whether the watcher is running now.
     pub active: bool,
-    /// Why a watcher is not running, when the person asked for one.
+    /// Why the clipboard sync is not running, when the person asked for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -70,7 +75,7 @@ impl ClipboardStatus {
     }
 }
 
-/// Whether this build can watch the clipboard (only Linux does).
+/// Whether this build can sync the clipboard (only Linux does).
 pub const fn platform_supported() -> bool {
     cfg!(target_os = "linux")
 }
@@ -374,11 +379,14 @@ pub fn unavailable_reason() -> Option<String> {
         if find_executable("wl-paste").is_none() {
             return Some("wl-paste is not installed (install wl-clipboard)".to_owned());
         }
+        if find_executable("wl-copy").is_none() {
+            return Some("wl-copy is not installed (install wl-clipboard)".to_owned());
+        }
         None
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Some("clipboard watching is only available on Linux".to_owned())
+        Some("clipboard sync is only available on Linux".to_owned())
     }
 }
 

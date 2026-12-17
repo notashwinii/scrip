@@ -25,6 +25,7 @@ async fn peer(name: &str) -> Result<Peer> {
         offline: true,
         approve_joiner: approve_all(),
         pair_retry_backoff: Duration::from_millis(1),
+        imported: None,
         bind: "127.0.0.1:0"
             .parse()
             .map_err(|e| CoreError::Invalid(format!("{e}")))?,
@@ -286,6 +287,7 @@ async fn peer_with(name: &str, approve: Confirm) -> Result<Peer> {
         offline: true,
         approve_joiner: approve,
         pair_retry_backoff: Duration::from_millis(1),
+        imported: None,
         bind: "127.0.0.1:0"
             .parse()
             .map_err(|e| CoreError::Invalid(format!("{e}")))?,
