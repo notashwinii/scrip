@@ -93,6 +93,8 @@ pub fn run() -> tauri::Result<()> {
             trigger.resume();
             #[cfg(target_os = "android")]
             tauri::async_runtime::spawn(crate::android::take_shares(app.clone()));
+            #[cfg(not(target_os = "android"))]
+            let _ = app;
         }
         if let RunEvent::WindowEvent {
             event: WindowEvent::Suspended,
