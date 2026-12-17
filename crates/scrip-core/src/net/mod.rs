@@ -22,8 +22,11 @@
 //! Neither side trusts the other's approval: the inviter records the joiner and releases the
 //! mesh secret only after *its* person approved and it read `Decision{approve: true}`, and the
 //! joiner adopts the secret (atomically with recording the inviter) only after *its* person
-//! approved and `Accept` arrived. A decline or timeout on either side aborts both. The invite
-//! stays single-use and the code still binds both device ids and the token. An admitted device
+//! approved and `Accept` arrived. A decline or timeout on either side aborts both, and the
+//! outcome is reported to the invite request (so it never reports a join that did not happen).
+//! The invite is redeemed only on admission; the service running the invitation withdraws it
+//! when its request ends without one, while the bare protocol keeps it open. The code still binds
+//! both device ids and the token. An admitted device
 //! whose `Accept` was lost may retry briefly; the inviter then answers `Proceed` again and takes
 //! the joiner's decision without asking its own person a second time. The protocol version is in
 //! the ALPN, so an older peer is reported as needing an update instead of being left to wait for
@@ -177,15 +180,56 @@ pub struct PairingPrompt {
     pub code: String,
 }
 
-/// Asks a person to confirm a pairing; resolves to `true` only on explicit approval.
-pub type Confirm =
-    Arc<dyn Fn(PairingPrompt) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+/// What became of a pairing after the inviter's person answered, reported back to the invite
+/// request so it can wait for the admission instead of guessing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairOutcome {
+    /// The joining device was recorded and received the mesh secret.
+    Admitted,
+    /// The joining person declined, or the joining device stopped waiting.
+    JoinerDeclined,
+    /// The pairing failed after this person approved (a lost connection, a busy device, a
+    /// database error). Nothing was recorded.
+    Failed(String),
+}
+
+/// The two ends of a [`PairOutcome`] report, handed to the prompt with the question. The
+/// exchange keeps the sending halves: dropping the abort sender tells the invite request that
+/// nobody waits for the person's answer any more, and the outcome sender reports the final
+/// result.
+pub struct PairingReport {
+    pub(crate) abandoned: tokio::sync::oneshot::Receiver<()>,
+    pub(crate) outcome: tokio::sync::oneshot::Receiver<PairOutcome>,
+}
+
+impl PairingReport {
+    /// A report with no listener: the joining side has no invite request to report to.
+    pub(crate) fn unused() -> Self {
+        let (_abandoned, abandoned) = tokio::sync::oneshot::channel();
+        let (_outcome, outcome) = tokio::sync::oneshot::channel();
+        Self { abandoned, outcome }
+    }
+}
+
+impl std::fmt::Debug for PairingReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PairingReport")
+    }
+}
+
+/// Asks a person to confirm a pairing; resolves to `true` only on explicit approval. The
+/// [`PairingReport`] carries the eventual outcome out to the invite request.
+pub type Confirm = Arc<
+    dyn Fn(PairingPrompt, PairingReport) -> Pin<Box<dyn Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// Approves every pairing without asking anyone. For tests and scripted headless setups only:
 /// with it, anyone holding a leaked invite joins silently.
 #[cfg(any(test, feature = "test-helpers"))]
 pub fn approve_all() -> Confirm {
-    Arc::new(|_| Box::pin(async { true }))
+    Arc::new(|_, _| Box::pin(async { true }))
 }
 
 /// Whether a direct address may be published in an invite.
@@ -559,7 +603,10 @@ impl MeshNode {
                 };
                 // The inviter may refuse while our person is still deciding: its `Reject` ends
                 // the question instead of being read only after the answer.
-                let asking = tokio::time::timeout(self.config.approval_timeout, confirm(prompt));
+                let asking = tokio::time::timeout(
+                    self.config.approval_timeout,
+                    confirm(prompt, PairingReport::unused()),
+                );
                 tokio::pin!(asking);
                 let approved = tokio::select! {
                     answered = &mut asking => answered.unwrap_or(false),
@@ -1139,6 +1186,44 @@ impl ProtocolHandler for SyncHandler {
     }
 }
 
+/// The two people's answers to a pairing code.
+enum Verdict {
+    /// Both approved.
+    Approved,
+    /// The joining person (or its stream) declined.
+    Declined,
+    /// The joining device did not answer in time.
+    Silent,
+}
+
+/// Reports a pairing's final outcome to the invite request. If the exchange ends without saying
+/// anything, the guard reports a failure, so the request never waits forever.
+struct OutcomeReport(Option<tokio::sync::oneshot::Sender<PairOutcome>>);
+
+impl OutcomeReport {
+    fn admitted(mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(PairOutcome::Admitted);
+        }
+    }
+
+    fn failed(mut self, reason: &str) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(PairOutcome::Failed(reason.to_owned()));
+        }
+    }
+}
+
+impl Drop for OutcomeReport {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(PairOutcome::Failed(
+                "the pairing ended before it finished".into(),
+            ));
+        }
+    }
+}
+
 #[derive(Clone)]
 struct PairHandler {
     engine: SharedEngine,
@@ -1229,9 +1314,16 @@ impl PairHandler {
 
     /// Asks this device's person and waits for the joiner's explicit decision at the same time.
     /// `true` only when both approve; a "no" on either side ends it without waiting for the other
-    /// (a timeout counts as a "no").
-    async fn both_approved(&self, rx: &mut FrameReader, prompt: PairingPrompt) -> bool {
-        let asking = tokio::time::timeout(self.approval_timeout, (self.approve)(prompt));
+    /// (a timeout counts as a "no"). `_abandoned` is dropped on return, which tells the invite
+    /// request to stop waiting for this person if the joiner gave up first.
+    async fn both_approved(
+        &self,
+        rx: &mut FrameReader,
+        prompt: PairingPrompt,
+        report: PairingReport,
+        _abandoned: tokio::sync::oneshot::Sender<()>,
+    ) -> Verdict {
+        let asking = tokio::time::timeout(self.approval_timeout, (self.approve)(prompt, report));
         let deciding = tokio::time::timeout(self.approval_timeout, rx.recv_pair());
         tokio::pin!(asking);
         tokio::pin!(deciding);
@@ -1253,7 +1345,13 @@ impl PairHandler {
                 break;
             }
         }
-        local == Some(true) && joiner == Some(true)
+        match (local, joiner) {
+            (Some(true), Some(true)) => Verdict::Approved,
+            (Some(true), Some(false)) => Verdict::Declined,
+            (Some(true), None) => Verdict::Silent,
+            // This device's person declined or did not answer: the request already ends there.
+            _ => Verdict::Declined,
+        }
     }
 }
 
@@ -1312,6 +1410,7 @@ impl ProtocolHandler for PairHandler {
                 tx.finish();
                 return Ok(false);
             }
+            let mut outcome: Option<tokio::sync::oneshot::Sender<PairOutcome>> = None;
             if !replay {
                 // One pending approval per invite: a second device presenting the same code while
                 // a prompt is open is refused at once instead of stacking prompts.
@@ -1333,9 +1432,44 @@ impl ProtocolHandler for PairHandler {
                 };
                 // A person must approve, after checking the code matches the joining device, and
                 // the joiner must say it approved too. No scarce slot is held while they decide.
-                if !self.both_approved(&mut rx, prompt).await || !self.redeem(&token) {
+                let (abandoned, abandoned_rx) = tokio::sync::oneshot::channel();
+                let (result, result_rx) = tokio::sync::oneshot::channel();
+                let verdict = self
+                    .both_approved(
+                        &mut rx,
+                        prompt,
+                        PairingReport {
+                            abandoned: abandoned_rx,
+                            outcome: result_rx,
+                        },
+                        abandoned,
+                    )
+                    .await;
+                outcome = Some(result);
+                if !matches!(verdict, Verdict::Approved) {
+                    if let Some(tx) = outcome.take() {
+                        let answer = match verdict {
+                            Verdict::Declined => PairOutcome::JoinerDeclined,
+                            _ => PairOutcome::Failed(
+                                "the other device did not answer in time".into(),
+                            ),
+                        };
+                        let _ = tx.send(answer);
+                    }
                     tx.send(&PairFrame::Reject {
                         reason: "pairing was not approved".into(),
+                    })
+                    .await?;
+                    tx.finish();
+                    return Ok(false);
+                }
+                if !self.redeem(&token) {
+                    if let Some(tx) = outcome.take() {
+                        let _ =
+                            tx.send(PairOutcome::Failed("the invite was no longer valid".into()));
+                    }
+                    tx.send(&PairFrame::Reject {
+                        reason: "the invite is no longer valid".into(),
                     })
                     .await?;
                     tx.finish();
@@ -1355,22 +1489,35 @@ impl ProtocolHandler for PairHandler {
                     return Ok(false);
                 }
             }
+            // From here on a person approved: the outcome goes back to the invite request.
+            let report = OutcomeReport(outcome);
             // The slot bounds concurrent admissions (database writes and the secret handover).
             let Ok(Ok(_slot)) =
                 tokio::time::timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await
             else {
+                report.failed("pairing is busy; try again");
                 return Err(CoreError::Net("pairing slots busy".into()));
             };
-            let secret = with_engine(&self.engine, move |e| {
+            let secret = match with_engine(&self.engine, move |e| {
                 if !replay {
                     e.admit(&joiner, &device_name, now_ms())?;
                 }
                 e.mesh_secret()
             })
-            .await?;
+            .await
+            {
+                Ok(secret) => secret,
+                Err(e) => {
+                    report.failed("the device could not record the join");
+                    return Err(e);
+                }
+            };
             if !replay {
                 self.remember_admitted(remote, &token);
             }
+            // Admitting is the point of no return: even if the reply is lost, this device is a
+            // member and the joiner's retry (which `remember_admitted` allows) completes it.
+            report.admitted();
             tx.send(&PairFrame::Accept {
                 mesh_secret: *secret.as_bytes(),
                 inviter_name: self.name.clone(),

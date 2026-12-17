@@ -654,10 +654,12 @@ journalctl --user -u scripd -f    # follow its log
   it at the same time. Each person compares the two and answers on their own device. The inviter
   records the joiner and releases the mesh secret only after its own person approved *and* it
   heard that the joining person approved too; the joiner adopts the secret only after its own
-  person approved and the secret arrived. A decline or timeout on either side ends both, and
-  nothing is recorded; an invite the joiner declined stays usable. A leaked invite is therefore
-  useless unless someone also approves the stranger. The inviting device approves joiners only
-  while `scrip invite` is running, and each new invite withdraws all earlier ones. The pairing
+  person approved and the secret arrived. A decline or timeout on either side ends both, nothing
+  is recorded, and the inviter's invitation is withdrawn: run `scrip invite` (or **Add device**)
+  again. The inviter is told “Waiting for the other device…” after its person approves, so it
+  never claims a join before the joining device has actually been admitted. A leaked invite is
+  therefore useless unless someone also approves the stranger. The inviting device approves
+  joiners only while `scrip invite` is running, and each new invite withdraws all earlier ones. The pairing
   protocol is versioned in its ALPN, so a device from an older build is told to update instead
   of being left waiting for a handshake it cannot complete.
 - **Membership.** Each device has its own key. Devices in a mesh share a mesh secret, and every

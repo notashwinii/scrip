@@ -13,6 +13,8 @@
 //! Pairing needs a person: [`Prompter`] carries the invite text out to them and asks them to
 //! confirm the six-digit code. An inviting device approves joiners only while an
 //! [`Request::Invite`] is running, so a leaked invite is useless once nobody is waiting on it.
+//! The request reports success only once the exchange admitted the joining device; a decline
+//! (on either side) ends it with an error and withdraws the invitation.
 
 #[cfg(target_os = "linux")]
 mod clipboard_watch;
@@ -43,11 +45,16 @@ use crate::files::OutputFile;
 use crate::guest::GuestRoomView;
 use crate::model::{BlobRef, Item, ItemKind, NewItem};
 use crate::net::{
-    APPROVAL_TIMEOUT, Confirm, MeshNode, NetConfig, PAIR_RETRY_BACKOFF, PairingPrompt,
-    SharedEngine, with_engine,
+    APPROVAL_TIMEOUT, Confirm, MeshNode, NetConfig, PAIR_RETRY_BACKOFF, PairOutcome, PairingPrompt,
+    PairingReport, SharedEngine, with_engine,
 };
 use crate::spool::Spool;
 use scrip_proto::ticket::{PairingTicket, TICKET_TTL_SECS};
+
+/// How long an invite request waits for the joining device's answer after this person approved.
+/// A little longer than the exchange's own [`crate::net::PAIR_TIMEOUT`], so its report (including
+/// its timeout) reaches this request first.
+const INVITE_OUTCOME_TIMEOUT: Duration = Duration::from_secs(190);
 
 /// One operation on the service.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,7 +167,7 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         spool: Option<SpoolOutcome>,
     },
-    /// The person approved a joiner; it is now adopting the mesh and syncing.
+    /// The joining device was admitted and is now adopting the mesh and syncing.
     Approved {
         peer_id: String,
         peer_name: String,
@@ -259,6 +266,11 @@ pub trait Prompter: Send {
     fn ticket(&mut self, ticket: &str) -> impl Future<Output = Result<()>> + Send;
     /// Asks whether the other device shows the same code; `true` only on explicit approval.
     fn confirm(&mut self, prompt: &PairingPrompt) -> impl Future<Output = bool> + Send;
+    /// The person approved here; the joining device's answer is still pending. Lets the person
+    /// see that this device is waiting for the other one, rather than a stale code question.
+    fn waiting(&mut self, _peer_name: &str) -> impl Future<Output = ()> + Send {
+        async {}
+    }
     /// Resolves once the person has gone (e.g. the CLI was interrupted); pending forever if
     /// that cannot be observed.
     fn closed(&mut self) -> impl Future<Output = ()> + Send;
@@ -290,17 +302,21 @@ pub struct ServiceConfig {
     pub bind: SocketAddr,
 }
 
-type Ask = (PairingPrompt, oneshot::Sender<bool>);
+/// A question for the inviting device's person, with the report the exchange fills in.
+type InviteAsk = (PairingPrompt, oneshot::Sender<bool>, PairingReport);
+
+/// A question for the joining device's person.
+type JoinAsk = (PairingPrompt, oneshot::Sender<bool>);
 
 /// The invite session currently allowed to approve joiners, if any.
 #[derive(Default)]
 struct Approver {
-    session: Mutex<Option<(u64, mpsc::Sender<Ask>)>>,
+    session: Mutex<Option<(u64, mpsc::Sender<InviteAsk>)>>,
     next: std::sync::atomic::AtomicU64,
 }
 
 impl Approver {
-    fn open(&self) -> (u64, mpsc::Receiver<Ask>) {
+    fn open(&self) -> (u64, mpsc::Receiver<InviteAsk>) {
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(1);
         // A newer invite replaces an older one still waiting.
@@ -318,7 +334,7 @@ impl Approver {
         false
     }
 
-    fn current(&self) -> Option<mpsc::Sender<Ask>> {
+    fn current(&self) -> Option<mpsc::Sender<InviteAsk>> {
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -344,17 +360,32 @@ impl Drop for SessionGuard<'_> {
     }
 }
 
-/// A confirm callback that forwards each prompt into `tx` and waits for the answer.
-fn forwarding_confirm(tx: mpsc::Sender<Ask>) -> Confirm {
-    Arc::new(move |prompt| {
+/// A confirm callback that forwards each prompt into `tx` and waits for the answer. The joining
+/// device has no invite request to report to, so the report is dropped.
+fn forwarding_confirm(tx: mpsc::Sender<JoinAsk>) -> Confirm {
+    Arc::new(move |prompt, _report| {
         let tx = tx.clone();
         Box::pin(async move { ask(&tx, prompt).await })
     })
 }
 
-async fn ask(tx: &mpsc::Sender<Ask>, prompt: PairingPrompt) -> bool {
+async fn ask(tx: &mpsc::Sender<JoinAsk>, prompt: PairingPrompt) -> bool {
     let (answer, reply) = oneshot::channel();
     if tx.send((prompt, answer)).await.is_err() {
+        return false;
+    }
+    reply.await.unwrap_or(false)
+}
+
+/// Asks the inviting device's person and hands the exchange the channels that report what
+/// became of the pairing.
+async fn ask_invite(
+    tx: &mpsc::Sender<InviteAsk>,
+    prompt: PairingPrompt,
+    report: PairingReport,
+) -> bool {
+    let (answer, reply) = oneshot::channel();
+    if tx.send((prompt, answer, report)).await.is_err() {
         return false;
     }
     reply.await.unwrap_or(false)
@@ -421,11 +452,11 @@ impl Service {
         let approver = Arc::new(Approver::default());
         let approve_joiner: Confirm = {
             let approver = approver.clone();
-            Arc::new(move |prompt| {
+            Arc::new(move |prompt, report| {
                 let session = approver.current();
                 Box::pin(async move {
                     match session {
-                        Some(tx) => ask(&tx, prompt).await,
+                        Some(tx) => ask_invite(&tx, prompt, report).await,
                         None => false,
                     }
                 })
@@ -1025,7 +1056,7 @@ impl Service {
         drop(setup);
         prompter.ticket(&ticket.encode()?).await?;
         let wait = Duration::from_secs(TICKET_TTL_SECS);
-        let (prompt, answer) = tokio::select! {
+        let (prompt, answer, report) = tokio::select! {
             asked = tokio::time::timeout(wait, asks.recv()) => match asked {
                 Ok(Some(ask)) => ask,
                 Ok(None) => return Err(CoreError::Invalid(
@@ -1037,7 +1068,15 @@ impl Service {
             },
             () = prompter.closed() => return Err(CoreError::Invalid("invite cancelled".into())),
         };
-        let approved = prompter.confirm(&prompt).await;
+        let PairingReport { abandoned, outcome } = report;
+        // The exchange may give up on this question (the joiner declined, or stopped waiting)
+        // while the person is still deciding: stop asking as soon as it does.
+        let approved = tokio::select! {
+            approved = prompter.confirm(&prompt) => approved,
+            _ = abandoned => {
+                return Err(CoreError::Invalid("the other device stopped waiting".into()));
+            }
+        };
         if answer.send(approved).is_err() {
             return Err(CoreError::Invalid(
                 "the joining device stopped waiting; run `scrip invite` again".into(),
@@ -1046,7 +1085,29 @@ impl Service {
         if !approved {
             return Err(CoreError::Invalid("pairing declined on this device".into()));
         }
-        // The joiner still has to redeem the invite (which uses it up), so keep it until then.
+        prompter.waiting(&prompt.peer_name).await;
+        // Only an admitted joiner may end this request successfully: a decline after the code
+        // matched must not look like a join, and it withdraws the invitation (the guard below
+        // revokes it unless `approved` is set).
+        match tokio::time::timeout(INVITE_OUTCOME_TIMEOUT, outcome).await {
+            Ok(Ok(PairOutcome::Admitted)) => {}
+            Ok(Ok(PairOutcome::JoinerDeclined)) => {
+                return Err(CoreError::Invalid("the other device declined".into()));
+            }
+            Ok(Ok(PairOutcome::Failed(reason))) => {
+                return Err(CoreError::Invalid(reason));
+            }
+            Ok(Err(_)) => {
+                return Err(CoreError::Invalid(
+                    "the pairing ended before it finished".into(),
+                ));
+            }
+            Err(_) => {
+                return Err(CoreError::Invalid(
+                    "timed out waiting for the other device".into(),
+                ));
+            }
+        }
         guard.approved = true;
         Ok(Response::Approved {
             peer_id: prompt.peer_id,
@@ -1057,18 +1118,26 @@ impl Service {
     async fn join<P: Prompter>(&self, ticket: &str, prompter: &mut P) -> Result<Response> {
         let ticket = PairingTicket::decode(ticket.trim())?;
         let inviter_id = hex::encode(ticket.node_id);
-        let (tx, mut asks) = mpsc::channel::<Ask>(1);
+        let (tx, mut asks) = mpsc::channel::<JoinAsk>(1);
         let confirm = forwarding_confirm(tx);
         let joining = self.node.join(&ticket, &confirm);
         tokio::pin!(joining);
         let result = loop {
-            tokio::select! {
+            let (prompt, answer) = tokio::select! {
                 result = &mut joining => break result,
-                Some((prompt, answer)) = asks.recv() => {
-                    let approved = prompter.confirm(&prompt).await;
-                    let _ = answer.send(approved);
+                Some(ask) = asks.recv() => ask,
+            };
+            // The inviter may refuse (or the exchange may time out) while this person is still
+            // deciding. Poll the exchange alongside the question, so a refusal ends the question
+            // promptly instead of waiting for an answer that no longer matters.
+            let approved = tokio::select! {
+                approved = prompter.confirm(&prompt) => approved,
+                result = &mut joining => {
+                    let _ = answer.send(false);
+                    break result;
                 }
-            }
+            };
+            let _ = answer.send(approved);
         };
         let synced = match result {
             Ok(_) => true,

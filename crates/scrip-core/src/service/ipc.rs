@@ -72,6 +72,8 @@ pub enum ServerMessage {
         peer_name: String,
         code: String,
     },
+    /// This device's person approved; the other device has not answered yet.
+    Waiting { peer_name: String },
     /// A file's bytes follow this line: exactly `size` of them.
     File { item: Box<Item>, size: u64 },
     /// The request's outcome; the last message.
@@ -409,6 +411,15 @@ impl<R: tokio::io::AsyncBufRead + Unpin + Send> Prompter for SocketPrompter<'_, 
         Ok(())
     }
 
+    async fn waiting(&mut self, peer_name: &str) {
+        let msg = ServerMessage::Waiting {
+            peer_name: peer_name.to_owned(),
+        };
+        if let Ok(line) = encode_line(&msg) {
+            let _ = self.writer.write_all(&line).await;
+        }
+    }
+
     async fn confirm(&mut self, prompt: &PairingPrompt) -> bool {
         let msg = ServerMessage::Prompt {
             peer_id: prompt.peer_id.clone(),
@@ -459,6 +470,8 @@ pub trait ClientPrompts {
     fn ticket(&mut self, ticket: &str);
     /// `true` only if the person confirms the other device shows `code`.
     fn confirm(&mut self, peer_id: &str, peer_name: &str, code: &str) -> bool;
+    /// This device's person approved; the other device's answer is still pending.
+    fn waiting(&mut self, _peer_name: &str) {}
 }
 
 /// Where the client writes a file's bytes as they arrive.
@@ -714,8 +727,11 @@ fn read_replies(
                 code,
             } => {
                 let approve = prompts.confirm(&peer_id, &peer_name, &code);
-                writer.write_all(&encode_line(&Answer { approve })?)?;
+                // The daemon may have ended the question and sent its reply while the person was
+                // answering: a lost answer is not an error, and the reply is read next.
+                let _ = writer.write_all(&encode_line(&Answer { approve })?);
             }
+            ServerMessage::Waiting { peer_name } => prompts.waiting(&peer_name),
             ServerMessage::File { item, size } => {
                 let sink = sink
                     .take()
@@ -753,6 +769,9 @@ mod tests {
                 peer_id: "ab".into(),
                 peer_name: "phone".into(),
                 code: "123-456".into(),
+            },
+            ServerMessage::Waiting {
+                peer_name: "phone".into(),
             },
             ServerMessage::Reply {
                 ok: Some(Response::Done),

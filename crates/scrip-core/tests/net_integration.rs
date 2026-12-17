@@ -10,7 +10,11 @@ use scrip_core::net::{
     with_engine,
 };
 use scrip_core::{CoreError, Engine, Item, NewItem, Result, now_ms};
-use scrip_proto::frames::{SyncFrame, decode_frame, encode_frame, frame_len};
+use scrip_proto::SCRIP_PAIR_ALPN;
+use scrip_proto::frames::{
+    PairFrame, SyncFrame, decode_frame, decode_pair_frame, encode_frame, frame_len,
+};
+use scrip_proto::ticket::PairingTicket;
 
 struct Peer {
     node: MeshNode,
@@ -294,7 +298,7 @@ async fn peer_with(name: &str, approve: Confirm) -> Result<Peer> {
 fn recording(answer: bool) -> (Confirm, Arc<Mutex<Vec<PairingPrompt>>>) {
     let seen: Arc<Mutex<Vec<PairingPrompt>>> = Arc::default();
     let log = seen.clone();
-    let confirm: Confirm = Arc::new(move |p| {
+    let confirm: Confirm = Arc::new(move |p, _report| {
         if let Ok(mut v) = log.lock() {
             v.push(p);
         }
@@ -311,7 +315,7 @@ fn meeting(
 ) -> (Confirm, Arc<Mutex<Vec<PairingPrompt>>>) {
     let seen: Arc<Mutex<Vec<PairingPrompt>>> = Arc::default();
     let log = seen.clone();
-    let confirm: Confirm = Arc::new(move |p| {
+    let confirm: Confirm = Arc::new(move |p, _report| {
         if let Ok(mut v) = log.lock() {
             v.push(p);
         }
@@ -436,7 +440,9 @@ async fn a_joiner_that_declines_is_not_admitted() -> Result<()> {
     );
     assert_ne!(mesh_secret(&phone).await?, mesh_secret(&laptop).await?);
 
-    // Declining did not use the invite up: the intended device can still join with it.
+    // At the protocol level a decline does not use the invite up (the service running an
+    // invitation withdraws it instead, see the service tests), so the intended device can still
+    // join with it here.
     let intended = peer("phone2").await?;
     intended.node.join(&ticket, &approve_all()).await?;
     assert_eq!(
@@ -450,7 +456,7 @@ async fn a_joiner_that_declines_is_not_admitted() -> Result<()> {
 /// adopts no secret.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unanswered_inviter_adds_nobody() -> Result<()> {
-    let silent: Confirm = Arc::new(|_| Box::pin(std::future::pending()));
+    let silent: Confirm = Arc::new(|_, _| Box::pin(std::future::pending()));
     let laptop = peer_timed("laptop", silent, Duration::from_millis(150)).await?;
     let phone = peer("phone").await?;
     assert!(
@@ -474,7 +480,7 @@ async fn an_unanswered_joiner_adopts_nothing() -> Result<()> {
     let (inviter_says, inviter_saw) = recording(true);
     let laptop = peer_timed("laptop", inviter_says, Duration::from_secs(30)).await?;
     let phone = peer_timed("phone", approve_all(), Duration::from_millis(150)).await?;
-    let silent: Confirm = Arc::new(|_| Box::pin(std::future::pending()));
+    let silent: Confirm = Arc::new(|_, _| Box::pin(std::future::pending()));
     assert!(
         phone
             .node
@@ -608,7 +614,7 @@ async fn devices_of_different_meshes_never_sync() -> Result<()> {
 async fn only_one_approval_prompt_per_invite() -> Result<()> {
     let prompts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = prompts.clone();
-    let slow: Confirm = Arc::new(move |_| {
+    let slow: Confirm = Arc::new(move |_, _report| {
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async {
             // Long enough for the second joiner to reach the inviter while the prompt is open;
@@ -784,5 +790,247 @@ async fn paired_devices_sync_by_node_id() -> Result<()> {
         Some("and back")
     );
     assert!(phone.node.sync_device("not hex").await.is_err());
+    Ok(())
+}
+
+/// Writes one length-prefixed pairing frame (the same encoding `FrameWriter` uses).
+async fn send_pair_frame(send: &mut iroh::endpoint::SendStream, frame: &PairFrame) -> Result<()> {
+    let bytes = encode_frame(frame).map_err(io)?;
+    send.write_all(&bytes).await.map_err(io)
+}
+
+/// Reads one length-prefixed pairing frame.
+async fn read_pair_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<PairFrame> {
+    let mut header = [0u8; 4];
+    recv.read_exact(&mut header).await.map_err(io)?;
+    let mut body = vec![0u8; frame_len(header).map_err(io)?];
+    recv.read_exact(&mut body).await.map_err(io)?;
+    decode_pair_frame(&body).map_err(io)
+}
+
+/// A ticket that dials `endpoint` directly, with its own token.
+fn ticket_for(endpoint: &iroh::Endpoint) -> Result<PairingTicket> {
+    let mut ticket = PairingTicket::new(
+        *endpoint.id().as_bytes(),
+        u64::try_from(now_ms() / 1000).unwrap_or(0),
+        Vec::new(),
+        None,
+    )?;
+    ticket.direct_addrs = endpoint
+        .bound_sockets()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    Ok(ticket)
+}
+
+/// A fake inviter that releases the secret right after `Proceed`, without ever reading a
+/// decision. The joining device must refuse it: its own person has not approved.
+#[derive(Debug, Clone, Copy)]
+struct EarlySecret;
+
+impl iroh::protocol::ProtocolHandler for EarlySecret {
+    async fn accept(
+        &self,
+        connection: iroh::endpoint::Connection,
+    ) -> std::result::Result<(), iroh::protocol::AcceptError> {
+        let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+            return Ok(());
+        };
+        let _ = read_pair_frame(&mut recv).await;
+        let _ = send_pair_frame(&mut send, &PairFrame::Proceed).await;
+        let _ = send_pair_frame(
+            &mut send,
+            &PairFrame::Accept {
+                mesh_secret: [0x11; 32],
+                inviter_name: "laptop".into(),
+            },
+        )
+        .await;
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(1), connection.closed()).await;
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joiner_refuses_a_secret_sent_before_its_person_approves() -> Result<()> {
+    let fake = raw_endpoint().await?;
+    let router = iroh::protocol::Router::builder(fake.clone())
+        .accept(SCRIP_PAIR_ALPN, EarlySecret)
+        .spawn();
+    let ticket = ticket_for(&fake)?;
+    let phone = peer("phone").await?;
+    // Nobody answers the code question: an early `Accept` can only be a refusal.
+    let answering: Confirm = Arc::new(|_, _| Box::pin(std::future::pending()));
+    let refused = phone.node.join(&ticket, &answering).await;
+    assert!(refused.is_err(), "an early secret must not be adopted");
+    assert!(!with_engine(&phone.engine, |e| Ok(e.is_paired())).await?);
+    router.shutdown().await.map_err(io)?;
+    fake.close().await;
+    Ok(())
+}
+
+/// Sends the request and takes the `Proceed`, so the test can then misbehave.
+async fn start_raw_pairing(
+    inviter: &Peer,
+    ticket: &PairingTicket,
+    joiner: &iroh::Endpoint,
+) -> Result<(
+    iroh::endpoint::Connection,
+    iroh::endpoint::SendStream,
+    iroh::endpoint::RecvStream,
+)> {
+    let conn = joiner
+        .connect(inviter.node.addr(), SCRIP_PAIR_ALPN)
+        .await
+        .map_err(io)?;
+    let (mut send, mut recv) = conn.open_bi().await.map_err(io)?;
+    send_pair_frame(
+        &mut send,
+        &PairFrame::Request {
+            token: ticket.token,
+            device_name: "raw".into(),
+        },
+    )
+    .await?;
+    assert_eq!(read_pair_frame(&mut recv).await?, PairFrame::Proceed);
+    Ok((conn, send, recv))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inviter_treats_a_bad_decision_as_a_decline() -> Result<()> {
+    let (inviter_says, inviter_saw) = recording(true);
+    let laptop = peer_with("laptop", inviter_says).await?;
+    let ticket = laptop.node.invite().await?;
+
+    // A second Request instead of the decision.
+    let raw = raw_endpoint().await?;
+    let (conn, mut send, mut recv) = start_raw_pairing(&laptop, &ticket, &raw).await?;
+    send_pair_frame(
+        &mut send,
+        &PairFrame::Request {
+            token: ticket.token,
+            device_name: "raw".into(),
+        },
+    )
+    .await?;
+    let reply = read_pair_frame(&mut recv).await;
+    assert!(
+        matches!(reply, Ok(PairFrame::Reject { .. }) | Err(_)),
+        "a second request must not be answered with a secret: {reply:?}"
+    );
+    conn.close(0u32.into(), b"done");
+
+    // Garbage instead of the decision.
+    let raw = raw_endpoint().await?;
+    let (conn, mut send, mut recv) = start_raw_pairing(&laptop, &ticket, &raw).await?;
+    send.write_all(&[0, 0, 0, 1, 0xFF]).await.map_err(io)?;
+    let reply = read_pair_frame(&mut recv).await;
+    assert!(
+        matches!(reply, Ok(PairFrame::Reject { .. }) | Err(_)),
+        "garbage must not be answered with a secret: {reply:?}"
+    );
+    conn.close(0u32.into(), b"done");
+
+    assert_eq!(
+        with_engine(&laptop.engine, |e| Ok(e.devices().len())).await?,
+        1,
+        "nobody was admitted"
+    );
+    assert_eq!(
+        inviter_saw
+            .lock()
+            .map_err(|_| CoreError::Invalid("lock".into()))?
+            .len(),
+        2,
+        "each attempt asked the inviter's person and was then declined"
+    );
+    raw.close().await;
+    Ok(())
+}
+
+/// Admits `joiner` with `ticket` (its person approves; the raw endpoint just follows the wire).
+async fn admit_raw(inviter: &Peer, ticket: &PairingTicket, joiner: &iroh::Endpoint) -> Result<()> {
+    let (conn, mut send, mut recv) = start_raw_pairing(inviter, ticket, joiner).await?;
+    send_pair_frame(&mut send, &PairFrame::Decision { approve: true }).await?;
+    let accept = read_pair_frame(&mut recv).await?;
+    assert!(
+        matches!(accept, PairFrame::Accept { .. }),
+        "the first device is admitted: {accept:?}"
+    );
+    let _ = send.finish();
+    conn.close(0u32.into(), b"done");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_admitted_token_is_not_admitted_to_another_device() -> Result<()> {
+    let laptop = peer("laptop").await?;
+    let ticket = laptop.node.invite().await?;
+    let admitted = raw_endpoint().await?;
+    admit_raw(&laptop, &ticket, &admitted).await?;
+    assert_eq!(
+        with_engine(&laptop.engine, |e| Ok(e.devices().len())).await?,
+        2
+    );
+
+    // A different key presenting the same (already redeemed) token gets nothing.
+    let stranger = raw_endpoint().await?;
+    let refusal = async {
+        let conn = stranger
+            .connect(laptop.node.addr(), SCRIP_PAIR_ALPN)
+            .await
+            .map_err(io)?;
+        let (mut send, mut recv) = conn.open_bi().await.map_err(io)?;
+        send_pair_frame(
+            &mut send,
+            &PairFrame::Request {
+                token: ticket.token,
+                device_name: "stranger".into(),
+            },
+        )
+        .await?;
+        let reply = read_pair_frame(&mut recv).await;
+        conn.close(0u32.into(), b"done");
+        reply
+    }
+    .await;
+    assert!(
+        !matches!(refusal, Ok(PairFrame::Accept { .. })),
+        "a redeemed invite must not release the secret again: {refusal:?}"
+    );
+    assert_eq!(
+        with_engine(&laptop.engine, |e| Ok(e.devices().len())).await?,
+        2,
+        "the stranger was not recorded"
+    );
+    admitted.close().await;
+    stranger.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_replay_gets_no_secret() -> Result<()> {
+    let laptop = peer("laptop").await?;
+    let ticket = laptop.node.invite().await?;
+    let joiner = raw_endpoint().await?;
+    admit_raw(&laptop, &ticket, &joiner).await?;
+
+    // The same admitted device retries after a lost reply, and declines this time.
+    let (conn, mut send, mut recv) = start_raw_pairing(&laptop, &ticket, &joiner).await?;
+    send_pair_frame(&mut send, &PairFrame::Decision { approve: false }).await?;
+    let reply = read_pair_frame(&mut recv).await;
+    assert!(
+        !matches!(reply, Ok(PairFrame::Accept { .. })),
+        "a declined replay must not release the secret: {reply:?}"
+    );
+    assert!(matches!(reply, Ok(PairFrame::Reject { .. }) | Err(_)));
+    conn.close(0u32.into(), b"done");
+    assert_eq!(
+        with_engine(&laptop.engine, |e| Ok(e.devices().len())).await?,
+        2
+    );
+    joiner.close().await;
     Ok(())
 }
