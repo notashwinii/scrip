@@ -75,6 +75,7 @@ export function createMockApi(options: MockOptions = {}): MockApi {
   let pad = "";
   let spoolUrl: string | undefined;
   let autoCopyNewest = false;
+  let autoAddCopied = false;
   let paired = false;
   const devices: Device[] = [{ nodeId: "a1".repeat(32), name: "arch-laptop", thisDevice: true }];
   /** The running pairing session (as the app's native side tracks it). */
@@ -275,10 +276,14 @@ export function createMockApi(options: MockOptions = {}): MockApi {
         }
         spoolUrl = url ?? undefined;
       }),
-    mobileSettings: () => call("mobileSettings", () => ({ autoCopyNewest })),
+    mobileSettings: () => call("mobileSettings", () => ({ autoCopyNewest, autoAddCopied })),
     setAutoCopyNewest: (on) =>
       call("setAutoCopyNewest", () => {
         autoCopyNewest = on;
+      }),
+    setAutoAddCopied: (on) =>
+      call("setAutoAddCopied", () => {
+        autoAddCopied = on;
       }),
     saveFile: (id) =>
       call("saveFile", () => {

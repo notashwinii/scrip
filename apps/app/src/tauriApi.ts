@@ -146,6 +146,7 @@ export function createTauriApi(options: { readonly embedded?: boolean } = {}): S
     setSpool: (url) => call<void>("set_spool", { url }),
     mobileSettings: () => call<MobileSettings>("mobile_settings"),
     setAutoCopyNewest: (on) => call<void>("set_auto_copy_newest", { on }),
+    setAutoAddCopied: (on) => call<void>("set_auto_add_copied", { on }),
     saveFile: (id) => call<string | null>("save_file", { id }),
     copyText: (text) => call<void>("copy_text", { text }),
     openLink: (url) => call<void>("open_link", { url }),

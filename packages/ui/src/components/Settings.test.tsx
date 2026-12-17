@@ -13,6 +13,9 @@ const status: Status = {
   items: 3,
 };
 
+const copyLabel = "Copy the newest clip when I open Scrip";
+const addLabel = "Add what I copied when I open Scrip";
+
 function renderSettings(api: ScripApi) {
   render(
     <SettingsDialog
@@ -27,13 +30,26 @@ function renderSettings(api: ScripApi) {
 }
 
 describe("SettingsDialog", () => {
-  it("shows copy-on-open only on a phone", async () => {
+  it("shows the clipboard settings only on a phone", async () => {
     renderSettings({ ...createMockApi(), embedded: false });
-    expect(screen.queryByLabelText("Copy the newest clip when I open Scrip")).toBeNull();
+    expect(screen.queryByLabelText(copyLabel)).toBeNull();
+    expect(screen.queryByLabelText(addLabel)).toBeNull();
 
     renderSettings({ ...createMockApi(), embedded: true });
+    expect(await screen.findByLabelText(copyLabel)).toBeInTheDocument();
+    expect(await screen.findByLabelText(addLabel)).toBeInTheDocument();
+  });
+
+  it("says what the phone's clipboard limits are", async () => {
+    renderSettings({ ...createMockApi(), embedded: true });
+    await screen.findByLabelText(addLabel);
     expect(
-      await screen.findByLabelText("Copy the newest clip when I open Scrip"),
+      screen.getByText(
+        "Phones only let apps read the clipboard while they are open. On iPhone, allow pasting in Settings › Scrip to skip the prompt.",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Text only: images on the clipboard are not read."),
     ).toBeInTheDocument();
   });
 
@@ -42,7 +58,7 @@ describe("SettingsDialog", () => {
     const setAutoCopyNewest = vi.fn(async (_on: boolean) => {});
     renderSettings({ ...createMockApi(), embedded: true, setAutoCopyNewest });
 
-    const box = await screen.findByLabelText("Copy the newest clip when I open Scrip");
+    const box = await screen.findByLabelText(copyLabel);
     await waitFor(() => expect(box).not.toBeDisabled());
     expect(box).not.toBeChecked();
 
@@ -51,15 +67,36 @@ describe("SettingsDialog", () => {
     expect(box).toBeChecked();
   });
 
+  it("turns adding what was copied on and off on this device", async () => {
+    const user = userEvent.setup();
+    const setAutoAddCopied = vi.fn(async (_on: boolean) => {});
+    renderSettings({ ...createMockApi(), embedded: true, setAutoAddCopied });
+
+    const box = await screen.findByLabelText(addLabel);
+    await waitFor(() => expect(box).not.toBeDisabled());
+    expect(box).not.toBeChecked();
+
+    await user.click(box);
+    await waitFor(() => expect(setAutoAddCopied).toHaveBeenCalledWith(true));
+    expect(box).toBeChecked();
+
+    await user.click(box);
+    await waitFor(() => expect(setAutoAddCopied).toHaveBeenCalledWith(false));
+    expect(box).not.toBeChecked();
+  });
+
   it("starts checked when the device already has it on", async () => {
     renderSettings({
       ...createMockApi(),
       embedded: true,
-      mobileSettings: async () => ({ autoCopyNewest: true }),
+      mobileSettings: async () => ({ autoCopyNewest: true, autoAddCopied: true }),
     });
-    const box = await screen.findByLabelText("Copy the newest clip when I open Scrip");
-    await waitFor(() => expect(box).not.toBeDisabled());
-    expect(box).toBeChecked();
+    const copy = await screen.findByLabelText(copyLabel);
+    const add = await screen.findByLabelText(addLabel);
+    await waitFor(() => expect(copy).not.toBeDisabled());
+    await waitFor(() => expect(add).not.toBeDisabled());
+    expect(copy).toBeChecked();
+    expect(add).toBeChecked();
   });
 
   it("reports a failure without lying about the saved value", async () => {
@@ -69,7 +106,22 @@ describe("SettingsDialog", () => {
     });
     renderSettings({ ...createMockApi(), embedded: true, setAutoCopyNewest });
 
-    const box = await screen.findByLabelText("Copy the newest clip when I open Scrip");
+    const box = await screen.findByLabelText(copyLabel);
+    await waitFor(() => expect(box).not.toBeDisabled());
+    await user.click(box);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("cannot write settings");
+    expect(box).not.toBeChecked();
+  });
+
+  it("reports a failure to save the add-on-open setting", async () => {
+    const user = userEvent.setup();
+    const setAutoAddCopied = vi.fn(async (_on: boolean) => {
+      throw new Error("cannot write settings");
+    });
+    renderSettings({ ...createMockApi(), embedded: true, setAutoAddCopied });
+
+    const box = await screen.findByLabelText(addLabel);
     await waitFor(() => expect(box).not.toBeDisabled());
     await user.click(box);
 

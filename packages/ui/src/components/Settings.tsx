@@ -28,12 +28,14 @@ export function SettingsDialog({
   const [devices, setDevices] = useState<Device[] | null>(null);
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [autoCopy, setAutoCopy] = useState<boolean | null>(null);
+  const [autoAdd, setAutoAdd] = useState<boolean | null>(null);
   const [settingsBusy, setSettingsBusy] = useState(false);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const mobile =
     api.embedded === true &&
     typeof api.mobileSettings === "function" &&
-    typeof api.setAutoCopyNewest === "function";
+    typeof api.setAutoCopyNewest === "function" &&
+    typeof api.setAutoAddCopied === "function";
 
   useEffect(() => {
     let live = true;
@@ -52,7 +54,12 @@ export function SettingsDialog({
     }
     let live = true;
     api.mobileSettings?.().then(
-      (settings) => live && setAutoCopy(settings.autoCopyNewest),
+      (settings) => {
+        if (live) {
+          setAutoCopy(settings.autoCopyNewest);
+          setAutoAdd(settings.autoAddCopied);
+        }
+      },
       (e: unknown) => live && setSettingsError(toApiError(e).message),
     );
     return () => {
@@ -69,6 +76,22 @@ export function SettingsDialog({
     try {
       await api.setAutoCopyNewest(on);
       setAutoCopy(on);
+    } catch (e) {
+      setSettingsError(toApiError(e).message);
+    } finally {
+      setSettingsBusy(false);
+    }
+  }
+
+  async function setAddOnOpen(on: boolean) {
+    if (api.setAutoAddCopied === undefined) {
+      return;
+    }
+    setSettingsBusy(true);
+    setSettingsError(null);
+    try {
+      await api.setAutoAddCopied(on);
+      setAutoAdd(on);
     } catch (e) {
       setSettingsError(toApiError(e).message);
     } finally {
@@ -167,6 +190,27 @@ export function SettingsDialog({
           </label>
           <p className="mt-1.5 text-[12px] text-muted">
             Text and links from your other devices. Files are never copied.
+          </p>
+          <label
+            htmlFor={`${id}-auto-add`}
+            className="mt-2 flex items-center justify-between gap-3 rounded-xl bg-surface-subtle px-3.5 py-2.5 text-[13px] text-ink"
+          >
+            <span>Add what I copied when I open Scrip</span>
+            <input
+              id={`${id}-auto-add`}
+              type="checkbox"
+              className="size-4 shrink-0 accent-[var(--accent)]"
+              checked={autoAdd === true}
+              disabled={autoAdd === null || settingsBusy}
+              onChange={(e) => void setAddOnOpen(e.target.checked)}
+            />
+          </label>
+          <p className="mt-1.5 text-[12px] text-muted">
+            Phones only let apps read the clipboard while they are open. On iPhone, allow pasting in
+            Settings › Scrip to skip the prompt.
+          </p>
+          <p className="mt-1.5 text-[12px] text-muted">
+            Text only: images on the clipboard are not read.
           </p>
           {settingsError !== null && (
             <p role="alert" className="mt-1.5 text-[13px] text-ink">

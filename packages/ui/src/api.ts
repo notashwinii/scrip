@@ -78,6 +78,8 @@ export interface SyncReport {
 export interface MobileSettings {
   /** Copy the newest text or link from another device when the app opens. */
   readonly autoCopyNewest: boolean;
+  /** Add text found on the clipboard as a clip when the app opens (text only). */
+  readonly autoAddCopied: boolean;
 }
 
 export interface PairingCode {
@@ -131,6 +133,8 @@ export interface ScripApi {
   mobileSettings?(): Promise<MobileSettings>;
   /** Turns copy-on-open on or off on this device alone. */
   setAutoCopyNewest?(on: boolean): Promise<void>;
+  /** Turns add-what-I-copied-on-open on or off on this device alone. */
+  setAutoAddCopied?(on: boolean): Promise<void>;
   /** Asks where to save a file item and saves it; `null` if the person cancelled. */
   saveFile?(id: string): Promise<string | null>;
   copyText(text: string): Promise<void>;

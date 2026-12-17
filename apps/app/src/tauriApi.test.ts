@@ -80,6 +80,8 @@ describe("createTauriApi", () => {
     expect(invoke).toHaveBeenLastCalledWith("mobile_settings", undefined);
     await api.setAutoCopyNewest?.(true);
     expect(invoke).toHaveBeenLastCalledWith("set_auto_copy_newest", { on: true });
+    await api.setAutoAddCopied?.(true);
+    expect(invoke).toHaveBeenLastCalledWith("set_auto_add_copied", { on: true });
     await api.saveFile?.("abcd");
     expect(invoke).toHaveBeenLastCalledWith("save_file", { id: "abcd" });
     await api.answerPairing("s1", false);
