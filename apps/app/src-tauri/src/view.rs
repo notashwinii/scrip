@@ -255,14 +255,18 @@ pub enum PairingEvent {
     /// The invite to show (text and QR) until a device uses it.
     Ticket { ticket: String },
     /// Compare this code with the other device's. With `native`, the person answers in a
-    /// system dialog the app shows (the window only displays the code); otherwise the window
-    /// answers with `answer_pairing`.
+    /// system dialog the app shows and `code` is empty (the dialog shows it); otherwise the
+    /// window answers with `answer_pairing`.
     Confirm {
         peer_id: String,
         peer_name: String,
         code: String,
         native: bool,
     },
+    /// The person approved here; this device is waiting for the other device's answer.
+    Waiting { peer_name: String },
+    /// The question ended before it was answered: stop showing it, and ignore a late answer.
+    Cancelled,
 }
 
 #[cfg(test)]
@@ -392,6 +396,17 @@ mod tests {
         assert_eq!(
             started,
             serde_json::json!({"type": "started", "session": "s1"})
+        );
+        let waiting = serde_json::to_value(PairingEvent::Waiting {
+            peer_name: "phone".into(),
+        })?;
+        assert_eq!(
+            waiting,
+            serde_json::json!({"type": "waiting", "peerName": "phone"})
+        );
+        assert_eq!(
+            serde_json::to_value(PairingEvent::Cancelled)?,
+            serde_json::json!({"type": "cancelled"})
         );
         Ok(())
     }

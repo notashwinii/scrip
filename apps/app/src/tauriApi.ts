@@ -17,7 +17,9 @@ import { Format, scan } from "@tauri-apps/plugin-barcode-scanner";
 export type PairingEvent =
   | { readonly type: "started"; readonly session: string }
   | { readonly type: "ticket"; readonly ticket: string }
-  | ({ readonly type: "confirm"; readonly native: boolean } & PairingCode);
+  | ({ readonly type: "confirm"; readonly native: boolean } & PairingCode)
+  | { readonly type: "waiting"; readonly peerName: string }
+  | { readonly type: "cancelled" };
 
 /**
  * Hands one native pairing event to the window's handlers. Nothing is passed on until the
@@ -38,14 +40,22 @@ export function dispatchPairing(
   }
   if (event.type === "ticket") {
     handlers.onTicket?.(event.ticket);
-  } else {
-    handlers.onConfirm({
-      peerId: event.peerId,
-      peerName: event.peerName,
-      code: event.code,
-      native: event.native,
-    });
+    return;
   }
+  if (event.type === "waiting") {
+    handlers.onWaiting?.(event.peerName);
+    return;
+  }
+  if (event.type === "cancelled") {
+    handlers.onCancelled?.();
+    return;
+  }
+  handlers.onConfirm({
+    peerId: event.peerId,
+    peerName: event.peerName,
+    code: event.code,
+    native: event.native,
+  });
 }
 
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {

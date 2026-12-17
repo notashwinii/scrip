@@ -277,8 +277,15 @@ describe("createTauriApi", () => {
     );
     const onTicket = vi.fn();
     const onConfirm = vi.fn();
+    const onWaiting = vi.fn();
+    const onCancelled = vi.fn();
     const api = createTauriApi();
-    const result = api.join("scrip://pair/x", "s1", { onTicket, onConfirm });
+    const result = api.join("scrip://pair/x", "s1", {
+      onTicket,
+      onConfirm,
+      onWaiting,
+      onCancelled,
+    });
     expect(invoke).toHaveBeenCalledWith("join", {
       ticket: "scrip://pair/x",
       session: "s1",
@@ -303,6 +310,10 @@ describe("createTauriApi", () => {
       code: "123-456",
       native: true,
     });
+    FakeChannel.last?.onmessage({ type: "waiting", peerName: "phone" });
+    FakeChannel.last?.onmessage({ type: "cancelled" });
+    expect(onWaiting).toHaveBeenCalledWith("phone");
+    expect(onCancelled).toHaveBeenCalledTimes(1);
     finish({ synced: true });
     await expect(result).resolves.toEqual({ synced: true });
   });

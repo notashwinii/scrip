@@ -5,6 +5,9 @@
 //! desktop and on phones), so a compromised web view cannot approve a stranger by itself; the
 //! window then only tells the person to compare the dialog with the other device, and does not
 //! repeat the code. Without one (tests), the window answers through [`PairingSession::answer`].
+//! After an approval the session sends [`PairingEvent::Waiting`] while the other device decides,
+//! and [`PairingEvent::Cancelled`] if the question is dropped before it is answered, so the
+//! window never keeps showing a code nobody waits for (a system dialog's late answer is ignored).
 //!
 //! Each session has an id chosen by the window before it starts the request; answers and
 //! cancellations name it, so a late click can never reach a newer session. Only one session
@@ -140,6 +143,7 @@ impl PairingSession {
         if self.is_cancelled() {
             return false;
         }
+        let native = self.native.is_some();
         let asking: ConfirmFuture = match &self.native {
             Some(native) => native(self.role, peer_name, code),
             None => {
@@ -151,15 +155,53 @@ impl PairingSession {
         self.sink.send(PairingEvent::Confirm {
             peer_id: peer_id.to_owned(),
             peer_name: peer_name.to_owned(),
-            code: code.to_owned(),
-            native: self.native.is_some(),
+            // The system dialog shows the code itself; repeating it in the window would put it
+            // on screen twice.
+            code: if native {
+                String::new()
+            } else {
+                code.to_owned()
+            },
+            native,
         });
+        let mut question = PendingQuestion {
+            session: self,
+            answered: false,
+        };
         let approved = tokio::select! {
             answered = tokio::time::timeout(self.wait, asking) => matches!(answered, Ok(true)),
             () = self.cancelled.cancelled() => false,
         };
+        question.answered = true;
         self.answer.lock().unwrap_or_else(|e| e.into_inner()).take();
         approved && !self.is_cancelled()
+    }
+
+    /// The person approved here; the other device has not answered yet.
+    pub fn waiting(&self, peer_name: &str) {
+        self.sink.send(PairingEvent::Waiting {
+            peer_name: peer_name.to_owned(),
+        });
+    }
+}
+
+/// Clears a question and tells the window when the exchange stops waiting for it, so a system
+/// dialog the person has not answered cannot feed an answer into a pairing that is already over.
+struct PendingQuestion<'a> {
+    session: &'a PairingSession,
+    answered: bool,
+}
+
+impl Drop for PendingQuestion<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.session
+                .answer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            self.session.sink.send(PairingEvent::Cancelled);
+        }
     }
 }
 
@@ -176,6 +218,10 @@ impl Prompter for SessionPrompter {
         self.0
             .confirm(&prompt.peer_id, &prompt.peer_name, &prompt.code)
             .await
+    }
+
+    async fn waiting(&mut self, peer_name: &str) {
+        self.0.waiting(peer_name);
     }
 
     async fn closed(&mut self) {
@@ -200,6 +246,10 @@ impl scrip_core::service::ipc::ClientPrompts for BlockingPrompts {
     fn confirm(&mut self, peer_id: &str, peer_name: &str, code: &str) -> bool {
         self.runtime
             .block_on(self.session.confirm(peer_id, peer_name, code))
+    }
+
+    fn waiting(&mut self, peer_name: &str) {
+        self.session.waiting(peer_name);
     }
 }
 
@@ -309,13 +359,22 @@ mod tests {
             async move { session.confirm("ab", "phone", "123-456").await }
         });
         until_asked(&seen).await;
-        // The window cannot answer for the person.
+        // The window cannot answer for the person, and it does not receive the code the system
+        // dialog already shows.
         assert!(!session.answer(true));
-        assert!(
-            seen.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|e| matches!(e, PairingEvent::Confirm { native: true, .. }))
+        assert_eq!(
+            seen.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            vec![
+                PairingEvent::Started {
+                    session: "s-4".into()
+                },
+                PairingEvent::Confirm {
+                    peer_id: "ab".into(),
+                    peer_name: "phone".into(),
+                    code: String::new(),
+                    native: true,
+                }
+            ]
         );
         assert!(tx.send(true).is_ok());
         assert!(matches!(asking.await, Ok(true)));
@@ -323,6 +382,28 @@ mod tests {
             asked.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             vec![(Role::Joiner, "phone".to_owned(), "123-456".to_owned())]
         );
+    }
+
+    #[tokio::test]
+    async fn a_question_dropped_by_the_exchange_is_cancelled_and_ignores_late_answers() {
+        let (sink, seen) = recorder();
+        let session = PairingSession::new("s-6", Role::Inviter, sink, None);
+        let asking = tokio::spawn({
+            let session = session.clone();
+            async move { session.confirm("ab", "phone", "123-456").await }
+        });
+        until_asked(&seen).await;
+        // The pairing ended first: dropping the question (as the service does now) tells the
+        // window, and a late click on a system dialog finds nothing to answer.
+        asking.abort();
+        assert!(matches!(asking.await, Err(e) if e.is_cancelled()));
+        assert!(
+            seen.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .any(|e| matches!(e, PairingEvent::Cancelled))
+        );
+        assert!(!session.answer(true));
     }
 
     #[tokio::test]

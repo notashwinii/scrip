@@ -437,7 +437,9 @@ async fn the_sync_loop_carries_shares_to_a_paired_device() -> TestResult {
             PairingEvent::Confirm { .. } => {
                 approver.answer_pairing("laptop-invite", true);
             }
-            PairingEvent::Started { .. } => {}
+            PairingEvent::Started { .. }
+            | PairingEvent::Waiting { .. }
+            | PairingEvent::Cancelled => {}
         });
         async move { app.invite("laptop-invite", sink).await }
     });
