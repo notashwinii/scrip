@@ -20,5 +20,10 @@ pub use keys::{EnvelopeKey, MailboxCredentials, MailboxId, MeshSecret, SpoolKeys
 /// Persistent bi-directional QUIC ALPN for Loro VersionVector sync and live deltas.
 pub const SCRIP_SYNC_ALPN: &[u8] = b"/scrip/sync/1";
 
-/// One-time QR pairing handshake ALPN.
-pub const SCRIP_PAIR_ALPN: &[u8] = b"/scrip/pair/1";
+/// One-time QR pairing handshake ALPN. Bumped to 2 when both devices started showing the
+/// six-digit code at the same time (see [`frames::PairFrame`]).
+pub const SCRIP_PAIR_ALPN: &[u8] = b"/scrip/pair/2";
+
+/// The first pairing ALPN. Still dialled, never served: a peer that answers here is an older
+/// build, and the new side says so instead of waiting for a handshake that cannot happen.
+pub const SCRIP_PAIR_ALPN_V1: &[u8] = b"/scrip/pair/1";

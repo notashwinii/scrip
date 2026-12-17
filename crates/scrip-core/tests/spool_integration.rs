@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use scrip_core::blobs::BlobStore;
-use scrip_core::net::{MeshNode, NetConfig, SharedEngine, approve_all, with_engine};
+use scrip_core::net::{
+    APPROVAL_TIMEOUT, MeshNode, NetConfig, SharedEngine, approve_all, with_engine,
+};
 use scrip_core::spool::{PutOutcome, Spool, SpoolUrl};
 use scrip_core::{CoreError, Engine, Item, ItemStatus, NewItem, Result, now_ms};
 use scrip_proto::envelope::seal;
@@ -150,6 +152,7 @@ async fn start(dir: &Path, name: &str) -> Result<Peer> {
         offline: true,
         approve_joiner: approve_all(),
         pair_retry_backoff: Duration::from_millis(1),
+        approval_timeout: APPROVAL_TIMEOUT,
         imported: None,
         bind: "127.0.0.1:0".parse().map_err(err)?,
     };

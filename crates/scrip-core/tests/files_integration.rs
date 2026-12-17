@@ -8,7 +8,9 @@ use bytes::Bytes;
 use iroh_blobs::protocol::GetRequest;
 use scrip_core::blobs::{BlobStore, parse_hash};
 use scrip_core::net::blobs::MAX_AUTO_FAILURES;
-use scrip_core::net::{MeshNode, NetConfig, SharedEngine, approve_all, with_engine};
+use scrip_core::net::{
+    APPROVAL_TIMEOUT, MeshNode, NetConfig, SharedEngine, approve_all, with_engine,
+};
 use scrip_core::service::{Request, Response, Service, ServiceConfig};
 use scrip_core::{BlobRef, CoreError, Engine, Item, ItemKind, NewItem, Result, now_ms};
 
@@ -36,6 +38,7 @@ async fn peer_with_gc(name: &str, gc_interval: Duration) -> Result<Peer> {
         offline: true,
         approve_joiner: approve_all(),
         pair_retry_backoff: Duration::from_millis(1),
+        approval_timeout: APPROVAL_TIMEOUT,
         imported: None,
         bind: "127.0.0.1:0".parse().map_err(io)?,
     };
@@ -724,6 +727,7 @@ async fn a_restarted_node_serves_from_the_start() -> Result<()> {
             offline: true,
             approve_joiner: approve_all(),
             pair_retry_backoff: Duration::from_millis(1),
+            approval_timeout: APPROVAL_TIMEOUT,
             imported: None,
             bind: "127.0.0.1:0".parse().map_err(io)?,
         },

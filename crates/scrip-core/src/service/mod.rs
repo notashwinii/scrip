@@ -43,7 +43,8 @@ use crate::files::OutputFile;
 use crate::guest::GuestRoomView;
 use crate::model::{BlobRef, Item, ItemKind, NewItem};
 use crate::net::{
-    Confirm, MeshNode, NetConfig, PAIR_RETRY_BACKOFF, PairingPrompt, SharedEngine, with_engine,
+    APPROVAL_TIMEOUT, Confirm, MeshNode, NetConfig, PAIR_RETRY_BACKOFF, PairingPrompt,
+    SharedEngine, with_engine,
 };
 use crate::spool::Spool;
 use scrip_proto::ticket::{PairingTicket, TICKET_TTL_SECS};
@@ -440,6 +441,7 @@ impl Service {
                 bind: config.bind,
                 approve_joiner,
                 pair_retry_backoff: PAIR_RETRY_BACKOFF,
+                approval_timeout: APPROVAL_TIMEOUT,
                 imported: Some(imports.clone()),
             },
         )

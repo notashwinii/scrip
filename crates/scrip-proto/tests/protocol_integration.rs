@@ -5,7 +5,8 @@ use scrip_proto::frames::{PairFrame, decode_pair_frame, encode_frame, frame_len}
 use scrip_proto::spool_auth::{RequestScope, SpoolAuth, SpoolMethod, sign_request, verify_request};
 use scrip_proto::ticket::PairingTicket;
 use scrip_proto::{
-    MailboxId, MeshSecret, ProtoError, Result, SCRIP_PAIR_ALPN, SCRIP_SYNC_ALPN, pow,
+    MailboxId, MeshSecret, ProtoError, Result, SCRIP_PAIR_ALPN, SCRIP_PAIR_ALPN_V1,
+    SCRIP_SYNC_ALPN, pow,
 };
 
 const NOW: u64 = 1_800_000_000;
@@ -24,7 +25,10 @@ fn scope(method: SpoolMethod, subject: [u8; 32]) -> RequestScope<'static> {
 fn protocol_alpns_are_versioned_and_distinct() {
     assert_ne!(SCRIP_SYNC_ALPN, SCRIP_PAIR_ALPN);
     assert!(SCRIP_SYNC_ALPN.starts_with(b"/scrip/"));
-    assert!(SCRIP_PAIR_ALPN.starts_with(b"/scrip/"));
+    assert_eq!(SCRIP_PAIR_ALPN, b"/scrip/pair/2");
+    // The first pairing protocol is only ever dialled to recognise an outdated peer.
+    assert_eq!(SCRIP_PAIR_ALPN_V1, b"/scrip/pair/1");
+    assert_ne!(SCRIP_PAIR_ALPN, SCRIP_PAIR_ALPN_V1);
 }
 
 /// Device A pairs device B, then drops an item to the spool while B is asleep; the spool
@@ -50,6 +54,14 @@ fn pair_then_async_spool_handoff() -> Result<()> {
         return Err(ProtoError::Decode("expected request".into()));
     };
     assert!(ticket.token_matches(&token));
+    // The inviter accepted the token and asks its person; the joiner asks its own and answers.
+    let proceed = encode_frame(&PairFrame::Proceed)?;
+    assert_eq!(decode_pair_frame(&proceed[4..])?, PairFrame::Proceed);
+    let decision = encode_frame(&PairFrame::Decision { approve: true })?;
+    assert_eq!(
+        decode_pair_frame(&decision[4..])?,
+        PairFrame::Decision { approve: true }
+    );
     let accept = encode_frame(&PairFrame::Accept {
         mesh_secret: *mesh_a.as_bytes(),
         inviter_name: "laptop".into(),

@@ -6,7 +6,8 @@ use std::time::Duration;
 use scrip_core::blobs::BlobStore;
 
 use scrip_core::net::{
-    Confirm, MeshNode, NetConfig, PairingPrompt, SharedEngine, approve_all, with_engine,
+    APPROVAL_TIMEOUT, Confirm, MeshNode, NetConfig, PairingPrompt, SharedEngine, approve_all,
+    with_engine,
 };
 use scrip_core::{CoreError, Engine, Item, NewItem, Result, now_ms};
 use scrip_proto::frames::{SyncFrame, decode_frame, encode_frame, frame_len};
@@ -18,13 +19,19 @@ struct Peer {
 }
 
 async fn peer(name: &str) -> Result<Peer> {
+    peer_with(name, approve_all()).await
+}
+
+/// A device whose person has `approval_timeout` to answer every pairing question.
+async fn peer_timed(name: &str, approve: Confirm, approval_timeout: Duration) -> Result<Peer> {
     let dir = tempfile::tempdir()?;
     let engine: SharedEngine = Arc::new(Mutex::new(Engine::open(dir.path(), name)?));
     let config = NetConfig {
         device_name: name.to_owned(),
         offline: true,
-        approve_joiner: approve_all(),
+        approve_joiner: approve,
         pair_retry_backoff: Duration::from_millis(1),
+        approval_timeout,
         imported: None,
         bind: "127.0.0.1:0"
             .parse()
@@ -280,25 +287,7 @@ async fn honest_sync_reports_matching_state() -> Result<()> {
 }
 
 async fn peer_with(name: &str, approve: Confirm) -> Result<Peer> {
-    let dir = tempfile::tempdir()?;
-    let engine: SharedEngine = Arc::new(Mutex::new(Engine::open(dir.path(), name)?));
-    let config = NetConfig {
-        device_name: name.to_owned(),
-        offline: true,
-        approve_joiner: approve,
-        pair_retry_backoff: Duration::from_millis(1),
-        imported: None,
-        bind: "127.0.0.1:0"
-            .parse()
-            .map_err(|e| CoreError::Invalid(format!("{e}")))?,
-    };
-    let blobs = BlobStore::open_with(&dir.path().join("blobs"), Duration::from_millis(200)).await?;
-    let node = MeshNode::spawn(engine.clone(), blobs, config).await?;
-    Ok(Peer {
-        node,
-        engine,
-        _dir: dir,
-    })
+    peer_timed(name, approve, APPROVAL_TIMEOUT).await
 }
 
 /// Records every prompt shown and answers with `answer`.
@@ -310,6 +299,29 @@ fn recording(answer: bool) -> (Confirm, Arc<Mutex<Vec<PairingPrompt>>>) {
             v.push(p);
         }
         Box::pin(async move { answer })
+    });
+    (confirm, seen)
+}
+
+/// Records every prompt shown, but answers only once both devices have asked (a `Barrier` of
+/// two): a prompt that never appears makes the other side time out and fail the test.
+fn meeting(
+    answer: bool,
+    gate: Arc<tokio::sync::Barrier>,
+) -> (Confirm, Arc<Mutex<Vec<PairingPrompt>>>) {
+    let seen: Arc<Mutex<Vec<PairingPrompt>>> = Arc::default();
+    let log = seen.clone();
+    let confirm: Confirm = Arc::new(move |p| {
+        if let Ok(mut v) = log.lock() {
+            v.push(p);
+        }
+        let gate = gate.clone();
+        Box::pin(async move {
+            let both_asked = tokio::time::timeout(Duration::from_secs(5), gate.wait())
+                .await
+                .is_ok();
+            both_asked && answer
+        })
     });
     (confirm, seen)
 }
@@ -369,31 +381,170 @@ async fn a_leaked_invite_is_stopped_by_inviter_approval() -> Result<()> {
     Ok(())
 }
 
-/// A joiner that declines never even contacts the inviter.
+/// Both devices show the code at the same time: each person is asked only once the other device's
+/// question is open too (the answers meet at a barrier).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_joiner_that_declines_sends_nothing() -> Result<()> {
+async fn both_devices_show_the_code_before_either_person_answers() -> Result<()> {
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let (inviter_says, inviter_saw) = meeting(true, gate.clone());
+    let laptop = peer_with("laptop", inviter_says).await?;
+    let phone = peer("phone").await?;
+    let (phone_says, phone_saw) = meeting(true, gate);
+    phone
+        .node
+        .join(&laptop.node.invite().await?, &phone_says)
+        .await?;
+    let asked_inviter = inviter_saw
+        .lock()
+        .map_err(|_| CoreError::Invalid("lock".into()))?
+        .clone();
+    let asked_joiner = phone_saw
+        .lock()
+        .map_err(|_| CoreError::Invalid("lock".into()))?
+        .clone();
+    assert_eq!(
+        asked_inviter.len(),
+        1,
+        "the inviting device asked its person"
+    );
+    assert_eq!(asked_joiner.len(), 1, "the joining device asked its person");
+    assert_eq!(asked_inviter[0].code, asked_joiner[0].code);
+    Ok(())
+}
+
+/// The inviter's person approves, but the joiner's person declines. The inviter must not record
+/// the joiner, and the invite must stay usable for the right device.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joiner_that_declines_is_not_admitted() -> Result<()> {
     let (inviter_says, inviter_saw) = recording(true);
     let laptop = peer_with("laptop", inviter_says).await?;
     let phone = peer("phone").await?;
     let (declines, _) = recording(false);
-    assert!(
-        phone
-            .node
-            .join(&laptop.node.invite().await?, &declines)
-            .await
-            .is_err()
-    );
-    assert!(
+    let ticket = laptop.node.invite().await?;
+    assert!(phone.node.join(&ticket, &declines).await.is_err());
+    // The inviter showed the code (both devices asked at the same time) but recorded nobody.
+    assert_eq!(
         inviter_saw
             .lock()
             .map_err(|_| CoreError::Invalid("lock".into()))?
-            .is_empty()
+            .len(),
+        1
     );
     assert_eq!(
         with_engine(&laptop.engine, |e| Ok(e.devices().len())).await?,
         1
     );
+    assert_ne!(mesh_secret(&phone).await?, mesh_secret(&laptop).await?);
+
+    // Declining did not use the invite up: the intended device can still join with it.
+    let intended = peer("phone2").await?;
+    intended.node.join(&ticket, &approve_all()).await?;
+    assert_eq!(
+        with_engine(&laptop.engine, |e| Ok(e.devices().len())).await?,
+        2
+    );
     Ok(())
+}
+
+/// The inviter's person never answers: the joiner approves, but nobody is admitted and the joiner
+/// adopts no secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_inviter_adds_nobody() -> Result<()> {
+    let silent: Confirm = Arc::new(|_| Box::pin(std::future::pending()));
+    let laptop = peer_timed("laptop", silent, Duration::from_millis(150)).await?;
+    let phone = peer("phone").await?;
+    assert!(
+        phone
+            .node
+            .join(&laptop.node.invite().await?, &approve_all())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        with_engine(&laptop.engine, |e| Ok(e.devices().len())).await?,
+        1
+    );
+    assert_ne!(mesh_secret(&phone).await?, mesh_secret(&laptop).await?);
+    Ok(())
+}
+
+/// The joiner's person never answers: the inviter approves, but nobody is admitted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_joiner_adopts_nothing() -> Result<()> {
+    let (inviter_says, inviter_saw) = recording(true);
+    let laptop = peer_timed("laptop", inviter_says, Duration::from_secs(30)).await?;
+    let phone = peer_timed("phone", approve_all(), Duration::from_millis(150)).await?;
+    let silent: Confirm = Arc::new(|_| Box::pin(std::future::pending()));
+    assert!(
+        phone
+            .node
+            .join(&laptop.node.invite().await?, &silent)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        inviter_saw
+            .lock()
+            .map_err(|_| CoreError::Invalid("lock".into()))?
+            .len(),
+        1
+    );
+    assert_eq!(
+        with_engine(&laptop.engine, |e| Ok(e.devices().len())).await?,
+        1
+    );
+    assert_ne!(mesh_secret(&phone).await?, mesh_secret(&laptop).await?);
+    Ok(())
+}
+
+/// A peer that only speaks the first pairing protocol is an older build. The new side says so
+/// instead of waiting for a handshake that cannot complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_peer_is_asked_to_update() -> Result<()> {
+    let old = raw_endpoint().await?;
+    let router = iroh::protocol::Router::builder(old.clone())
+        .accept(scrip_proto::SCRIP_PAIR_ALPN_V1, V1Only)
+        .spawn();
+    let mut ticket = scrip_proto::ticket::PairingTicket::new(
+        *old.id().as_bytes(),
+        u64::try_from(now_ms() / 1000).unwrap_or(0),
+        Vec::new(),
+        None,
+    )?;
+    ticket.direct_addrs = old
+        .bound_sockets()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let phone = peer("phone").await?;
+    let err = match phone.node.join(&ticket, &approve_all()).await {
+        Ok(_) => {
+            return Err(CoreError::Invalid(
+                "an older peer must not be paired with".into(),
+            ));
+        }
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("update Scrip on the other device"),
+        "{err}"
+    );
+    router.shutdown().await.map_err(io)?;
+    old.close().await;
+    Ok(())
+}
+
+/// Answers the first pairing ALPN (as an older build would) and nothing else.
+#[derive(Debug, Clone, Copy)]
+struct V1Only;
+
+impl iroh::protocol::ProtocolHandler for V1Only {
+    async fn accept(
+        &self,
+        _connection: iroh::endpoint::Connection,
+    ) -> std::result::Result<(), iroh::protocol::AcceptError> {
+        Ok(())
+    }
 }
 
 /// Scanning an invite must not push this device's existing private data into another mesh.

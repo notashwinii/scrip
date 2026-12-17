@@ -1,4 +1,4 @@
-//! Length-prefixed `postcard` frames for the `/scrip/sync/1` and `/scrip/pair/1` ALPNs.
+//! Length-prefixed `postcard` frames for the `/scrip/sync/1` and `/scrip/pair/2` ALPNs.
 
 use serde::{Deserialize, Serialize};
 
@@ -153,12 +153,35 @@ pub const MAX_DEVICE_NAME: usize = 64;
 
 /// Messages on the one-time pairing stream. `Debug` redacts the token and mesh secret, and
 /// equality compares them in constant time.
+///
+/// Both devices show the six-digit code at the same time, so the joiner sends its request
+/// before anyone is asked to approve:
+///
+/// ```text
+/// J → I  Request{token, device_name}
+/// I → J  Proceed                              (the invite was accepted at the door)
+///        both devices now show the code and ask their person
+/// J → I  Decision{approve}
+/// I → J  Accept{mesh_secret, inviter_name}    (only if both approved)
+///   or   Reject{reason}
+/// ```
+///
+/// A device that was just admitted may retry after a lost reply: the inviter answers `Proceed`
+/// again and takes the joiner's `Decision`, but does not ask its own person a second time. The
+/// inviter never sends `Accept` before it has both its own person's approval and a
+/// `Decision{approve: true}`, and the joiner never adopts a secret it did not answer a prompt for.
 #[derive(Clone, Serialize, Deserialize)]
 pub enum PairFrame {
     /// Joiner proves it scanned the ticket by echoing its one-time token.
     Request {
         token: [u8; 16],
         device_name: String,
+    },
+    /// The inviter accepted the token and is asking its person; the joiner may now ask its own.
+    Proceed,
+    /// The joiner's person approved (or declined) the code.
+    Decision {
+        approve: bool,
     },
     /// Inviter admits the joiner and hands over the mesh root secret.
     Accept {
@@ -194,6 +217,8 @@ impl PartialEq for PairFrame {
                     inviter_name: m,
                 },
             ) => bool::from(a.ct_eq(b)) && n == m,
+            (Self::Proceed, Self::Proceed) => true,
+            (Self::Decision { approve: a }, Self::Decision { approve: b }) => a == b,
             (Self::Reject { reason: a }, Self::Reject { reason: b }) => a == b,
             _ => false,
         }
@@ -210,6 +235,7 @@ impl PairFrame {
             Self::Request { device_name, .. } => device_name,
             Self::Accept { inviter_name, .. } => inviter_name,
             Self::Reject { reason } => reason,
+            Self::Proceed | Self::Decision { .. } => return Ok(()),
         };
         if name.len() > MAX_DEVICE_NAME {
             return Err(ProtoError::TooLarge {
@@ -245,6 +271,11 @@ impl std::fmt::Debug for PairFrame {
                 .debug_struct("Accept")
                 .field("mesh_secret", &"<redacted>")
                 .field("inviter_name", inviter_name)
+                .finish(),
+            Self::Proceed => f.write_str("Proceed"),
+            Self::Decision { approve } => f
+                .debug_struct("Decision")
+                .field("approve", approve)
                 .finish(),
             Self::Reject { reason } => f.debug_struct("Reject").field("reason", reason).finish(),
         }
@@ -395,6 +426,24 @@ mod tests {
                 device_name: "x".repeat(MAX_DEVICE_NAME)
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn the_two_step_approval_frames_round_trip() -> Result<()> {
+        for frame in [
+            PairFrame::Proceed,
+            PairFrame::Decision { approve: true },
+            PairFrame::Decision { approve: false },
+        ] {
+            let bytes = encode_frame(&frame)?;
+            assert_eq!(decode_pair_frame(&bytes[4..])?, frame);
+        }
+        assert_ne!(
+            PairFrame::Decision { approve: true },
+            PairFrame::Decision { approve: false }
+        );
+        assert_ne!(PairFrame::Proceed, PairFrame::Decision { approve: true });
         Ok(())
     }
 

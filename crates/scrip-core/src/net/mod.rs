@@ -1,9 +1,33 @@
-//! Mesh networking over iroh: pairing (`/scrip/pair/1`) and sync (`/scrip/sync/1`).
+//! Mesh networking over iroh: pairing (`/scrip/pair/2`) and sync (`/scrip/sync/1`).
 //!
 //! Membership is the CRDT `devices` map. Any listed device may sync with any other, and any
 //! member may admit a new device by pairing, so a mesh is one trust domain (revocation is v0.2).
 //! Every inbound sync is checked against the map using the peer's TLS-authenticated
 //! `EndpointId`; every outbound sync refuses non-members.
+//!
+//! Pairing makes both devices show the same six-digit code at the same time. The joiner dials
+//! first: the inviter can derive the code only once it has the joining device's id, so it has to
+//! accept the request before either person is asked. On one bi-directional stream, initiator
+//! `J` (joiner) and responder `I` (inviter):
+//!
+//! ```text
+//! J → I  Request{token, device_name}
+//! I → J  Proceed                        (the token matched an open invite)
+//!        both devices now show the code and ask their person
+//! J → I  Decision{approve}
+//! I → J  Accept{mesh_secret, inviter_name}   (only when both people approved)
+//!   or   Reject{reason}
+//! ```
+//!
+//! Neither side trusts the other's approval: the inviter records the joiner and releases the
+//! mesh secret only after *its* person approved and it read `Decision{approve: true}`, and the
+//! joiner adopts the secret (atomically with recording the inviter) only after *its* person
+//! approved and `Accept` arrived. A decline or timeout on either side aborts both. The invite
+//! stays single-use and the code still binds both device ids and the token. An admitted device
+//! whose `Accept` was lost may retry briefly; the inviter then answers `Proceed` again and takes
+//! the joiner's decision without asking its own person a second time. The protocol version is in
+//! the ALPN, so an older peer is reported as needing an update instead of being left to wait for
+//! a handshake that cannot complete.
 //!
 //! Sync is a fixed exchange on one bi-directional stream, initiator `I`, responder `R`:
 //!
@@ -58,7 +82,7 @@ use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, T
 use scrip_proto::frames::{MAX_SYNC_CONTENT, MAX_WANT_IDS, PairFrame, SyncFrame};
 use scrip_proto::keys::{SyncRole, random_bytes, sync_proof, verify_sync_proof};
 use scrip_proto::ticket::{PairingTicket, pairing_code};
-use scrip_proto::{MeshSecret, SCRIP_PAIR_ALPN, SCRIP_SYNC_ALPN};
+use scrip_proto::{MeshSecret, SCRIP_PAIR_ALPN, SCRIP_PAIR_ALPN_V1, SCRIP_SYNC_ALPN};
 
 use crate::blobs::BlobStore;
 use crate::doc::clamp_device_name;
@@ -92,6 +116,11 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PAIR_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pairing attempts made by `join` before giving up (the inviter may be momentarily busy).
 const PAIR_ATTEMPTS: u32 = 3;
+/// How long the joiner waits for the inviter's answer after sending its decision.
+const DECISION_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a probe of the first pairing ALPN may take before a failed connection is reported
+/// as it is (the peer is offline or unreachable, not out of date).
+const OLDER_PROTOCOL_PROBE: Duration = Duration::from_secs(5);
 /// Delay before a failed pairing attempt is retried, multiplied by the attempt number.
 pub const PAIR_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 /// How long `invite` waits for the relay connection so the invite can carry its URL.
@@ -203,6 +232,9 @@ pub struct NetConfig {
     /// Delay before retrying a failed pairing exchange, multiplied by the attempt number.
     /// Production uses [`PAIR_RETRY_BACKOFF`]; tests shorten it so a retry does not stall them.
     pub pair_retry_backoff: Duration,
+    /// How long a person has to answer a pairing code on this device. Production uses
+    /// [`APPROVAL_TIMEOUT`]; tests shorten it so a timeout does not stall them.
+    pub approval_timeout: Duration,
     /// Signalled after an inbound sync applied new clips, so the service can react without
     /// waiting for its own next round (the incoming clipboard direction uses this).
     pub imported: Option<Arc<tokio::sync::Notify>>,
@@ -215,6 +247,7 @@ impl std::fmt::Debug for NetConfig {
             .field("offline", &self.offline)
             .field("bind", &self.bind)
             .field("pair_retry_backoff", &self.pair_retry_backoff)
+            .field("approval_timeout", &self.approval_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -332,6 +365,7 @@ impl MeshNode {
                     in_flight: Arc::default(),
                     waiters: Arc::new(Semaphore::new(MAX_PAIR_WAITERS)),
                     approve: config.approve_joiner.clone(),
+                    approval_timeout: config.approval_timeout,
                     pending: Arc::default(),
                     node_id: *endpoint_id.as_bytes(),
                     recently_admitted: Arc::default(),
@@ -393,12 +427,13 @@ impl MeshNode {
 
     /// Joins the mesh behind `ticket`.
     ///
-    /// Before any network traffic, `confirm` is shown the inviter's node id and the six-digit
-    /// pairing code; the person must check that the inviting device shows the same code. Only
-    /// after both sides approve does this device adopt the mesh secret (atomically with recording
-    /// the inviter) and run a first full sync. Refused for this device's own invite, when it is
-    /// already paired, and while it holds local data (which would otherwise be uploaded to the
-    /// new mesh). If only the first sync fails, membership is committed and a later
+    /// The joiner dials first, so the inviter can derive the six-digit code; both devices then
+    /// show it at the same time and ask their person. `confirm` gets the inviter's node id and
+    /// the code as soon as the inviter accepts the token, and this device adopts the mesh secret
+    /// (atomically with recording the inviter) only after its own person approved, the decision
+    /// was sent, and the inviter's `Accept` arrived. Refused for this device's own invite, when
+    /// it is already paired, and while it holds local data (which would otherwise be uploaded to
+    /// the new mesh). If only the first sync fails, membership is committed and a later
     /// [`MeshNode::sync_with`] completes it.
     pub async fn join(&self, ticket: &PairingTicket, confirm: &Confirm) -> Result<SyncReport> {
         if ticket.is_expired(now_secs()) {
@@ -421,17 +456,6 @@ impl MeshNode {
                 "this device has local items or notes; reset it before joining a mesh so they are not shared".into(),
             ));
         }
-        let prompt = PairingPrompt {
-            peer_id: hex::encode(ticket.node_id),
-            peer_name: String::new(),
-            code: pairing_code(&ticket.node_id, self.id().as_bytes(), &ticket.token),
-        };
-        if !tokio::time::timeout(APPROVAL_TIMEOUT, confirm(prompt))
-            .await
-            .unwrap_or(false)
-        {
-            return Err(CoreError::Invalid("pairing declined on this device".into()));
-        }
         let inviter = iroh::PublicKey::from_bytes(&ticket.node_id).map_err(net)?;
         let mut addr = EndpointAddr::new(inviter);
         for a in ticket
@@ -453,7 +477,7 @@ impl MeshNode {
         let (secret, inviter_name) = loop {
             attempt += 1;
             let result =
-                tokio::time::timeout(PAIR_TIMEOUT, self.pair_exchange(&addr, ticket.token))
+                tokio::time::timeout(PAIR_TIMEOUT, self.pair_exchange(&addr, ticket, confirm))
                     .await
                     .map_err(|_| CoreError::Net("pairing timed out".into()))
                     .and_then(|r| r);
@@ -481,35 +505,94 @@ impl MeshNode {
     async fn pair_exchange(
         &self,
         addr: &EndpointAddr,
-        token: [u8; 16],
+        ticket: &PairingTicket,
+        confirm: &Confirm,
     ) -> Result<(MeshSecret, String)> {
-        let conn = self
+        let conn = match self
             .router
             .endpoint()
             .connect(addr.clone(), SCRIP_PAIR_ALPN)
             .await
-            .map_err(net)?;
+        {
+            Ok(conn) => conn,
+            Err(e) => {
+                // A peer that answers the first pairing ALPN is an older build: say what to do
+                // instead of reporting a handshake failure it cannot act on.
+                if self.speaks_older_pairing(addr).await {
+                    return Err(CoreError::Invalid(
+                        "the other device uses an older pairing protocol; update Scrip on the other device"
+                            .into(),
+                    ));
+                }
+                return Err(net(e));
+            }
+        };
         let (send, recv) = conn.open_bi().await.map_err(net)?;
         let (mut tx, mut rx) = (FrameWriter(send), FrameReader(recv));
         tx.send(&PairFrame::Request {
-            token,
+            token: ticket.token,
             device_name: self.config.device_name.clone(),
         })
         .await?;
-        let reply = rx.recv_pair().await;
+        let reply = self.pair_round(&mut tx, &mut rx, ticket, confirm).await;
         tx.finish();
         conn.close(0u32.into(), b"paired");
-        match reply? {
-            PairFrame::Accept {
-                mesh_secret,
-                inviter_name,
-            } => Ok((MeshSecret::from_bytes(mesh_secret), inviter_name)),
-            PairFrame::Reject { reason } => Err(CoreError::Invalid(format!(
-                "invite rejected: {}",
-                clamp_device_name(&reason)
+        reply
+    }
+
+    /// The joiner's half of the exchange: the request is sent; the person is asked only once the
+    /// inviter has accepted the token, so both devices show the code at the same time. Then the
+    /// decision goes out and the inviter's answer comes back.
+    async fn pair_round(
+        &self,
+        tx: &mut FrameWriter,
+        rx: &mut FrameReader,
+        ticket: &PairingTicket,
+        confirm: &Confirm,
+    ) -> Result<(MeshSecret, String)> {
+        match rx.recv_pair().await? {
+            PairFrame::Proceed => {
+                let prompt = PairingPrompt {
+                    peer_id: hex::encode(ticket.node_id),
+                    peer_name: String::new(),
+                    code: pairing_code(&ticket.node_id, self.id().as_bytes(), &ticket.token),
+                };
+                // The inviter may refuse while our person is still deciding: its `Reject` ends
+                // the question instead of being read only after the answer.
+                let asking = tokio::time::timeout(self.config.approval_timeout, confirm(prompt));
+                tokio::pin!(asking);
+                let approved = tokio::select! {
+                    answered = &mut asking => answered.unwrap_or(false),
+                    reply = rx.recv_pair() => return early_refusal(reply?),
+                };
+                if !approved {
+                    // Explicit, so the inviter never records this device. Its refusal is read
+                    // before the connection closes, so the decision cannot be lost in flight.
+                    tx.send(&PairFrame::Decision { approve: false }).await?;
+                    let _ = tokio::time::timeout(DECISION_REPLY_TIMEOUT, rx.recv_pair()).await;
+                    return Err(CoreError::Invalid("pairing declined on this device".into()));
+                }
+                tx.send(&PairFrame::Decision { approve: true }).await?;
+                pair_reply(rx.recv_pair().await?)
+            }
+            other => Err(CoreError::Net(format!(
+                "unexpected pairing frame: {other:?}"
             ))),
-            PairFrame::Request { .. } => Err(CoreError::Net("unexpected pairing frame".into())),
         }
+    }
+
+    /// Whether `addr` answers the first pairing ALPN, which only an older build does now (the
+    /// current protocol is served under [`SCRIP_PAIR_ALPN`]).
+    async fn speaks_older_pairing(&self, addr: &EndpointAddr) -> bool {
+        let probe = self
+            .router
+            .endpoint()
+            .connect(addr.clone(), SCRIP_PAIR_ALPN_V1);
+        let Ok(Ok(conn)) = tokio::time::timeout(OLDER_PROTOCOL_PROBE, probe).await else {
+            return false;
+        };
+        conn.close(0u32.into(), b"version check");
+        true
     }
 
     /// Runs one full sync with a mesh member, then applies burned files to the blob store and
@@ -654,6 +737,34 @@ impl MeshNode {
     pub async fn shutdown(self) -> Result<()> {
         self.router.shutdown().await.map_err(net)?;
         self.blobs.shutdown().await
+    }
+}
+
+/// A refusal from the inviter, worded the same wherever it is read.
+fn rejected(reason: &str) -> CoreError {
+    CoreError::Invalid(format!("invite rejected: {}", clamp_device_name(reason)))
+}
+
+/// The mesh secret and inviter name from the inviter's final `Accept`, or its refusal.
+fn pair_reply(frame: PairFrame) -> Result<(MeshSecret, String)> {
+    match frame {
+        PairFrame::Accept {
+            mesh_secret,
+            inviter_name,
+        } => Ok((MeshSecret::from_bytes(mesh_secret), inviter_name)),
+        PairFrame::Reject { reason } => Err(rejected(&reason)),
+        other => Err(CoreError::Net(format!(
+            "unexpected pairing frame: {other:?}"
+        ))),
+    }
+}
+
+/// The only frame the inviter may send before the joiner has decided is a refusal. Anything else
+/// (an early `Accept` included) would bypass this device's person not having approved yet.
+fn early_refusal(frame: PairFrame) -> Result<(MeshSecret, String)> {
+    match frame {
+        PairFrame::Reject { reason } => Err(rejected(&reason)),
+        _ => Err(CoreError::Net("unexpected pairing frame".into())),
     }
 }
 
@@ -1040,6 +1151,8 @@ struct PairHandler {
     waiters: Arc<Semaphore>,
     /// Asks the person at this device to approve each joiner.
     approve: Confirm,
+    /// How long this device's person has to answer the code question.
+    approval_timeout: Duration,
     /// Invites (by token hash) with an approval prompt currently open.
     pending: Arc<Mutex<std::collections::HashSet<[u8; 32]>>>,
     /// This device's node id (an input to the pairing code).
@@ -1113,6 +1226,35 @@ impl PairHandler {
         invites.retain(|t| !t.token_matches(token));
         invites.len() < before
     }
+
+    /// Asks this device's person and waits for the joiner's explicit decision at the same time.
+    /// `true` only when both approve; a "no" on either side ends it without waiting for the other
+    /// (a timeout counts as a "no").
+    async fn both_approved(&self, rx: &mut FrameReader, prompt: PairingPrompt) -> bool {
+        let asking = tokio::time::timeout(self.approval_timeout, (self.approve)(prompt));
+        let deciding = tokio::time::timeout(self.approval_timeout, rx.recv_pair());
+        tokio::pin!(asking);
+        tokio::pin!(deciding);
+        let mut local: Option<bool> = None;
+        let mut joiner: Option<bool> = None;
+        while local.is_none() || joiner.is_none() {
+            tokio::select! {
+                answered = &mut asking, if local.is_none() => {
+                    local = Some(matches!(answered, Ok(true)));
+                }
+                decided = &mut deciding, if joiner.is_none() => {
+                    joiner = Some(matches!(
+                        decided,
+                        Ok(Ok(PairFrame::Decision { approve: true }))
+                    ));
+                }
+            }
+            if local == Some(false) || joiner == Some(false) {
+                break;
+            }
+        }
+        local == Some(true) && joiner == Some(true)
+    }
 }
 
 impl std::fmt::Debug for PairHandler {
@@ -1150,10 +1292,11 @@ impl ProtocolHandler for PairHandler {
         let outcome = async {
             // The request must arrive promptly, and a wrong token is turned away before any
             // scarce slot is taken, so anonymous connections cannot block a real joiner.
-            let (mut tx, frame) = tokio::time::timeout(PAIR_REQUEST_TIMEOUT, async {
+            let (mut tx, mut rx, frame) = tokio::time::timeout(PAIR_REQUEST_TIMEOUT, async {
                 let (send, recv) = connection.accept_bi().await.map_err(net)?;
                 let mut rx = FrameReader(recv);
-                Ok::<_, CoreError>((FrameWriter(send), rx.recv_pair().await?))
+                let frame = rx.recv_pair().await?;
+                Ok::<_, CoreError>((FrameWriter(send), rx, frame))
             })
             .await
             .map_err(|_| CoreError::Net("pairing request timed out".into()))??;
@@ -1180,17 +1323,30 @@ impl ProtocolHandler for PairHandler {
                     tx.finish();
                     return Ok(false);
                 };
-                // A person must approve, after checking the code matches the joining device. No
-                // scarce slot is held while they decide.
+                // The joiner needs to know the token was accepted before it asks its person, so
+                // both devices show the code at the same time.
+                tx.send(&PairFrame::Proceed).await?;
                 let prompt = PairingPrompt {
                     peer_id: joiner.clone(),
                     peer_name: clamp_device_name(&device_name),
                     code: pairing_code(&self.node_id, &joiner_bytes, &token),
                 };
-                let approved = tokio::time::timeout(APPROVAL_TIMEOUT, (self.approve)(prompt))
-                    .await
-                    .unwrap_or(false);
-                if !approved || !self.redeem(&token) {
+                // A person must approve, after checking the code matches the joining device, and
+                // the joiner must say it approved too. No scarce slot is held while they decide.
+                if !self.both_approved(&mut rx, prompt).await || !self.redeem(&token) {
+                    tx.send(&PairFrame::Reject {
+                        reason: "pairing was not approved".into(),
+                    })
+                    .await?;
+                    tx.finish();
+                    return Ok(false);
+                }
+            } else {
+                // A retry after a lost reply: this device was admitted already, so this person
+                // need not be asked again, but the joiner still confirms its own approval.
+                tx.send(&PairFrame::Proceed).await?;
+                let decision = tokio::time::timeout(self.approval_timeout, rx.recv_pair()).await;
+                if !matches!(decision, Ok(Ok(PairFrame::Decision { approve: true }))) {
                     tx.send(&PairFrame::Reject {
                         reason: "pairing was not approved".into(),
                     })
@@ -1316,6 +1472,7 @@ mod tests {
             waiters: Arc::new(Semaphore::new(1)),
             recently_admitted: Arc::default(),
             approve: approve_all(),
+            approval_timeout: APPROVAL_TIMEOUT,
             pending: Arc::default(),
             node_id: [0; 32],
         })

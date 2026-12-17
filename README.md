@@ -70,9 +70,9 @@ command to run, so it is a good place to start and to return to.
    scrip join 'scrip://pair/…'
    ```
 
-4. The joining device shows a six-digit code such as `614-126`. Answer `y` to continue. The
-   inviting device then shows its code. Answer `y` there only if it is exactly the same code. If
-   the codes differ, answer `n`: someone else is using your invite.
+4. Both devices now show the same six-digit code, such as `614-126`, at the same time. Answer
+   `y` on each only if the two are exactly the same. If they differ, answer `n`: someone else is
+   using your invite, and neither device joins.
 
 5. That's it. Add a clip on one device:
 
@@ -300,9 +300,10 @@ load its window from the development server.
   lets you choose: **Use their version** or **Keep mine**. Text you typed while `scripd` was
   unreachable, or before the window reloaded, is kept and saved once it is back.
   (`scrip pad TEXT` on the command line still replaces the scratchpad outright.)
-- **Pairing.** The six-digit code is confirmed in a system dialog, not in the window, and
-  changing the spool also asks in a system dialog first. An invite works only while its
-  dialog is open: closing the dialog or hiding the window withdraws it.
+- **Pairing.** Both devices show the same six-digit code at the same time, and each confirms it
+  in a system dialog rather than in the window. Changing the spool also asks in a system dialog
+  first. An invite works only while its dialog is open: closing the dialog or hiding the window
+  withdraws it.
 - **Closing the window** hides it to the tray when a tray is available (click the tray icon to
   bring it back, or use its menu to quit); without a tray, closing quits.
 - **Links** open in your browser only if they are `http` or `https`. **Save** asks where to put
@@ -643,11 +644,18 @@ journalctl --user -u scripd -f    # follow its log
 
 ## How it works
 
-- **Pairing.** An invite carries a random single-use token and the inviter's address. Both
-  devices derive the same six-digit code from the token and both device ids, and a person must
-  confirm it on both screens. A leaked invite is therefore useless unless someone also approves
-  the stranger. The inviting device approves joiners only while `scrip invite` is running, and
-  each new invite withdraws all earlier ones.
+- **Pairing.** An invite carries a random single-use token and the inviter's address. The
+  joining device dials first and sends the token and its device id; the inviter checks the token,
+  then both devices derive the same six-digit code from the token and both device ids and show
+  it at the same time. Each person compares the two and answers on their own device. The inviter
+  records the joiner and releases the mesh secret only after its own person approved *and* it
+  heard that the joining person approved too; the joiner adopts the secret only after its own
+  person approved and the secret arrived. A decline or timeout on either side ends both, and
+  nothing is recorded; an invite the joiner declined stays usable. A leaked invite is therefore
+  useless unless someone also approves the stranger. The inviting device approves joiners only
+  while `scrip invite` is running, and each new invite withdraws all earlier ones. The pairing
+  protocol is versioned in its ALPN, so a device from an older build is told to update instead
+  of being left waiting for a handshake it cannot complete.
 - **Membership.** Each device has its own key. Devices in a mesh share a mesh secret, and every
   sync starts with both sides proving they hold it.
 - **Sync.** Clip metadata is a CRDT, so edits made offline merge cleanly when devices meet
