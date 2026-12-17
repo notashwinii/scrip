@@ -181,6 +181,9 @@ pub async fn run<W: ClipboardWriter>(
             () = tokio::time::sleep(RESCAN) => {}
         }
         let items = service.incoming_items(FEED_WINDOW).await?;
+        // Only clips still in the window can ever become the newest one again; forgetting the
+        // rest keeps this set small however long `scripd` runs.
+        seen.retain(|id| items.iter().any(|item| &item.id == id));
         let pick = choose(
             &items,
             service.device_name(),
