@@ -788,7 +788,7 @@ fn read_stdin() -> Result<String> {
 
 /// Shows invites and asks pairing questions on the terminal.
 struct Terminal {
-    /// This device is the one joining (it confirms first, before connecting).
+    /// This device is the one joining (it confirms once the inviter accepted the invite).
     joining: bool,
     /// Print a QR code for the invite (a terminal, not `--json` or `--no-qr`).
     qr: bool,
@@ -831,10 +831,10 @@ impl ClientPrompts for Terminal {
         eprintln!("Pairing with {who}");
         eprintln!("Code: {}", terminal_safe(code, false));
         if self.joining {
-            eprintln!("The inviting device will show a code too; it must be this one.");
+            eprintln!("Both devices show this code now; the other device must show the same.");
             eprint!("Continue? [y/N] ");
         } else {
-            eprint!("Does the joining device show exactly this code? [y/N] ");
+            eprint!("Does the other device show exactly this code? [y/N] ");
         }
         let _ = std::io::stderr().flush();
         let mut answer = String::new();
