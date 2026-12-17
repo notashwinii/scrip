@@ -45,7 +45,8 @@ This installs two programs into `~/.cargo/bin`:
 
 ## Quick start
 
-Do this on **each** device.
+Do this on **each** device. `scrip start` shows a checklist of what is set up and the next
+command to run, so it is a good place to start and to return to.
 
 1. Start the daemon and leave it running:
 
@@ -107,6 +108,7 @@ To add a third device, run `scrip invite` on any device that is already paired.
 | `scrip spool set URL` / `scrip spool off` | Use a spool for offline delivery, or stop using one. The setting applies to every device in the mesh. |
 | `scrip devices` | List the devices in your mesh. |
 | `scrip status` | Show this device's name, id, pairing state and spool. |
+| `scrip start` | Show what is set up (daemon, devices, clipboard, spool) and the next command to run. |
 | `scrip invite` | Invite another device, as described above. |
 | `scrip join INVITE` | Join another device's mesh. |
 | `scrip guest [-t TEXT]… [FILE]…` | Share with someone who has no Scrip: makes a [guest room](#share-with-someone-who-has-no-scrip-guest-rooms) and prints its link and QR code. |
@@ -285,6 +287,9 @@ load its window from the development server.
   possible, the window says why and offers **Try again**. Running `scripd` as a user service
   ([below](#run-scripd-on-login)) avoids the question altogether. Only absolute directories
   on `PATH` are searched.
+- **First run.** A short tour points out the feed, the composer, adding a device, and (on a
+  phone) the clipboard-on-open settings or (on Linux) `scrip clipboard on`. Skip it or press
+  Escape; open it again from Settings with **Show walkthrough**.
 - **Updates from other devices** appear within about two seconds: the window asks `scripd`
   for changes every two seconds while it is visible (skipping a turn while the last request is
   still running), and not at all while hidden. A `scripd` that does not answer within 15
