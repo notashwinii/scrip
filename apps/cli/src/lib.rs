@@ -202,24 +202,27 @@ pub fn sync_line(outcome: &SyncOutcome) -> String {
     }
 }
 
-/// One line describing clipboard watching: `off`, `on`, or why it cannot run.
+/// One line describing clipboard sync: `off`, `on`, or why it cannot run. Both directions are
+/// covered: copies here become clips, and clips from other devices are pasted in.
 pub fn clipboard_line(status: &ClipboardStatus) -> String {
     if status.active {
-        return "clipboard watching is on".to_owned();
+        return "clipboard sync is on (copies here become clips, and clips from other devices are \
+                pasted in)"
+            .to_owned();
     }
     if !status.enabled {
         return if status.supported {
-            "clipboard watching is off".to_owned()
+            "clipboard sync is off".to_owned()
         } else {
-            "clipboard watching is off (not supported on this platform)".to_owned()
+            "clipboard sync is off (not supported on this platform)".to_owned()
         };
     }
     match &status.detail {
         Some(detail) => format!(
-            "clipboard watching is unavailable: {}",
+            "clipboard sync is unavailable: {}",
             terminal_safe(detail, false)
         ),
-        None => "clipboard watching is on (starting)".to_owned(),
+        None => "clipboard sync is on (starting)".to_owned(),
     }
 }
 
@@ -521,7 +524,7 @@ mod tests {
             active: false,
             detail: None,
         };
-        assert_eq!(clipboard_line(&off), "clipboard watching is off");
+        assert_eq!(clipboard_line(&off), "clipboard sync is off");
         let unsupported = ClipboardStatus {
             supported: false,
             ..off.clone()
@@ -532,22 +535,21 @@ mod tests {
             active: true,
             ..off.clone()
         };
-        assert_eq!(clipboard_line(&on), "clipboard watching is on");
+        let on_line = clipboard_line(&on);
+        assert!(on_line.starts_with("clipboard sync is on"));
+        assert!(on_line.contains("pasted in"), "{on_line}");
         let starting = ClipboardStatus {
             enabled: true,
             ..off
         };
-        assert_eq!(
-            clipboard_line(&starting),
-            "clipboard watching is on (starting)"
-        );
+        assert_eq!(clipboard_line(&starting), "clipboard sync is on (starting)");
         let unavailable = ClipboardStatus {
             enabled: true,
             detail: Some("wl-paste is not installed\u{1b}[2J".into()),
             ..starting
         };
         let line = clipboard_line(&unavailable);
-        assert!(line.starts_with("clipboard watching is unavailable: wl-paste"));
+        assert!(line.starts_with("clipboard sync is unavailable: wl-paste"));
         assert!(!line.contains('\u{1b}'));
     }
 

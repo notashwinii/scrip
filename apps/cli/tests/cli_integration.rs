@@ -721,8 +721,8 @@ fn a_guest_room_round_trip_through_the_cli() -> TestResult {
     Ok(())
 }
 
-/// The clipboard setting is per device, defaults off, and survives a daemon restart. The
-/// watcher itself needs a Wayland session, so this only drives the setting over the socket.
+/// The clipboard setting is per device, defaults off, and survives a daemon restart. Both
+/// directions need a Wayland session, so this only drives the setting over the socket.
 #[cfg(target_os = "linux")]
 #[test]
 fn clipboard_watching_is_opt_in_and_survives_a_restart() -> TestResult {
@@ -743,7 +743,7 @@ fn clipboard_watching_is_opt_in_and_survives_a_restart() -> TestResult {
             .is_some_and(|d| d.contains("no Wayland session")),
         "{on}"
     );
-    assert!(scrip(&laptop, &["clipboard"])?.starts_with("clipboard watching is unavailable:"));
+    assert!(scrip(&laptop, &["clipboard"])?.starts_with("clipboard sync is unavailable:"));
 
     laptop.restart("laptop")?;
     let after = scrip_json(&laptop, &["clipboard"])?;

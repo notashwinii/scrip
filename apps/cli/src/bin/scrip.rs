@@ -95,7 +95,8 @@ enum Command {
     /// code. Anyone with the link can read the room and add to it until it expires.
     /// `scrip guest pull` imports what they send back.
     Guest(GuestArgs),
-    /// Watch this device's clipboard (Linux) so copied text and images become clips.
+    /// Sync this device's clipboard (Linux): copies here become clips, and clips from other
+    /// devices are pasted in.
     Clipboard {
         #[command(subcommand)]
         action: Option<ClipboardAction>,
@@ -104,9 +105,10 @@ enum Command {
 
 #[derive(Subcommand, Debug)]
 enum ClipboardAction {
-    /// Save what you copy from now on, and again after `scripd` restarts.
+    /// Save what you copy from now on, paste what other devices copy, and keep doing both
+    /// after `scripd` restarts.
     On,
-    /// Stop watching the clipboard.
+    /// Stop syncing the clipboard in either direction.
     Off,
 }
 
