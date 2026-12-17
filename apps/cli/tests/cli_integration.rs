@@ -242,6 +242,100 @@ fn texts(list: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// `scrip start` reads the daemon's state and prints what is set up and what to do next.
+#[test]
+fn start_checklist_reports_state_and_the_next_steps() -> TestResult {
+    let d = daemon("solo")?;
+    let text = scrip(&d, &["start"])?;
+    assert!(text.contains("✓ scripd is running"), "{text}");
+    assert!(text.contains("✗ No other devices yet"), "{text}");
+    assert!(
+        text.contains("run `scrip invite` on this device, then scan the QR code with your phone"),
+        "{text}"
+    );
+    assert!(
+        text.contains("– No spool (optional: delivers to offline devices)"),
+        "{text}"
+    );
+    assert!(text.contains("`scrip spool set <URL>`"), "{text}");
+    #[cfg(target_os = "linux")]
+    assert!(
+        text.contains("✗ Clipboard sync is off → `scrip clipboard on`"),
+        "{text}"
+    );
+
+    let json = scrip_json(&d, &["start"])?;
+    assert_eq!(json["reachable"], true);
+    let checks = json["checks"].as_array().ok_or("checks")?;
+    assert_eq!(checks.len(), 4);
+    assert_eq!(checks[0]["id"], "daemon");
+    assert_eq!(checks[0]["state"], "done");
+    assert_eq!(checks[1]["id"], "devices");
+    assert_eq!(checks[1]["state"], "missing");
+    assert_eq!(checks[2]["id"], "clipboard");
+    assert_eq!(checks[3]["id"], "spool");
+    assert_eq!(checks[3]["state"], "optional");
+    assert!(json.get("error").is_none());
+    Ok(())
+}
+
+/// Without a daemon the checklist explains how to start one and still exits successfully.
+#[test]
+fn start_without_a_daemon_says_how_to_start_it() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("none.sock");
+    let out = Command::new(env!("CARGO_BIN_EXE_scrip"))
+        .arg("--socket")
+        .arg(&socket)
+        .arg("start")
+        .output()?;
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout)?;
+    assert!(text.contains("✗ scripd is not running"), "{text}");
+    assert!(text.contains("`scripd`"), "{text}");
+    assert!(
+        text.contains("systemctl --user enable --now scripd"),
+        "{text}"
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_scrip"))
+        .arg("--socket")
+        .arg(&socket)
+        .args(["--json", "start"])
+        .output()?;
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(json["reachable"], false);
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("cannot reach scripd"))
+    );
+    assert_eq!(json["checks"][0]["state"], "missing");
+    Ok(())
+}
+
+/// Both the help page and running `scrip` with no arguments point at `scrip start`.
+#[test]
+fn help_points_at_start_for_first_time_setup() -> TestResult {
+    let out = Command::new(env!("CARGO_BIN_EXE_scrip"))
+        .arg("--help")
+        .output()?;
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout)?;
+    assert!(text.contains("scrip start"), "{text}");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_scrip")).output()?;
+    assert!(!out.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(text.contains("scrip start"), "{text}");
+    Ok(())
+}
+
 #[test]
 fn two_devices_pair_share_burn_and_edit_the_pad() -> TestResult {
     let laptop = daemon("laptop")?;
@@ -261,6 +355,8 @@ fn two_devices_pair_share_burn_and_edit_the_pad() -> TestResult {
     );
     let devices = scrip(&laptop, &["devices"])?;
     assert!(devices.contains("laptop  (this device)") && devices.contains("phone"));
+    let start = scrip(&laptop, &["start"])?;
+    assert!(start.contains("✓ Paired with 1 other device"), "{start}");
 
     // A clip and a link from the phone, piped in and passed as arguments.
     let added = scrip_with_input(&phone, &["add"], "from the phone")?;

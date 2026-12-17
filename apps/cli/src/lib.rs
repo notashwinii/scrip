@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use scrip_core::clipboard::ClipboardStatus;
 use scrip_core::files::format_size;
 use scrip_core::model::MAX_INLINE_TEXT;
-use scrip_core::service::{SpoolOutcome, SyncOutcome};
+use scrip_core::service::{DeviceView, SpoolOutcome, Status, SyncOutcome};
 use scrip_core::{Item, ItemKind};
+use serde::Serialize;
 
 /// Data directory: `$SCRIP_DATA_DIR`, else `$XDG_DATA_HOME/scrip`, else
 /// `~/.local/share/scrip`.
@@ -245,6 +246,176 @@ pub fn spool_line(outcome: &SpoolOutcome) -> String {
         line.push_str(&format!(" ({})", terminal_safe(e, false)));
     }
     line
+}
+
+/// How one line of `scrip start` is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartState {
+    /// Set up.
+    Done,
+    /// Needed before the app works well.
+    Missing,
+    /// Nice to have.
+    Optional,
+}
+
+/// One line of `scrip start`: what is set up, and the next command when it is not.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StartCheck {
+    /// Stable name for scripts: `daemon`, `devices`, `clipboard`, `spool`.
+    pub id: &'static str,
+    pub state: StartState,
+    pub label: String,
+    /// The command to run, or why a setting cannot run, when there is one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// What `scrip start` found. `reachable` is false when `scripd` did not answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct StartReport {
+    pub reachable: bool,
+    /// Why `scripd` could not be reached, when it could not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub checks: Vec<StartCheck>,
+}
+
+fn check(
+    id: &'static str,
+    state: StartState,
+    label: impl Into<String>,
+    hint: Option<String>,
+) -> StartCheck {
+    StartCheck {
+        id,
+        state,
+        label: label.into(),
+        hint,
+    }
+}
+
+/// The first-run checklist, from the daemon's current state.
+pub fn start_report(
+    status: &Status,
+    devices: &[DeviceView],
+    clipboard: &ClipboardStatus,
+) -> StartReport {
+    let mut checks = vec![check("daemon", StartState::Done, "scripd is running", None)];
+    let others = devices.iter().filter(|d| !d.this_device).count();
+    checks.push(match others {
+        0 => check(
+            "devices",
+            StartState::Missing,
+            "No other devices yet",
+            Some("run `scrip invite` on this device, then scan the QR code with your phone".into()),
+        ),
+        1 => check(
+            "devices",
+            StartState::Done,
+            "Paired with 1 other device",
+            None,
+        ),
+        n => check(
+            "devices",
+            StartState::Done,
+            format!("Paired with {n} other devices"),
+            None,
+        ),
+    });
+    checks.push(clipboard_check(clipboard));
+    checks.push(match status.spool.as_deref() {
+        Some(_) => check(
+            "spool",
+            StartState::Done,
+            "Spool set for offline delivery",
+            None,
+        ),
+        None => check(
+            "spool",
+            StartState::Optional,
+            "No spool (optional: delivers to offline devices)",
+            Some("`scrip spool set <URL>`".into()),
+        ),
+    });
+    StartReport {
+        reachable: true,
+        error: None,
+        checks,
+    }
+}
+
+fn clipboard_check(status: &ClipboardStatus) -> StartCheck {
+    if status.active {
+        return check("clipboard", StartState::Done, "Clipboard sync is on", None);
+    }
+    if !status.supported {
+        return check(
+            "clipboard",
+            StartState::Optional,
+            "Clipboard sync is not supported on this platform",
+            None,
+        );
+    }
+    if status.enabled {
+        return match status.detail.as_deref() {
+            Some(detail) => check(
+                "clipboard",
+                StartState::Missing,
+                "Clipboard sync is not running",
+                Some(terminal_safe(detail, false)),
+            ),
+            None => check(
+                "clipboard",
+                StartState::Optional,
+                "Clipboard sync is starting",
+                None,
+            ),
+        };
+    }
+    check(
+        "clipboard",
+        StartState::Missing,
+        "Clipboard sync is off",
+        Some("`scrip clipboard on`".into()),
+    )
+}
+
+/// A report for a device where `scripd` did not answer: how to start it, not an error.
+pub fn start_unreachable(error: &str) -> StartReport {
+    StartReport {
+        reachable: false,
+        error: Some(terminal_safe(error, false)),
+        checks: vec![check(
+            "daemon",
+            StartState::Missing,
+            "scripd is not running",
+            Some(
+                "start it with `scripd`, or on login with `systemctl --user enable --now scripd`"
+                    .into(),
+            ),
+        )],
+    }
+}
+
+/// The checklist as printable lines: `✓ done`, `✗ missing → next command`, `– optional`.
+pub fn start_lines(report: &StartReport) -> Vec<String> {
+    report
+        .checks
+        .iter()
+        .map(|c| {
+            let mark = match c.state {
+                StartState::Done => "✓",
+                StartState::Missing => "✗",
+                StartState::Optional => "–",
+            };
+            match &c.hint {
+                Some(hint) => format!("{mark} {} → {hint}", c.label),
+                None => format!("{mark} {}", c.label),
+            }
+        })
+        .collect()
 }
 
 /// Time left until `expires_at` (unix seconds) from `now`: `52m`, `3h 05m`, or `expired`.
@@ -574,5 +745,113 @@ mod tests {
             line.starts_with("spool: sent 1, applied 2, refused 1, 2 failed (retrying), 3 waiting")
         );
         assert!(!line.contains('\u{1b}'));
+    }
+
+    fn status(spool: Option<&str>) -> Status {
+        Status {
+            node_id: "ab".repeat(32),
+            name: "laptop".into(),
+            paired: spool.is_some(),
+            devices: 1,
+            items: 0,
+            spool: spool.map(str::to_owned),
+            spool_last: None,
+        }
+    }
+
+    fn device(name: &str, this_device: bool) -> DeviceView {
+        DeviceView {
+            node_id: name.repeat(32),
+            name: name.into(),
+            this_device,
+        }
+    }
+
+    fn clipboard(enabled: bool, supported: bool, active: bool) -> ClipboardStatus {
+        ClipboardStatus {
+            enabled,
+            supported,
+            active,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn start_lists_what_is_done_and_what_is_next() {
+        let report = start_report(
+            &status(None),
+            &[device("laptop", true)],
+            &clipboard(false, true, false),
+        );
+        assert!(report.reachable);
+        assert_eq!(
+            start_lines(&report),
+            [
+                "✓ scripd is running",
+                "✗ No other devices yet → run `scrip invite` on this device, then scan the QR \
+                 code with your phone",
+                "✗ Clipboard sync is off → `scrip clipboard on`",
+                "– No spool (optional: delivers to offline devices) → `scrip spool set <URL>`",
+            ]
+        );
+    }
+
+    #[test]
+    fn start_marks_a_finished_setup() {
+        let report = start_report(
+            &status(Some("https://spool.example")),
+            &[device("laptop", true), device("phone", false)],
+            &clipboard(true, true, true),
+        );
+        let lines = start_lines(&report);
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|line| line.starts_with('✓')), "{lines:?}");
+        assert_eq!(lines[1], "✓ Paired with 1 other device");
+        assert_eq!(lines[3], "✓ Spool set for offline delivery");
+    }
+
+    #[test]
+    fn start_sanitizes_and_explains_a_clipboard_problem() {
+        let mut broken = clipboard(true, true, false);
+        broken.detail = Some("wl-paste is not installed\u{1b}[2J".into());
+        let lines = start_lines(&start_report(
+            &status(None),
+            &[device("laptop", true)],
+            &broken,
+        ));
+        assert!(
+            lines[2].starts_with("✗ Clipboard sync is not running → wl-paste is not installed"),
+            "{:?}",
+            lines[2]
+        );
+        assert!(!lines[2].contains('\u{1b}'));
+    }
+
+    #[test]
+    fn start_marks_an_unsupported_clipboard_as_optional() {
+        let lines = start_lines(&start_report(
+            &status(None),
+            &[device("laptop", true)],
+            &clipboard(false, false, false),
+        ));
+        assert_eq!(
+            lines[2],
+            "– Clipboard sync is not supported on this platform"
+        );
+    }
+
+    #[test]
+    fn start_without_a_daemon_says_how_to_start_it() {
+        let report = start_unreachable("cannot reach scripd at /run/user/1000/scrip.sock");
+        assert!(!report.reachable);
+        let line = &start_lines(&report)[0];
+        assert!(
+            line.starts_with("✗ scripd is not running → start it with `scripd`"),
+            "{line}"
+        );
+        assert!(
+            line.contains("systemctl --user enable --now scripd"),
+            "{line}"
+        );
     }
 }

@@ -13,9 +13,12 @@ use scrip_core::service::ipc::{self, ClientPrompts, FileSink};
 use scrip_core::service::{Request, Response};
 use scrip_core::{CoreError, Item, ItemKind, Result, now_ms};
 
-/// Share clips, links, notes and files between your own devices.
+/// Share clips between your own devices. New here? Run `scrip start`.
+///
+/// Clips, links, notes and files you add on one device appear on all your paired devices.
+/// `scrip start` shows a checklist of what is set up and the next command to run.
 #[derive(Parser, Debug)]
-#[command(name = "scrip", version)]
+#[command(name = "scrip", version, arg_required_else_help = true)]
 struct Cli {
     /// Socket of the local scripd [default: $XDG_RUNTIME_DIR/scrip.sock].
     #[arg(long, global = true, env = "SCRIP_SOCKET")]
@@ -83,6 +86,8 @@ enum Command {
     },
     /// Show this device's id, name and mesh.
     Status,
+    /// Show what is set up and the next command to run.
+    Start,
     /// Invite another device: prints an invite (and a QR code) and waits for it to join.
     Invite {
         /// Do not print the QR code.
@@ -176,6 +181,7 @@ fn run(cli: Cli) -> Result<()> {
         .or_else(scrip_cli::default_socket)
         .ok_or_else(|| CoreError::Invalid("no socket path; pass --socket".into()))?;
     let request = match &cli.command {
+        Command::Start => return start(&socket, cli.json),
         Command::Drop { files } => return drop_files(&socket, files, cli.json),
         Command::Grab {
             reference,
@@ -289,10 +295,37 @@ fn finish(cli: &Cli, response: Response) -> Result<()> {
     print_response(&cli.command, response)
 }
 
-fn print_json(response: &Response) -> Result<()> {
+fn print_json<T: serde::Serialize>(value: &T) -> Result<()> {
     let json =
-        serde_json::to_string_pretty(response).map_err(|e| CoreError::Invalid(e.to_string()))?;
+        serde_json::to_string_pretty(value).map_err(|e| CoreError::Invalid(e.to_string()))?;
     println!("{json}");
+    Ok(())
+}
+
+/// Reads the current state and prints what is set up, plus the next command to run. A missing
+/// daemon gets instructions rather than an error.
+fn start(socket: &Path, json: bool) -> Result<()> {
+    let report = match ipc::call(socket, &Request::Status, &mut NoTerminal) {
+        Ok(Response::Status(status)) => {
+            let devices = match ipc::call(socket, &Request::Devices, &mut NoTerminal)? {
+                Response::Devices { devices } => devices,
+                _ => return Err(CoreError::Invalid("unexpected reply from scripd".into())),
+            };
+            let clipboard = match ipc::call(socket, &Request::Clipboard, &mut NoTerminal)? {
+                Response::Clipboard { status } => status,
+                _ => return Err(CoreError::Invalid("unexpected reply from scripd".into())),
+            };
+            scrip_cli::start_report(&status, &devices, &clipboard)
+        }
+        Ok(_) => return Err(CoreError::Invalid("unexpected reply from scripd".into())),
+        Err(e) => scrip_cli::start_unreachable(&e.to_string()),
+    };
+    if json {
+        return print_json(&report);
+    }
+    for line in scrip_cli::start_lines(&report) {
+        println!("{line}");
+    }
     Ok(())
 }
 

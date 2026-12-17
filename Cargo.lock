@@ -5504,6 +5504,7 @@ dependencies = [
  "scrip-core",
  "scrip-proto",
  "scrip-spool-server",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

@@ -23,6 +23,7 @@ clap.workspace = true
 qrcodegen.workspace = true
 scrip-core = { path = "../../crates/scrip-core" }
 scrip-proto = { path = "../../crates/scrip-proto" }
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
