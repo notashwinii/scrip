@@ -12,6 +12,10 @@
   <key>NSLocalNetworkUsageDescription</key>
   <string>Scrip finds your other devices on the local network so clips can sync directly, without a server.</string>
 
+  <!-- The camera opens only from the join form's "Scan QR code" button, to read an invite. -->
+  <key>NSCameraUsageDescription</key>
+  <string>Scrip uses the camera only to scan an invite QR code from your other device.</string>
+
   <!-- scrip://pair/... invite links from the camera, messages or Safari. -->
   <key>CFBundleURLTypes</key>
   <array>

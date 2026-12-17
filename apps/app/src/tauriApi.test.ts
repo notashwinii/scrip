@@ -2,6 +2,13 @@ import { ApiError } from "@scrip/ui";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.fn();
+/** The camera plugin: the test decides what the scanner sees. */
+const barcode = vi.hoisted(() => ({ scan: vi.fn() }));
+
+vi.mock("@tauri-apps/plugin-barcode-scanner", () => ({
+  Format: { QRCode: "QR_CODE" },
+  scan: barcode.scan,
+}));
 
 /** The window's event bus: the test plays the native side by emitting through it. */
 const bus = vi.hoisted(() => {
@@ -54,6 +61,7 @@ const { INVITE_EVENT, createTauriApi, dispatchPairing, isMobile, takeInvite, wat
 describe("createTauriApi", () => {
   beforeEach(() => {
     invoke.mockReset();
+    barcode.scan.mockReset();
     bus.clear();
   });
 
@@ -111,6 +119,46 @@ describe("createTauriApi", () => {
       isMobile("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko)"),
     ).toBe(false);
     expect(INVITE_EVENT).toBe("scrip://invite");
+    // Only the phone build (with the camera plugin registered) offers scanning.
+    expect(createTauriApi().scanInvite).toBeUndefined();
+    expect(createTauriApi({ embedded: true }).scanInvite).toBeTypeOf("function");
+  });
+
+  it("scans an invite and has the native parser accept it", async () => {
+    barcode.scan.mockResolvedValue({
+      content: "scrip://pair/abc",
+      format: "QR_CODE",
+      bounds: null,
+    });
+    invoke.mockResolvedValueOnce("scrip://pair/abc");
+    const api = createTauriApi({ embedded: true });
+    await expect(api.scanInvite?.()).resolves.toBe("scrip://pair/abc");
+    expect(barcode.scan).toHaveBeenCalledWith({ formats: ["QR_CODE"] });
+    expect(invoke).toHaveBeenLastCalledWith("check_invite", { text: "scrip://pair/abc" });
+  });
+
+  it("treats closing the scanner as a cancel", async () => {
+    barcode.scan.mockRejectedValueOnce("cancelled");
+    await expect(createTauriApi({ embedded: true }).scanInvite?.()).resolves.toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("refuses a scanned code that is not a Scrip invite", async () => {
+    barcode.scan.mockResolvedValueOnce({
+      content: "https://example.com",
+      format: "QR_CODE",
+      bounds: null,
+    });
+    invoke.mockRejectedValueOnce({
+      kind: "failed",
+      message: "That QR code is not a Scrip invite.",
+    });
+    const error = await createTauriApi({ embedded: true })
+      .scanInvite?.()
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).message).toBe("That QR code is not a Scrip invite.");
+    expect(invoke).toHaveBeenLastCalledWith("check_invite", { text: "https://example.com" });
   });
 
   it("takes the invite a link left for the window", async () => {

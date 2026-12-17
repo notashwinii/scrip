@@ -5,6 +5,10 @@
     <!-- Notice network changes (Wi-Fi to mobile data) to find peers again. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- The camera opens only to scan an invite QR code from the join form. The barcode-scanner
+         plugin declares the same permission in its own manifest (Gradle merges them); no other
+         camera permission is added here. -->
+    <uses-permission android:name="android.permission.CAMERA" />
 
     <application
         android:allowBackup="false"

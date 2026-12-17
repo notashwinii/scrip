@@ -493,6 +493,9 @@ ignored). An update must be signed with the same key as the installed app.
 
 - Everything the desktop window does: feed, scratchpad, search, pairing (the six-digit code is
   confirmed in a system dialog), the spool, copying, opening links in the browser.
+- **Scan an invite QR code.** The join form has a **Scan QR code** button that opens the camera.
+  Only a Scrip invite (a `scrip://pair/...` link or the invite text itself) fills the form; any
+  other code is refused, and the camera opens only when the button is tapped.
 - **Share to Scrip.** Scrip appears in the share sheet for text, links and files, one or many at
   a time. Text becomes a clip (a lone `http(s)` link becomes a link), text longer than 32 KiB a
   file named `shared.txt`, and each file a file clip under its name. Before anything is read
@@ -574,9 +577,10 @@ lives in `apps/app/src-tauri/Info.ios.plist`.
 
 - Everything the desktop window does: feed, scratchpad, search, pairing, the spool, copying,
   opening links in the browser.
-- **Pairing from an invite link.** A `scrip://pair/...` link opens Scrip from the Camera,
-  Messages or Safari and fills in the join form; nothing joins until you press Join and confirm
-  the six-digit code in a system dialog on both devices.
+- **Pairing from an invite link or QR code.** A `scrip://pair/...` link opens Scrip from the
+  Camera, Messages or Safari and fills in the join form, and **Scan QR code** on that form reads
+  one with the camera. Nothing joins until you press Join and confirm the six-digit code, which
+  both devices show at the same time, in a system dialog on each.
 - **"Open in Scrip"** in Files for documents and any file type iOS hands over. Scrip asks first,
   listing the file and its size, and accepts files up to 1 GiB.
 - **Save** through the system's "Save to Files" dialog (On My iPhone, iCloud Drive or any Files

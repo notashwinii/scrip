@@ -50,6 +50,7 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         answer_pairing,
         cancel_pairing,
         take_invite,
+        check_invite,
         copy_text,
         open_link,
         mobile_settings,
@@ -249,6 +250,15 @@ fn cancel_pairing(scrip: State<'_, Scrip>, session: String) {
 #[tauri::command]
 fn take_invite(app: AppHandle) -> Option<String> {
     app.try_state::<crate::deeplink::PendingInvite>()?.take()
+}
+
+/// The canonical invite in text read from a QR code. Only a `scrip://pair/...` link (or the bare
+/// ticket) is accepted, using the same parser as a `scrip://` link; anything else is refused
+/// before the window fills its join form.
+#[tauri::command]
+fn check_invite(text: String) -> CommandResult<String> {
+    crate::deeplink::invite_from_text(&text)
+        .map_err(|_| CommandError::failed("That QR code is not a Scrip invite."))
 }
 
 /// Settings kept on this device only, for the phone settings dialog.

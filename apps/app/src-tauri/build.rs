@@ -21,6 +21,7 @@ fn main() {
         "answer_pairing",
         "cancel_pairing",
         "take_invite",
+        "check_invite",
         "copy_text",
         "open_link",
         "mobile_settings",

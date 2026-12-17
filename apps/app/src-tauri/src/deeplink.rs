@@ -167,6 +167,31 @@ fn import_link(url: &url::Url) -> Result<Link, LinkError> {
     Ok(Link::Import)
 }
 
+/// The canonical invite in text scanned from a QR code: a `scrip://pair/...` link, or the ticket
+/// itself (an older invite carries no prefix). The ticket is decoded and re-encoded, so the
+/// window only ever shows a well-formed invite; anything else is [`LinkError::BadInvite`].
+pub fn invite_from_text(input: &str) -> Result<String, LinkError> {
+    let text = input.trim();
+    if text.is_empty() {
+        return Err(LinkError::Empty);
+    }
+    if text.len() > MAX_LINK_LEN {
+        return Err(LinkError::TooLong);
+    }
+    if text.starts_with("scrip:") {
+        return match parse(text)? {
+            Link::Pair { ticket } => Ok(ticket),
+            _ => Err(LinkError::BadInvite),
+        };
+    }
+    // A bare base64url body (an invite shown as text and copied into a QR) gains the prefix, the
+    // same way `pairInviteLink` does in the window.
+    PairingTicket::decode(&format!("{TICKET_PREFIX}{text}"))
+        .map_err(|_| LinkError::BadInvite)?
+        .encode()
+        .map_err(|_| LinkError::BadInvite)
+}
+
 /// The invite a link opened before the window was ready. One is enough: a newer link replaces
 /// an older one, and taking it clears it.
 #[derive(Default)]
@@ -304,6 +329,35 @@ mod tests {
             Link::Drop { text: "+".into() }
         );
         Ok(())
+    }
+
+    #[test]
+    fn scanned_invites_may_be_a_link_or_a_bare_ticket() -> Result<(), Box<dyn std::error::Error>> {
+        let ticket = invite()?;
+        assert_eq!(invite_from_text(&ticket)?, ticket);
+        assert_eq!(invite_from_text(&format!(" \n{ticket}\n"))?, ticket);
+        let bare = ticket
+            .strip_prefix(TICKET_PREFIX)
+            .ok_or("the ticket has no prefix")?;
+        assert_eq!(invite_from_text(bare)?, ticket);
+        Ok(())
+    }
+
+    #[test]
+    fn scanned_non_invites_are_refused() {
+        for bad in [
+            "",
+            " \n\t ",
+            "https://example.com",
+            "scrip://drop?payload=x",
+            "scrip://pair/",
+            "scrip://pair/AAAA",
+            "scrip://pair/abc?query=1",
+            "not a ticket",
+            "abc",
+        ] {
+            assert!(invite_from_text(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

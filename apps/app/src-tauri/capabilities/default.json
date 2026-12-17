@@ -23,6 +23,7 @@
     "allow-answer-pairing",
     "allow-cancel-pairing",
     "allow-take-invite",
+    "allow-check-invite",
     "allow-copy-text",
     "allow-open-link",
     "allow-mobile-settings",

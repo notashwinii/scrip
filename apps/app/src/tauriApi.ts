@@ -11,6 +11,7 @@ import type {
 import { toApiError } from "@scrip/ui";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { Format, scan } from "@tauri-apps/plugin-barcode-scanner";
 
 /** What the native side sends while pairing (`PairingEvent` in src-tauri/src/view.rs). */
 export type PairingEvent =
@@ -125,13 +126,34 @@ export async function watchInvites(
 }
 
 /**
+ * Opens the camera for an invite QR code. Closing the scanner is a cancel (`null`); the text then
+ * goes through the native invite parser (`check_invite`), so only a Scrip invite is returned and
+ * a different code is reported as an error.
+ */
+async function scanInvite(): Promise<string | null> {
+  let content: string;
+  try {
+    const scanned = await scan({ formats: [Format.QRCode] });
+    content = scanned.content;
+  } catch (error) {
+    // The plugin rejects with "cancelled" when the person closes the scanner.
+    if (error === "cancelled" || (error instanceof Error && error.message === "cancelled")) {
+      return null;
+    }
+    throw toApiError(error);
+  }
+  return call<string>("check_invite", { text: content });
+}
+
+/**
  * The app's implementation: every call is a command handled by the app's native side, which
  * talks to `scripd` on the desktop and runs the service itself on phones (`embedded`). The
  * commands are the same on both.
  */
 export function createTauriApi(options: { readonly embedded?: boolean } = {}): ScripApi {
+  const embedded = options.embedded === true;
   return {
-    embedded: options.embedded === true,
+    embedded,
     connect: () => call<Status>("connect"),
     status: () => call<Status>("status"),
     devices: () => call<Device[]>("devices"),
@@ -165,5 +187,7 @@ export function createTauriApi(options: { readonly embedded?: boolean } = {}): S
       await call<boolean>("answer_pairing", { session, approve });
     },
     cancelPairing: (session) => call<void>("cancel_pairing", { session }),
+    // Only a phone has a camera, and only a phone runs the UI's join form with scanning on.
+    ...(embedded ? { scanInvite } : {}),
   };
 }
