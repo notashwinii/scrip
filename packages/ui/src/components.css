@@ -851,17 +851,6 @@
     }
   }
 
-  /*
-   * iOS Safari and WKWebView zoom the page when a field with a computed font-size under 16px
-   * takes focus. Touch and small screens get at least 16px; pinch-zoom is left alone (the
-   * viewport never sets maximum-scale or user-scalable=no).
-   */
-  @media (pointer: coarse), (max-width: 40rem) {
-    :root :is(input, textarea, select) {
-      font-size: max(16px, 1em);
-    }
-  }
-
   @media (prefers-reduced-motion: reduce) {
     .item-card,
     .device-avatar,
@@ -938,5 +927,19 @@
     .dialog-backdrop {
       backdrop-filter: none;
     }
+  }
+}
+
+/*
+ * iOS Safari and WKWebView zoom the page when a field with a computed font-size under 16px
+ * takes focus. Touch and small screens get at least 16px. This rule sits outside every cascade
+ * layer on purpose: utility classes such as `text-[12px]` live in a later layer and would
+ * otherwise win, which is how the invite field kept zooming. The guest page leaves pinch-zoom
+ * alone (no maximum-scale, which Android Chrome would honour); the app's own viewport adds
+ * maximum-scale=1 as a second guard, since an app window has no use for pinch-zoom.
+ */
+@media (pointer: coarse), (max-width: 40rem) {
+  :root :is(input, textarea, select) {
+    font-size: max(16px, 1em) !important;
   }
 }

@@ -216,6 +216,20 @@ describe("page hardening", () => {
       expect(source, css).toMatch(/@media \(pointer: coarse\), \(max-width: 40rem\)/);
       expect(source, css).toMatch(/font-size:\s*max\(16px, 1em\)/);
     }
+    // The shared rule must sit outside every cascade layer: a utility class like `text-[12px]`
+    // lives in a later layer and would otherwise override it (the invite field did).
+    const shared = read("../../../packages/ui/src/components.css").replace(/\/\*[\s\S]*?\*\//g, "");
+    const rule = shared.indexOf("max(16px, 1em) !important");
+    expect(rule).toBeGreaterThan(-1);
+    let depth = 0;
+    for (const ch of shared.slice(
+      0,
+      shared.lastIndexOf("@media (pointer: coarse), (max-width: 40rem)", rule),
+    )) {
+      if (ch === "{") depth += 1;
+      if (ch === "}") depth -= 1;
+    }
+    expect(depth).toBe(0);
     // Pinch-zoom stays available: no maximum-scale and no user-scalable=no.
     for (const page of ["../r/index.html", "../index.html"]) {
       expect(read(page), page).not.toMatch(/maximum-scale|user-scalable=no/i);
