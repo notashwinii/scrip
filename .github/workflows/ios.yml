@@ -56,21 +56,13 @@ jobs:
         run: cargo clippy --locked --target aarch64-apple-ios -p scrip-app -- -D warnings
       - name: Generate the Xcode project
         run: pnpm --filter @scrip/app tauri ios init --ci
-      - name: Build the app without signing
-        working-directory: apps/app/src-tauri/gen/apple
+      - name: Build the unsigned IPA
+        run: pnpm --filter @scrip/app tauri ios build --no-sign --target aarch64 --ci
+      - name: Collect the IPA
         run: |
-          project=$(ls -d ./*.xcodeproj | head -n 1)
-          scheme=$(xcodebuild -list -json -project "$project" | jq -r '.project.schemes[] | select(endswith("_iOS"))' | head -n 1)
-          echo "project=$project scheme=$scheme"
-          xcodebuild -project "$project" -scheme "$scheme" -configuration release \
-            -sdk iphoneos -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/scrip.xcarchive" \
-            archive CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
-      - name: Package the unsigned IPA
-        run: |
-          app=$(ls -d "$RUNNER_TEMP"/scrip.xcarchive/Products/Applications/*.app | head -n 1)
-          mkdir -p "$RUNNER_TEMP/ipa/Payload"
-          cp -R "$app" "$RUNNER_TEMP/ipa/Payload/"
-          (cd "$RUNNER_TEMP/ipa" && zip -qry ../Scrip-unsigned.ipa Payload)
+          ipa=$(find apps/app/src-tauri/gen/apple/build -name '*.ipa' | head -n 1)
+          test -n "$ipa"
+          cp "$ipa" "$RUNNER_TEMP/Scrip-unsigned.ipa"
           ls -l "$RUNNER_TEMP/Scrip-unsigned.ipa"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
