@@ -66,6 +66,10 @@ describe("createTauriApi", () => {
     expect(invoke).toHaveBeenLastCalledWith("feed", { query: "wifi", limit: null });
     await api.addText("hi");
     expect(invoke).toHaveBeenLastCalledWith("add_text", { text: "hi" });
+    await api.addFiles?.();
+    expect(invoke).toHaveBeenLastCalledWith("add_files", { photos: false });
+    await api.addFiles?.(true);
+    expect(invoke).toHaveBeenLastCalledWith("add_files", { photos: true });
     await api.pin("abcd", true);
     expect(invoke).toHaveBeenLastCalledWith("pin", { id: "abcd", pinned: true });
     await api.burn("abcd");

@@ -115,8 +115,13 @@ fn toggle_window(app: &AppHandle) {
     }
 }
 
-/// Asks for files in the system dialog and adds each; stops at the first that fails.
-pub(crate) async fn add_files(app: &AppHandle, scrip: &Scrip) -> CommandResult<Vec<ItemView>> {
+/// Asks for files in the system dialog and adds each; stops at the first that fails. Desktops
+/// have one picker, so `_photos` changes nothing here.
+pub(crate) async fn add_files(
+    app: &AppHandle,
+    scrip: &Scrip,
+    _photos: bool,
+) -> CommandResult<Vec<ItemView>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()

@@ -15,7 +15,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tauri::{AppHandle, Manager};
-use tauri_plugin_dialog::{DialogExt, FilePath, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_dialog::{
+    DialogExt, FilePath, MessageDialogButtons, MessageDialogKind, PickerMode,
+};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::commands::Scrip;
@@ -47,15 +49,23 @@ pub(crate) fn inbox_dir(app: &AppHandle) -> Option<PathBuf> {
         .map(|documents| documents.join("Inbox"))
 }
 
-/// Lets the person pick files in the system picker and adds each; stops at the first failure.
-pub(crate) async fn add_files(app: &AppHandle, scrip: &Scrip) -> CommandResult<Vec<ItemView>> {
+/// Lets the person pick files (or, with `photos`, photos and videos in the system photo picker,
+/// which needs no library permission) and adds each; stops at the first failure.
+pub(crate) async fn add_files(
+    app: &AppHandle,
+    scrip: &Scrip,
+    photos: bool,
+) -> CommandResult<Vec<ItemView>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("Add files")
-        .pick_files(move |picked| {
-            let _ = tx.send(picked);
-        });
+    let picker = app.dialog().file().set_title("Add files");
+    let picker = if photos {
+        picker.set_picker_mode(PickerMode::Media)
+    } else {
+        picker.set_picker_mode(PickerMode::Document)
+    };
+    picker.pick_files(move |picked| {
+        let _ = tx.send(picked);
+    });
     let picked = rx.await.ok().flatten().unwrap_or_default();
     let mut added = Vec::with_capacity(picked.len());
     for file in picked {

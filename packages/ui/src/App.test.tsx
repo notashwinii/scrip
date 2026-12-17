@@ -347,7 +347,31 @@ describe("ScripApp", () => {
     expect(await screen.findByText("No clips yet")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Add files" }));
     expect(addFiles).toHaveBeenCalledTimes(1);
+    expect(addFiles).toHaveBeenCalledWith(false);
     expect(await screen.findByText("File added")).toBeInTheDocument();
+  });
+
+  it("offers Photos and Files on phones, and Escape closes the choice", async () => {
+    markWalkthroughSeen();
+    const user = userEvent.setup();
+    const base = createMockApi();
+    const addFiles = vi.fn(async () => [await base.addText("from-photos")]);
+    render(<ScripApp api={{ ...base, addFiles, embedded: true }} pollMs={NO_POLL} />);
+    expect(await screen.findByText("No clips yet")).toBeInTheDocument();
+    const attach = screen.getByRole("button", { name: "Attach" });
+    await user.click(attach);
+    expect(attach).toHaveAttribute("aria-expanded", "true");
+    // The menu that just opened takes focus, so the keyboard lands in it.
+    expect(screen.getByRole("menuitem", { name: "Photos" })).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu", { name: "Attach" })).toBeNull();
+    await user.click(attach);
+    await user.click(screen.getByRole("menuitem", { name: "Photos" }));
+    expect(addFiles).toHaveBeenLastCalledWith(true);
+    expect(screen.queryByRole("menu", { name: "Attach" })).toBeNull();
+    await user.click(attach);
+    await user.click(screen.getByRole("menuitem", { name: "Files" }));
+    expect(addFiles).toHaveBeenLastCalledWith(false);
   });
 
   it("shows the walkthrough once the app is ready, not while connecting", async () => {

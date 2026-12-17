@@ -239,12 +239,12 @@ export function ScripApp({
     }
   }
 
-  async function addFiles() {
+  async function addFiles(photos: boolean) {
     if (api.addFiles === undefined) {
       return;
     }
     try {
-      const added = await api.addFiles();
+      const added = await api.addFiles(photos);
       if (added.length > 0) {
         push(added.length === 1 ? "File added" : `${added.length} files added`);
         void loadFeed();
@@ -381,6 +381,7 @@ export function ScripApp({
               inputRef={composerInput}
               onAdd={add}
               onAddFiles={api.addFiles === undefined ? undefined : addFiles}
+              offerPhotos={api.embedded === true}
             />
             <Scratchpad remote={pad} onSave={savePad} />
             <Feed

@@ -137,7 +137,7 @@ export function createTauriApi(options: { readonly embedded?: boolean } = {}): S
     devices: () => call<Device[]>("devices"),
     feed: (query) => call<Item[]>("feed", { query: query ?? null, limit: null }),
     addText: (text) => call<Item>("add_text", { text }),
-    addFiles: () => call<Item[]>("add_files"),
+    addFiles: (photos) => call<Item[]>("add_files", { photos: photos === true }),
     pin: (id, pinned) => call<void>("pin", { id, pinned }),
     burn: (id) => call<void>("burn", { id }),
     pad: () => call<string>("pad"),

@@ -117,7 +117,8 @@ export interface ScripApi {
   /** A lone http(s) URL becomes a link, anything else text. */
   addText(text: string): Promise<Item>;
   /** Lets the person pick files to add; absent where that is not possible. */
-  addFiles?(): Promise<Item[]>;
+  /** `photos` opens the system photo picker on phones (desktops have one picker). */
+  addFiles?(photos?: boolean): Promise<Item[]>;
   pin(id: string, pinned: boolean): Promise<void>;
   burn(id: string): Promise<void>;
   pad(): Promise<string>;

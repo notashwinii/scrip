@@ -137,10 +137,15 @@ async fn add_text(scrip: State<'_, Scrip>, text: String) -> CommandResult<ItemVi
     scrip.add_text(text).await
 }
 
-/// Asks for files in the system picker and adds each.
+/// Asks for files in the system picker and adds each. On phones, `photos` opens the system
+/// photo picker instead of the document picker (it needs no photo-library permission).
 #[tauri::command]
-async fn add_files(app: AppHandle, scrip: State<'_, Scrip>) -> CommandResult<Vec<ItemView>> {
-    platform::add_files(&app, &scrip).await
+async fn add_files(
+    app: AppHandle,
+    scrip: State<'_, Scrip>,
+    photos: Option<bool>,
+) -> CommandResult<Vec<ItemView>> {
+    platform::add_files(&app, &scrip, photos.unwrap_or(false)).await
 }
 
 #[tauri::command]

@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tauri::plugin::{PluginHandle, TauriPlugin};
 use tauri::{AppHandle, Manager, Wry};
-use tauri_plugin_dialog::{DialogExt, FilePath};
+use tauri_plugin_dialog::{DialogExt, FilePath, PickerMode};
 use tauri_plugin_fs::{FsExt, OpenOptions};
 
 use crate::backend::FileSource;
@@ -107,9 +107,20 @@ pub(crate) async fn take_shares(app: AppHandle) {
 
 /// Lets the person pick files in the system picker and adds each. Files that cannot be added
 /// are reported in a toast; if none could, the reason is the error.
-pub(crate) async fn add_files(app: &AppHandle, scrip: &Scrip) -> CommandResult<Vec<ItemView>> {
+/// With `photos`, the system photo picker opens instead (no media permission needed).
+pub(crate) async fn add_files(
+    app: &AppHandle,
+    scrip: &Scrip,
+    photos: bool,
+) -> CommandResult<Vec<ItemView>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog().file().pick_files(move |picked| {
+    let picker = app.dialog().file();
+    let picker = if photos {
+        picker.set_picker_mode(PickerMode::Media)
+    } else {
+        picker.set_picker_mode(PickerMode::Document)
+    };
+    picker.pick_files(move |picked| {
         let _ = tx.send(picked);
     });
     let picked = rx.await.ok().flatten().unwrap_or_default();
