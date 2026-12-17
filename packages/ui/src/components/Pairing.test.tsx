@@ -7,13 +7,18 @@ import { createMockApi } from "../mock.js";
 import { PairingDialog } from "./Pairing.js";
 import { qrPath } from "./QrCode.js";
 
+/** How a test's fake camera behaves: an invite, a cancel, or something else entirely. */
+type Scanner = (() => Promise<string | null>) | undefined;
+
 /** An api whose pairing calls the test drives by hand. */
-function manualApi() {
+function manualApi(options: { readonly embedded?: boolean; readonly scanInvite?: Scanner } = {}) {
   let handlers: PairingHandlers | null = null;
   let finish: ((value: unknown) => void) | null = null;
   let fail: ((error: unknown) => void) | null = null;
   const api: ScripApi = {
     ...createMockApi(),
+    embedded: options.embedded === true,
+    ...(options.scanInvite === undefined ? {} : { scanInvite: options.scanInvite }),
     invite: vi.fn((_session: string, h: PairingHandlers) => {
       handlers = h;
       return new Promise<{ peerName: string }>((resolve, reject) => {
@@ -163,6 +168,73 @@ describe("PairingDialog", () => {
     m.finish({ synced: false });
     expect(await screen.findByText(/sync is finishing/i)).toBeInTheDocument();
     expect(props.onPaired).toHaveBeenCalled();
+  });
+
+  it("scans an invite QR code on a phone and fills the join form", async () => {
+    const user = userEvent.setup();
+    const scanInvite = vi.fn(async () => "scrip://pair/scanned");
+    const m = manualApi({ embedded: true, scanInvite });
+    renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Join with an invite" }));
+    await user.click(screen.getByRole("button", { name: "Scan QR code" }));
+    await waitFor(() =>
+      expect(screen.getByLabelText("Invite from the other device")).toHaveValue(
+        "scrip://pair/scanned",
+      ),
+    );
+    expect(scanInvite).toHaveBeenCalledTimes(1);
+    // A scan only fills the form; the person still presses Join.
+    expect(m.api.join).not.toHaveBeenCalled();
+  });
+
+  it("says a scanned code is not an invite and keeps what was typed", async () => {
+    const user = userEvent.setup();
+    const scanInvite = vi.fn(async () => {
+      throw new ApiError("failed", "That QR code is not a Scrip invite.");
+    });
+    const m = manualApi({ embedded: true, scanInvite });
+    renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Join with an invite" }));
+    const field = screen.getByLabelText("Invite from the other device");
+    await user.type(field, "scrip://pair/typed");
+    await user.click(screen.getByRole("button", { name: "Scan QR code" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("not a Scrip invite");
+    expect(field).toHaveValue("scrip://pair/typed");
+  });
+
+  it("leaves the form alone when the scanner is closed", async () => {
+    const user = userEvent.setup();
+    const scanInvite = vi.fn(async () => null);
+    const m = manualApi({ embedded: true, scanInvite });
+    renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Join with an invite" }));
+    await user.click(screen.getByRole("button", { name: "Scan QR code" }));
+    await waitFor(() => expect(scanInvite).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByLabelText("Invite from the other device")).toHaveValue("");
+  });
+
+  it("offers QR scanning only where the app can open the camera", async () => {
+    const user = userEvent.setup();
+    // A desktop window (or the browser) provides no scanner.
+    const desktop = manualApi({ embedded: false, scanInvite: vi.fn() });
+    const view = render(
+      <PairingDialog
+        api={desktop.api}
+        paired={false}
+        onClose={vi.fn()}
+        onPaired={vi.fn()}
+        onCopy={vi.fn()}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Join with an invite" }));
+    expect(screen.queryByRole("button", { name: "Scan QR code" })).toBeNull();
+    view.unmount();
+
+    // A phone build without the plugin also has no button.
+    renderDialog(manualApi({ embedded: true }).api);
+    await user.click(screen.getByRole("button", { name: "Join with an invite" }));
+    expect(screen.queryByRole("button", { name: "Scan QR code" })).toBeNull();
   });
 
   it("opens a link's invite in the form and still waits for the code", async () => {

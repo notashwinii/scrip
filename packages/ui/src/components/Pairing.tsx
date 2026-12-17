@@ -32,9 +32,9 @@ export interface PairingDialogProps {
 
 /**
  * Adding a device. The inviting device shows an invite (text and QR); the joining device pastes
- * it. Both then show the same six-digit code at the same time, and the person confirms on each
- * that they match. When the app asks in a system dialog (`native`), the window leaves the code to
- * that dialog instead of showing it a second time.
+ * it or, on a phone, scans it. Both then show the same six-digit code at the same time, and the
+ * person confirms on each that they match. When the app asks in a system dialog (`native`), the
+ * window leaves the code to that dialog instead of showing it a second time.
  */
 export function PairingDialog({
   api,
@@ -55,6 +55,7 @@ export function PairingDialog({
     return { at: "choose" };
   });
   const [ticketInput, setTicketInput] = useState(initialTicket?.trim() ?? "");
+  const [scanning, setScanning] = useState(false);
   const [showCode, setShowCode] = useState(false);
   const [expiresAtMs, setExpiresAtMs] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(Date.now);
@@ -195,6 +196,35 @@ export function PairingDialog({
       const e = toApiError(error);
       if (finish(id) && e.kind !== "cancelled") {
         show({ at: "join-form", error: e.message });
+      }
+    }
+  }
+
+  /**
+   * Scans an invite on a phone. The scanner opens only on this tap (never on open), and only an
+   * invite fills the form: the native side parses the text with the same parser as a
+   * `scrip://pair/...` link, so anything else is shown as an error and leaves the field alone.
+   */
+  async function scan() {
+    const scanInvite = api.scanInvite;
+    if (scanInvite === undefined || scanning) {
+      return;
+    }
+    setScanning(true);
+    try {
+      const scanned = await scanInvite();
+      if (live.current && scanned !== null) {
+        setTicketInput(scanned.trim());
+        show({ at: "join-form", error: null });
+      }
+    } catch (error) {
+      const e = toApiError(error);
+      if (live.current) {
+        show({ at: "join-form", error: e.message });
+      }
+    } finally {
+      if (live.current) {
+        setScanning(false);
       }
     }
   }
@@ -365,6 +395,16 @@ export function PairingDialog({
             <p id={`${inputId}-error`} role="alert" className="text-[13px] text-ink">
               {step.error}
             </p>
+          )}
+          {api.embedded === true && api.scanInvite !== undefined && (
+            <button
+              type="button"
+              className="btn w-full"
+              disabled={scanning}
+              onClick={() => void scan()}
+            >
+              {scanning ? "Opening the camera…" : "Scan QR code"}
+            </button>
           )}
           <p className="text-[12px] text-muted">This device must have no clips yet.</p>
           <div className="flex gap-2">

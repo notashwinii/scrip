@@ -139,6 +139,11 @@ export interface ScripApi {
   setAutoAddCopied?(on: boolean): Promise<void>;
   /** Asks where to save a file item and saves it; `null` if the person cancelled. */
   saveFile?(id: string): Promise<string | null>;
+  /**
+   * On a phone: opens the camera to scan an invite QR code, returning the canonical invite, or
+   * `null` if the person closed the scanner. Fails when the code is not a Scrip invite.
+   */
+  scanInvite?(): Promise<string | null>;
   copyText(text: string): Promise<void>;
   openLink(url: string): Promise<void>;
   /**
