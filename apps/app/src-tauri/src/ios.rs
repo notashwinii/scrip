@@ -4,12 +4,12 @@
 //! the person opens "in Scrip" (`CFBundleDocumentTypes`), and "Send to Scrip" (an App Intent)
 //! leaves its payload in the app's outbox and opens the app (see [`crate::outbox`]).
 //!
-//! - **The clipboard** goes through the Swift plugin (`ios/Swift/ScripNativePlugin.swift`), not
-//!   through a generic clipboard API: the native side checks `hasStrings`/`hasImages` before
-//!   reading (so an empty clipboard costs no paste prompt), and every write is local-only
-//!   (`UIPasteboard.OptionsKey.localOnly`), so what Scrip copies does not follow the person to
-//!   another device through Universal Clipboard. An image is handed over as a file in the app's
-//!   cache (see [`crate::clipboard_image`]).
+//! - **The clipboard** goes through the Swift plugin
+//!   (`ios/Plugin/Sources/ScripNativePlugin.swift`), not through a generic clipboard API: the
+//!   native side checks `hasStrings`/`hasImages` before reading (so an empty clipboard costs no
+//!   paste prompt), and every write is local-only (`UIPasteboard.OptionsKey.localOnly`), so what
+//!   Scrip copies does not follow the person to another device through Universal Clipboard. An
+//!   image is handed over as a file in the app's cache (see [`crate::clipboard_image`]).
 //! - **Opened documents and the Inbox** are confirmed in a system dialog before anything is read
 //!   or saved; so is what the outbox holds. A file the system opened in place may be
 //!   security-scoped: if it cannot be read without a scope the import reports that, and the Inbox
@@ -83,7 +83,7 @@ pub(crate) fn outbox_dir(app: &AppHandle) -> Option<PathBuf> {
 }
 
 /// The outbox inside the app's data directory `data`; the Swift side names the same directory
-/// (see `Outbox.directory` in `ios/Swift/SendToScripIntent.swift`).
+/// (see `Outbox.directory` in `ios/AppIntents/SendToScripIntent.swift`).
 pub(crate) fn outbox_in(data: &std::path::Path) -> PathBuf {
     data.join("outbox")
 }

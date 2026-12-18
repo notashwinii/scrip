@@ -2,14 +2,7 @@
 //! `capabilities/default.json`); anything not granted cannot be invoked from the frontend.
 
 fn main() {
-    // On iOS the app's own Swift (`ios/Swift`) is compiled by Xcode into the app target, so the
-    // `init_plugin_scrip_native` that `ios::plugin` calls only exists when the app itself links.
-    // Cargo still builds this crate's `cdylib` for the same target, and that link would fail on
-    // that one symbol; leaving it to be resolved when something loads the dylib is harmless,
-    // because iOS runs the static library the app links, never the dylib.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
-        println!("cargo::rustc-link-arg-cdylib=-Wl,-undefined,dynamic_lookup");
-    }
+    link_ios_plugin();
     let commands = &[
         "connect",
         "status",
@@ -53,4 +46,56 @@ fn main() {
     if let Err(e) = tauri_build::try_build(attributes) {
         println!("cargo::error={e}");
     }
+}
+
+/// Builds the Swift half of the iOS plugin (`ios/Plugin`) and links it into this library, which
+/// is how `ios::plugin`'s `init_plugin_scrip_native` gets a definition. A Swift package reaches
+/// another one by path, so Tauri's Swift API (exported by the `tauri` crate) is copied next to
+/// the package first; both are build output and stay out of git.
+///
+/// `link_apple_library` is Tauri's own way of building a Swift package for iOS (it is the code
+/// behind every plugin's Swift half): it drops the `SDKROOT` the iOS build sets, which SwiftPM
+/// would otherwise use for the package manifest as well.
+fn link_ios_plugin() {
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("ios") {
+            return;
+        }
+        let Ok(api) = std::env::var("DEP_TAURI_IOS_LIBRARY_PATH") else {
+            println!("cargo::error=the `tauri` crate did not export its iOS Swift API path");
+            return;
+        };
+        let package = std::path::Path::new("ios/Plugin");
+        let api_copy = std::path::Path::new("ios").join(".tauri").join("tauri-api");
+        println!("cargo::rerun-if-changed={}", package.display());
+        println!("cargo::rerun-if-changed={api}");
+        if let Err(e) = copy_tree(std::path::Path::new(&api), &api_copy) {
+            println!("cargo::error=cannot copy the Tauri Swift API: {e}");
+            return;
+        }
+        tauri_utils::build::link_apple_library("ScripPlugin", package);
+    }
+}
+
+/// Copies the files of `from` into `to`, replacing what was there. A Swift package needs no
+/// tests or build leftovers from the package it copies.
+#[cfg(target_os = "macos")]
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    const SKIP: [&str; 3] = ["Tests", ".build", "Package.resolved"];
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        if SKIP.contains(&entry.file_name().to_string_lossy().as_ref()) {
+            continue;
+        }
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
