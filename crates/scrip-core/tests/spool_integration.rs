@@ -1033,6 +1033,18 @@ async fn a_removal_reaches_a_stale_member_through_the_old_mailbox() -> Result<()
         })
         .await?
     );
+    // B knows of the removal but not the new secret yet: it seals nothing new with the old
+    // one, which the removed device still holds.
+    add(
+        &b,
+        NewItem::Text {
+            text: "after the removal".into(),
+        },
+    )
+    .await?;
+    assert!(!with_engine(&b.engine, |e| Ok(e.spool_upload_allowed())).await?);
+    let pushed = spool.push(&b.engine, b.node.blobs()).await?;
+    assert_eq!(pushed.envelopes, 0, "{pushed:?}");
 
     // A signed record from a device that is not a member changes nothing, even when a member
     // delivers it through the spool.

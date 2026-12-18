@@ -973,6 +973,14 @@ impl Engine {
         self.ledger.tip()
     }
 
+    /// Whether this device may upload to the spool: only while it holds the secret of the
+    /// latest adopted epoch. A device that learned of a removal (or a contested epoch) without
+    /// the new secret yet would otherwise keep sealing new clips with a secret the removed
+    /// device still holds; it only reads until a handshake brings the new secret.
+    pub fn spool_upload_allowed(&self) -> bool {
+        self.ledger.tip() <= self.mesh_epoch()
+    }
+
     /// The secret of one epoch, if this device still holds it.
     pub fn secret_at(&self, epoch: u64) -> Option<[u8; 32]> {
         self.secrets.get(&epoch).copied()

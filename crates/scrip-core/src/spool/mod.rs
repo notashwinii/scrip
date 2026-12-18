@@ -737,9 +737,15 @@ impl Spool {
     }
 
     /// Uploads what the mesh has not seen from this device yet (see the module docs). Returns
-    /// at once with an error while backing off after a refusal.
+    /// at once with an error while backing off after a refusal, and uploads nothing while the
+    /// ledger is ahead of the secret this device holds.
     pub async fn push(&self, engine: &SharedEngine, blobs: &BlobStore) -> Result<PushReport> {
         self.check_backoff()?;
+        if !with_engine(engine, |e| Ok(e.spool_upload_allowed())).await? {
+            // The ledger moved past the secret this device holds: nothing new is sealed with a
+            // secret a removed device may still hold.
+            return Ok(PushReport::default());
+        }
         let id = identity(engine).await?;
         let target = self.url().target(id.keys.epoch);
         let budget = MAX_ENVELOPES_PER_PUSH * (MAX_BODY_LEN - BODY_MARGIN);
@@ -761,6 +767,11 @@ impl Spool {
         pending: crate::engine::Outbox,
     ) -> Result<PushReport> {
         self.check_backoff()?;
+        if !with_engine(engine, |e| Ok(e.spool_upload_allowed())).await? {
+            // The ledger moved past the secret this device holds: nothing new is sealed with a
+            // secret a removed device may still hold.
+            return Ok(PushReport::default());
+        }
         let id = identity(engine).await?;
         let target = self.url().target(id.keys.epoch);
         let budget = MAX_ENVELOPES_PER_PUSH * (MAX_BODY_LEN - BODY_MARGIN);

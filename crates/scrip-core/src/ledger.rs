@@ -466,6 +466,8 @@ impl Ledger {
 
     /// Devices whose records are worth waiting for: members at some adopted epoch, and devices
     /// admitted by one (followed through waiting admissions too).
+    /// A removed device is never known: its records go to the strangers' pool, and only a
+    /// same-epoch counter-removal of its own is still judged (see [`Ledger::may_compete`]).
     fn known_signers(&self) -> BTreeSet<DeviceId> {
         let mut known: BTreeSet<DeviceId> = self
             .steps
@@ -473,10 +475,13 @@ impl Ledger {
             .flat_map(|s| s.active.iter().copied())
             .collect();
         known.extend(self.admissions.values().map(|a| a.device));
+        for revoked in &self.revoked {
+            known.remove(revoked);
+        }
         loop {
             let before = known.len();
             for record in self.pending_admissions.values() {
-                if known.contains(&record.admitted_by) {
+                if known.contains(&record.admitted_by) && !self.revoked.contains(&record.device) {
                     known.insert(record.device);
                 }
             }
@@ -516,7 +521,10 @@ impl Ledger {
         let ready: Vec<RecordId> = self
             .strange_removals
             .iter()
-            .filter(|(_, r)| known.contains(&r.signer))
+            .filter(|(_, r)| {
+                known.contains(&r.signer)
+                    || (self.revoked.contains(&r.signer) && self.may_compete(r))
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in ready {
@@ -537,7 +545,11 @@ impl Ledger {
 
     /// Whether an admission can be stored now, must wait, or is worthless.
     fn admission_fate(&self, record: &AdmissionRecord) -> Fate {
-        if self.admissions.len() >= MAX_STORED_ADMISSIONS || record.epoch < self.checkpoint.epoch {
+        if self.admissions.len() >= MAX_STORED_ADMISSIONS
+            || record.epoch < self.checkpoint.epoch
+            || record.epoch > self.tip().saturating_add(MAX_CHAIN_EPOCHS as u64)
+            || self.revoked.contains(&record.admitted_by)
+        {
             return Fate::Drop;
         }
         if record.is_genesis() {
@@ -592,7 +604,17 @@ impl Ledger {
 
     /// Whether a removal record can be stored now, must wait, or is worthless.
     fn removal_fate(&self, record: &RemovalRecord) -> Fate {
-        if self.removals.len() >= MAX_STORED_REMOVALS || record.epoch <= self.checkpoint.epoch {
+        if self.removals.len() >= MAX_STORED_REMOVALS
+            || record.epoch <= self.checkpoint.epoch
+            || record.epoch > self.tip().saturating_add(MAX_CHAIN_EPOCHS as u64)
+        {
+            return Fate::Drop;
+        }
+        // A removed device's records are worthless, except a counter-removal for the epoch it
+        // was removed in while that epoch is still the tip (judged as a mutual removal).
+        if self.revoked.contains(&record.signer)
+            && !(record.epoch <= self.tip() && self.may_compete(record))
+        {
             return Fate::Drop;
         }
         let Some(before) = self.step(record.epoch - 1) else {

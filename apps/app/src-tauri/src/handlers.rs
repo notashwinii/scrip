@@ -218,8 +218,11 @@ async fn remove_device(
             "use Leave this mesh to remove this device",
         ));
     }
+    // Names are shared metadata any member can edit, so the dialog also shows the id ending
+    // the person can check against the device itself.
+    let short = &found.node_id[found.node_id.len().saturating_sub(8)..];
     let text = format!(
-        "{} will stop syncing. It keeps the clips it already has.",
+        "{} ({short}) will stop syncing. It keeps the clips it already has.",
         if found.name.is_empty() {
             "This device"
         } else {
