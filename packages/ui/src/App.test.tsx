@@ -44,6 +44,16 @@ describe("ScripApp", () => {
     expect(await screen.findByText("No clips match “nothing like it”")).toBeInTheDocument();
   });
 
+  it("does not refetch the feed after connecting when search has not changed", async () => {
+    const api = createMockApi({ seed: true });
+    const feed = vi.spyOn(api, "feed");
+    render(<ScripApp api={api} pollMs={NO_POLL} />);
+    await clips();
+    expect(feed).toHaveBeenCalledTimes(1);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(feed).toHaveBeenCalledTimes(1);
+  });
+
   it("adds a clip with Enter", async () => {
     const user = userEvent.setup();
     const api = createMockApi();

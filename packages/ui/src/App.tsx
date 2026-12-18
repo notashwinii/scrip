@@ -208,10 +208,11 @@ export function ScripApp({
     };
   }, [up, pollMs, refresh, now]);
 
-  // Searching: wait for a pause in typing.
+  // Searching: wait for a pause in typing; the initial load on connect runs in `refresh`.
   useEffect(() => {
+    const prev = query$.current;
     query$.current = query;
-    if (!up) {
+    if (!up || query === prev) {
       return;
     }
     const timer = setTimeout(() => void loadFeed(), 150);
