@@ -119,8 +119,8 @@ export interface ScripApi {
    */
   readonly embedded?: boolean;
   /**
-   * The implementation asks for a remove or leave in a system dialog (the app does this on the
-   * desktop), so the window must not show its own confirmation.
+   * The implementation asks for a remove or leave in a system dialog (the app does this on every
+   * platform), so the window must not show its own confirmation.
    */
   readonly nativeConfirm?: boolean;
   /** Makes sure the service answers (the desktop app may start `scripd`), then its status. */

@@ -201,7 +201,10 @@ describe("SettingsDialog device removal", () => {
     await user.click(await screen.findByRole("button", { name: "Remove pixel-8" }));
     const dialog = screen.getByRole("alertdialog", { name: "Remove device?" });
     expect(
-      within(dialog).getByText("pixel-8 will stop syncing. It keeps the clips it already has."),
+      // Names are shared and editable, so the id ending the person can check is shown too.
+      within(dialog).getByText(
+        "pixel-8 (b2b2b2b2) will stop syncing. It keeps the clips it already has.",
+      ),
     ).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "Remove" }));
 

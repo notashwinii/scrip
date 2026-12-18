@@ -432,8 +432,8 @@ export function SettingsDialog({
       {confirmRemove !== null && (
         <Dialog title="Remove device?" role="alertdialog" onClose={() => setConfirmRemove(null)}>
           <p className="mb-4 text-[14px] break-words text-ink">
-            {confirmRemove.name || "This device"} will stop syncing. It keeps the clips it already
-            has.
+            {confirmRemove.name || "This device"} ({confirmRemove.nodeId.slice(-8)}) will stop
+            syncing. It keeps the clips it already has.
           </p>
           <div className="flex justify-end gap-2">
             <button

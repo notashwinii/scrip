@@ -164,9 +164,9 @@ export function createTauriApi(options: { readonly embedded?: boolean } = {}): S
   const embedded = options.embedded === true;
   return {
     embedded,
-    // On the desktop the native side confirms removing or leaving in a system dialog, so the
-    // window does not ask twice; phones use the window's own alert dialogs.
-    nativeConfirm: !embedded,
+    // The native side confirms removing or leaving in a system dialog on every platform (as it
+    // does for the spool), so the window never asks a second time.
+    nativeConfirm: true,
     connect: () => call<Status>("connect"),
     status: () => call<Status>("status"),
     devices: () => call<Device[]>("devices"),
