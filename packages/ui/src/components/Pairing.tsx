@@ -4,10 +4,15 @@ import { INVITE_TTL_MS, formatInviteCountdown, pairInviteLink } from "../format.
 import { Dialog } from "./Dialog.js";
 import { QrCode } from "./QrCode.js";
 
+/** Which half of the two-way choice is showing: this device's invite, or joining another. */
+type Segment = "show" | "join";
+
+/** On a phone, joining starts at the camera; the form is the fallback or the scan result. */
+type JoinMode = "scan" | "form";
+
 type Step =
-  | { readonly at: "choose" }
   | { readonly at: "inviting"; readonly ticket: string | null }
-  | { readonly at: "join-form"; readonly error: string | null }
+  | { readonly at: "join"; readonly error: string | null }
   | { readonly at: "joining" }
   | { readonly at: "confirm"; readonly code: PairingCode; readonly role: "invite" | "join" }
   | { readonly at: "waiting" }
@@ -32,10 +37,14 @@ export interface PairingDialogProps {
 }
 
 /**
- * Adding a device. The inviting device shows an invite (text and QR); the joining device pastes
- * it or, on a phone, scans it. Both then show the same six-digit code at the same time, and the
- * person confirms on each that they match. When the app asks in a system dialog (`native`), the
- * window leaves the code to that dialog instead of showing it a second time.
+ * Adding a device as a two-way choice, like a sync screen: "Show QR" shows this device's invite
+ * (text and QR); the other segment joins another device, scanning on a phone and pasting a code
+ * elsewhere. Both then show the same six-digit code at the same time, and the person confirms on
+ * each that they match. When the app asks in a system dialog (`native`), the window leaves the
+ * code to that dialog instead of showing it a second time.
+ *
+ * Switching segments cancels whatever was running, so an abandoned invite or join never answers
+ * for the new choice.
  */
 export function PairingDialog({
   api,
@@ -45,17 +54,24 @@ export function PairingDialog({
   onPaired,
   onCopy,
 }: PairingDialogProps) {
+  const inputId = useId();
+  const canScan = api.embedded === true && typeof api.scanInvite === "function";
+  /** The ticket the form was last filled from. */
+  const shownTicket = useRef(initialTicket?.trim() ?? "");
+  const fromLink = shownTicket.current !== "" && !paired;
+
   // An already-paired device cannot join, so the invite starts straight away.
+  const [segment, setSegment] = useState<Segment>(() => (fromLink ? "join" : "show"));
   const [step, setStep] = useState<Step>(() => {
-    if (paired) {
-      return { at: "inviting", ticket: null };
+    if (fromLink) {
+      return { at: "join", error: null };
     }
-    if (initialTicket !== undefined && initialTicket.trim() !== "") {
-      return { at: "join-form", error: null };
-    }
-    return { at: "choose" };
+    return { at: "inviting", ticket: null };
   });
-  const [ticketInput, setTicketInput] = useState(initialTicket?.trim() ?? "");
+  const [joinMode, setJoinMode] = useState<JoinMode>(() =>
+    canScan && shownTicket.current === "" ? "scan" : "form",
+  );
+  const [ticketInput, setTicketInput] = useState(shownTicket.current);
   const [scanning, setScanning] = useState(false);
   const [showCode, setShowCode] = useState(false);
   const [expiresAtMs, setExpiresAtMs] = useState<number | null>(null);
@@ -63,7 +79,9 @@ export function PairingDialog({
   /** The running pairing session, if any. */
   const session = useRef<string | null>(null);
   const live = useRef(true);
-  const inputId = useId();
+  /** Scans that finish after the person switched away are dropped. */
+  const segmentNow = useRef<Segment>(segment);
+  segmentNow.current = segment;
 
   useEffect(() => {
     live.current = true;
@@ -95,22 +113,28 @@ export function PairingDialog({
     return () => clearInterval(timer);
   }, [showInviteCountdown, inviteExpired]);
 
-  /**
-   * The ticket the form was last filled from. A newer link replaces it only while nothing is
-   * running: a pairing already under way is never restarted or redirected by a link.
-   */
-  const shownTicket = useRef(initialTicket?.trim() ?? "");
+  // A newer link replaces the form while nothing is being compared: a pairing already under way
+  // is never restarted or redirected by a link.
   useEffect(() => {
     const next = initialTicket?.trim() ?? "";
-    if (next === "" || next === shownTicket.current) {
+    if (next === "" || next === shownTicket.current || paired) {
       return;
     }
     shownTicket.current = next;
-    if (step.at === "choose" || step.at === "join-form") {
-      setTicketInput(next);
-      show({ at: "join-form", error: null });
+    if (
+      step.at === "confirm" ||
+      step.at === "waiting" ||
+      step.at === "finishing" ||
+      step.at === "done"
+    ) {
+      return;
     }
-  }, [initialTicket, step.at]);
+    cancelRunning();
+    setTicketInput(next);
+    setSegment("join");
+    setJoinMode("form");
+    show({ at: "join", error: null });
+  }, [initialTicket, step.at, paired]);
 
   function show(next: Step) {
     if (live.current) {
@@ -160,6 +184,15 @@ export function PairingDialog({
     return true;
   }
 
+  /** Stops whatever is running, so switching segments starts from a clean slate. */
+  function cancelRunning() {
+    const running = session.current;
+    if (running !== null) {
+      session.current = null;
+      void api.cancelPairing(running);
+    }
+  }
+
   async function invite() {
     setShowCode(false);
     setExpiresAtMs(null);
@@ -186,7 +219,8 @@ export function PairingDialog({
   async function join() {
     const ticket = ticketInput.trim();
     if (ticket === "") {
-      show({ at: "join-form", error: "Paste the invite from the other device first." });
+      setJoinMode("form");
+      show({ at: "join", error: "Paste the invite from the other device first." });
       return;
     }
     show({ at: "joining" });
@@ -206,15 +240,17 @@ export function PairingDialog({
     } catch (error) {
       const e = toApiError(error);
       if (finish(id) && e.kind !== "cancelled") {
-        show({ at: "join-form", error: e.message });
+        setJoinMode("form");
+        show({ at: "join", error: e.message });
       }
     }
   }
 
   /**
-   * Scans an invite on a phone. The scanner opens only on this tap (never on open), and only an
-   * invite fills the form: the native side parses the text with the same parser as a
-   * `scrip://pair/...` link, so anything else is shown as an error and leaves the field alone.
+   * Scans an invite on a phone. The scanner opens only when the join segment is chosen (never on
+   * open), and only an invite fills the form: the native side parses the text with the same
+   * parser as a `scrip://pair/...` link, so anything else is shown as an error and leaves the
+   * field alone.
    */
   async function scan() {
     const scanInvite = api.scanInvite;
@@ -224,14 +260,16 @@ export function PairingDialog({
     setScanning(true);
     try {
       const scanned = await scanInvite();
-      if (live.current && scanned !== null) {
+      if (live.current && segmentNow.current === "join" && scanned !== null) {
         setTicketInput(scanned.trim());
-        show({ at: "join-form", error: null });
+        setJoinMode("form");
+        show({ at: "join", error: null });
       }
     } catch (error) {
       const e = toApiError(error);
-      if (live.current) {
-        show({ at: "join-form", error: e.message });
+      if (live.current && segmentNow.current === "join") {
+        setJoinMode("form");
+        show({ at: "join", error: e.message });
       }
     } finally {
       if (live.current) {
@@ -242,16 +280,38 @@ export function PairingDialog({
 
   const startInvite = useRef(invite);
   startInvite.current = invite;
+  const startShow = useRef(!fromLink);
 
-  // Pairs that already exist skip the choose step: open straight into a fresh invite. Mount
-  // only, so a device that becomes paired from this dialog does not start another invite;
-  // StrictMode's simulated remount starts a new session because the cleanup cancels the first.
-  const startedPaired = useRef(paired);
+  // Opening the dialog shows this device's invite straight away; a link opens the join form
+  // instead. StrictMode's simulated remount starts a new session because the cleanup cancels the
+  // first.
   useEffect(() => {
-    if (startedPaired.current) {
+    if (startShow.current) {
       void startInvite.current();
     }
   }, []);
+
+  /** Switches segments, cancelling anything the other choice had running. */
+  function selectSegment(next: Segment) {
+    if (next === segment || !live.current) {
+      return;
+    }
+    cancelRunning();
+    setSegment(next);
+    setShowCode(false);
+    setExpiresAtMs(null);
+    setNowMs(Date.now());
+    if (next === "show") {
+      void invite();
+      return;
+    }
+    const needsScan = canScan && ticketInput.trim() === "";
+    setJoinMode(needsScan ? "scan" : "form");
+    show({ at: "join", error: null });
+    if (needsScan) {
+      void scan();
+    }
+  }
 
   function answer(approve: boolean) {
     const running = session.current;
@@ -263,11 +323,7 @@ export function PairingDialog({
   }
 
   function close() {
-    const running = session.current;
-    if (running !== null) {
-      session.current = null;
-      void api.cancelPairing(running);
-    }
+    cancelRunning();
     onClose();
   }
 
@@ -282,37 +338,103 @@ export function PairingDialog({
       ? "Check the code"
       : step.at === "waiting"
         ? "Waiting for the other device"
-        : step.at === "join-form" || step.at === "joining"
-          ? "Join another device"
-          : "Add device";
+        : "Add device";
+
+  const showSegments =
+    !paired &&
+    (step.at === "inviting" || step.at === "join" || step.at === "joining" || step.at === "failed");
+
+  const focusKey = `${segment}:${joinMode}:${step.at}:${
+    step.at === "inviting"
+      ? step.ticket === null
+        ? "creating"
+        : inviteExpired
+          ? "expired"
+          : "ticket"
+      : ""
+  }`;
+
+  const form = (
+    <form
+      className="flex flex-col gap-3"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void join();
+      }}
+    >
+      <label htmlFor={inputId} className="text-[13px] font-medium text-ink">
+        Invite from the other device
+      </label>
+      <textarea
+        id={inputId}
+        className="field font-mono text-[12px]"
+        rows={3}
+        value={ticketInput}
+        placeholder="scrip://pair/…"
+        spellCheck={false}
+        data-autofocus
+        aria-invalid={step.at === "join" && step.error !== null}
+        aria-describedby={
+          step.at === "join" && step.error !== null ? `${inputId}-error` : undefined
+        }
+        onChange={(e) => setTicketInput(e.target.value)}
+      />
+      {step.at === "join" && step.error !== null && (
+        <p id={`${inputId}-error`} role="alert" className="text-[13px] text-ink">
+          {step.error}
+        </p>
+      )}
+      {canScan && (
+        <button
+          type="button"
+          className="btn btn-quiet self-start text-[13px] text-ink underline decoration-line-strong underline-offset-2 hover:decoration-ink"
+          onClick={() => {
+            setJoinMode("scan");
+            show({ at: "join", error: null });
+            void scan();
+          }}
+        >
+          Scan QR instead
+        </button>
+      )}
+      <p className="text-[12px] text-muted">This device must have no clips yet.</p>
+      <div className="flex gap-2">
+        <button type="submit" className="btn btn-primary">
+          Join
+        </button>
+        <button type="button" className="btn btn-quiet ml-auto -mr-3" onClick={close}>
+          Cancel
+        </button>
+      </div>
+    </form>
+  );
 
   return (
     <Dialog
       title={title}
       onClose={close}
       role={step.at === "confirm" ? "alertdialog" : "dialog"}
-      focusKey={
-        step.at === "inviting" && step.ticket !== null
-          ? inviteExpired
-            ? "invite-expired"
-            : "ticket"
-          : step.at
-      }
+      focusKey={focusKey}
     >
-      {step.at === "choose" && (
-        <div className="flex flex-col gap-2.5">
-          <button type="button" className="btn btn-primary w-full" onClick={invite} data-autofocus>
-            Show an invite
+      {showSegments && (
+        <fieldset aria-label="Pairing method" className="segmented mb-4">
+          <button
+            type="button"
+            className="segment"
+            aria-pressed={segment === "show"}
+            onClick={() => selectSegment("show")}
+          >
+            Show QR
           </button>
           <button
             type="button"
-            className="btn w-full"
-            onClick={() => show({ at: "join-form", error: null })}
+            className="segment"
+            aria-pressed={segment === "join"}
+            onClick={() => selectSegment("join")}
           >
-            Join with an invite
+            {canScan ? "Scan QR" : "Enter code"}
           </button>
-          <div className="flex pt-1">{cancelButton}</div>
-        </div>
+        </fieldset>
       )}
 
       {step.at === "inviting" && (
@@ -381,55 +503,39 @@ export function PairingDialog({
         </div>
       )}
 
-      {step.at === "join-form" && (
-        <form
-          className="flex flex-col gap-3"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void join();
-          }}
-        >
-          <label htmlFor={inputId} className="text-[13px] font-medium text-ink">
-            Invite from the other device
-          </label>
-          <textarea
-            id={inputId}
-            className="field font-mono text-[12px]"
-            rows={3}
-            value={ticketInput}
-            placeholder="scrip://pair/…"
-            spellCheck={false}
-            data-autofocus
-            aria-invalid={step.error !== null}
-            aria-describedby={step.error === null ? undefined : `${inputId}-error`}
-            onChange={(e) => setTicketInput(e.target.value)}
-          />
-          {step.error !== null && (
-            <p id={`${inputId}-error`} role="alert" className="text-[13px] text-ink">
-              {step.error}
-            </p>
-          )}
-          {api.embedded === true && api.scanInvite !== undefined && (
+      {step.at === "join" &&
+        (joinMode === "scan" && canScan ? (
+          <div className="flex flex-col gap-3">
+            {scanning ? (
+              <p className="py-8 text-center text-[13px] text-muted" aria-busy="true">
+                Opening the camera…
+              </p>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-primary w-full"
+                data-autofocus
+                onClick={() => void scan()}
+              >
+                Scan QR code
+              </button>
+            )}
             <button
               type="button"
-              className="btn w-full"
-              disabled={scanning}
-              onClick={() => void scan()}
+              className="btn btn-quiet self-start text-[13px] text-ink underline decoration-line-strong underline-offset-2 hover:decoration-ink"
+              onClick={() => {
+                setJoinMode("form");
+                show({ at: "join", error: null });
+              }}
             >
-              {scanning ? "Opening the camera…" : "Scan QR code"}
+              Enter code instead
             </button>
-          )}
-          <p className="text-[12px] text-muted">This device must have no clips yet.</p>
-          <div className="flex gap-2">
-            <button type="submit" className="btn btn-primary">
-              Join
-            </button>
-            <button type="button" className="btn btn-quiet ml-auto -mr-3" onClick={close}>
-              Cancel
-            </button>
+            <p className="text-[12px] text-muted">This device must have no clips yet.</p>
+            <div className="flex">{cancelButton}</div>
           </div>
-        </form>
-      )}
+        ) : (
+          form
+        ))}
 
       {step.at === "joining" && (
         <div className="flex flex-col gap-3">
