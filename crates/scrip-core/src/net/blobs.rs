@@ -3,8 +3,9 @@
 //! **Serving** is gated twice:
 //!
 //! 1. **Membership, per connection.** [`BlobGate`] checks the peer's TLS-authenticated
-//!    `EndpointId` against the `devices` map before the blob protocol reads a single byte, so a
-//!    device outside the mesh (or one not paired yet) is refused even if it knows a hash.
+//!    `EndpointId` against the signed membership ledger ([`crate::ledger`]) before the blob
+//!    protocol reads a single byte, so a device outside the mesh (one never admitted, removed,
+//!    or not paired yet) is refused even if it knows a hash.
 //! 2. **Visibility, per request.** Every get request is intercepted (the provider's
 //!    [`RequestMode::InterceptLog`] hook) and allowed only for a plain blob request (no hash
 //!    sequences, so a stored file can never be used as a list of other hashes to serve) whose
@@ -147,7 +148,8 @@ impl ProtocolHandler for BlobGate {
         let peer = hex::encode(connection.remote_id().as_bytes());
         let member = with_engine(&self.engine, {
             let peer = peer.clone();
-            move |e| Ok(e.is_device(&peer))
+            // A device the mesh removed (it stopped before that epoch) serves nothing.
+            move |e| Ok(e.is_device(&peer) && !e.is_stopped())
         })
         .await
         .map_err(AcceptError::from_err)?;

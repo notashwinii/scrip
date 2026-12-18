@@ -12,8 +12,17 @@
 //! A file item's content is only its name, MIME type and [`BlobRef`]; the bytes live in the blob
 //! store ([`crate::blobs`]), which keeps exactly the blobs [`Engine::retained_blobs`] names and
 //! serves only those of visible items (see [`Engine::file_blobs`]).
+//!
+//! Membership comes only from the signed ledger ([`crate::ledger`]), persisted append-only in
+//! SQLite: [`Engine::admit`] signs an admission, [`Engine::remove_device`] signs a removal record
+//! that commits to the surviving members and rotates to a new mesh secret in one write. A secret
+//! is adopted only for an epoch whose adopted record names its hash
+//! ([`Engine::adopt_rotation`]). The CRDT's `devices` map is display metadata (names) and its
+//! record lists are a delivery channel; neither is ever trusted for membership.
+//! [`Engine::reset_to_unpaired`] erases everything (used when this device leaves; see
+//! [`crate::net`]).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,13 +30,112 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::db::{Db, SaveSet};
 use crate::doc::{Device, ScripDoc, is_item_id};
 use crate::error::Result;
+use crate::ledger::{Checkpoint, DeviceId, Ledger, Node};
 use crate::model::{
     BlobRef, ContentRecord, DEFAULT_TTL_MS, Item, ItemContent, ItemKind, ItemMeta, ItemStatus,
     MAX_CLOCK_SKEW_MS, NewItem, validate_content,
 };
-use scrip_proto::MeshSecret;
+use scrip_proto::removal::{KIND_RECOVER, KIND_REMOVE, RemovalDraft, secret_hash};
+use scrip_proto::{AdmissionRecord, MeshSecret, RemovalRecord};
 
 use crate::{CoreError, url_clean};
+
+/// JSON form of the per-epoch secrets (oldest first).
+fn secrets_json(secrets: &BTreeMap<u64, [u8; 32]>) -> Result<Vec<u8>> {
+    let entries: Vec<(u64, [u8; 32])> = secrets.iter().map(|(e, s)| (*e, *s)).collect();
+    serde_json::to_vec(&entries).map_err(|e| CoreError::Invalid(e.to_string()))
+}
+
+fn json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec(value).map_err(|e| CoreError::Invalid(e.to_string()))
+}
+
+fn device_bytes(node_id: &str) -> Result<DeviceId> {
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(node_id.to_ascii_lowercase(), &mut bytes)
+        .map_err(|_| CoreError::Invalid("device id must be 32-byte hex".into()))?;
+    Ok(bytes)
+}
+
+fn now_secs() -> i64 {
+    now_ms() / 1000
+}
+
+/// Ledger changes waiting for the next write.
+#[derive(Default)]
+struct LedgerDelta {
+    rows: Vec<crate::db::LedgerRow>,
+    notices: Vec<crate::db::NoticeRow>,
+    legacy: Vec<String>,
+    /// The checkpoint, chain or secrets changed (their `meta` values are rewritten).
+    state: bool,
+    /// The ledger tables are replaced (joining another mesh).
+    reset: bool,
+    /// Records were appended to the document (its update must be written too).
+    crdt: bool,
+}
+
+impl LedgerDelta {
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+            && self.notices.is_empty()
+            && self.legacy.is_empty()
+            && !self.state
+            && !self.crdt
+    }
+
+    fn absorb(&mut self, merged: &crate::ledger::Merged) -> Result<()> {
+        for record in &merged.admissions {
+            self.rows.push(crate::db::LedgerRow {
+                table: crate::db::LedgerTable::Admissions,
+                record_id: hex::encode(record.id()?),
+                epoch: i64::try_from(record.epoch).unwrap_or(i64::MAX),
+                record: record.encode()?,
+            });
+        }
+        for record in &merged.removals {
+            self.rows.push(crate::db::LedgerRow {
+                table: crate::db::LedgerTable::Removals,
+                record_id: hex::encode(record.id()?),
+                epoch: i64::try_from(record.epoch).unwrap_or(i64::MAX),
+                record: record.encode()?,
+            });
+        }
+        if !merged.is_empty() {
+            self.state = true;
+        }
+        Ok(())
+    }
+}
+
+/// An old-epoch spool notice that is due: the signed record (and the admissions its surviving
+/// set rests on), sealed for the mailbox of the epoch it rotated away from.
+#[derive(Clone)]
+pub struct SpoolNotice {
+    pub record_id: String,
+    pub mailbox_epoch: u64,
+    pub secret: [u8; 32],
+    pub removals: Vec<RemovalRecord>,
+    pub admissions: Vec<AdmissionRecord>,
+}
+
+impl std::fmt::Debug for SpoolNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpoolNotice")
+            .field("record_id", &self.record_id)
+            .field("mailbox_epoch", &self.mailbox_epoch)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What an inviter hands a joiner (see [`scrip_proto::frames::PairFrame::Accept`]).
+pub struct PairingGrant {
+    /// Secrets newest first.
+    pub secrets: Vec<(u64, [u8; 32])>,
+    pub checkpoint: scrip_proto::frames::LedgerCheckpoint,
+    pub admissions: Vec<AdmissionRecord>,
+    pub removals: Vec<RemovalRecord>,
+}
 
 /// Why a scratchpad save based on an older version was refused (see
 /// [`Engine::set_scratchpad_from`]); clients match on this text.
@@ -37,7 +145,27 @@ pub const DB_FILE: &str = "scrip.sqlite";
 /// Directory (inside the data directory) holding the file blob store.
 pub const BLOB_DIR: &str = "blobs";
 const NODE_SECRET_KEY: &str = "node_secret";
-const MESH_SECRET_KEY: &str = "mesh_secret";
+/// The mesh secret per key epoch (JSON `Vec<(u64, [u8; 32])>`, oldest first). The last entry is
+/// current; older ones stay only to authenticate a member that missed a removal and to verify a
+/// rotation chain. Bounded by [`scrip_proto::frames::MAX_SECRET_EPOCHS`].
+const MESH_SECRETS_KEY: &str = "mesh_secrets";
+/// Set before a leave starts; the next start notifies a member (if it can) and finishes the
+/// wipe if the leave did not complete.
+const LEAVING_KEY: &str = "leaving";
+/// The ledger's checkpoint and adopted chain (JSON; see [`crate::ledger`]).
+const LEDGER_CHECKPOINT_KEY: &str = "ledger_checkpoint";
+const LEDGER_CHAIN_KEY: &str = "ledger_chain";
+/// The newest conflict epoch the person dismissed (big-endian `u64`).
+const CONFLICT_ACK_KEY: &str = "removal_conflict_ack";
+/// How long an old-epoch spool notice is retried (the spool keeps a drop this long).
+pub const SPOOL_NOTICE_TTL_SECS: i64 = 48 * 60 * 60;
+/// A delivered notice is dropped again this often until it expires, since the removed device
+/// still holds the old mailbox's credentials and can delete it.
+pub const SPOOL_NOTICE_REPEAT_SECS: i64 = 6 * 60 * 60;
+/// A notice that could not be delivered is retried after this long.
+pub const SPOOL_NOTICE_RETRY_SECS: i64 = 5 * 60;
+/// Most records one duty pass signs (recoveries and re-issued removals).
+const MAX_DUTY_STEPS: usize = 8;
 const PAIRED_KEY: &str = "paired";
 /// Spool outbox state (see [`Engine::spool_outbox`]).
 const SPOOL_TARGET_KEY: &str = "spool_target";
@@ -61,9 +189,9 @@ const SENT_CONTENT: &str = "content";
 const SENT_BLOB: &str = "blob";
 /// Items whose metadata an uploaded version covered.
 const SENT_ITEM: &str = "item";
-/// The mesh's current spool key epoch. Every member uses the same one; rotating it (with a new
-/// mesh secret, on revocation) is future work, so it is fixed for now.
-pub const SPOOL_EPOCH: u64 = 0;
+/// Mesh-secret epochs a device keeps (and a rotation chain may span). A device offline across
+/// more removals than this cannot catch up and has to pair again.
+pub const MAX_MESH_SECRET_HISTORY: usize = scrip_proto::frames::MAX_SECRET_EPOCHS;
 /// A device re-uploads its whole CRDT state at most this often (with its next change), so a
 /// member whose earlier envelopes expired can still catch up from the spool alone.
 pub const SPOOL_FULL_REFRESH_SECS: i64 = 24 * 60 * 60;
@@ -158,6 +286,10 @@ pub struct SpoolEnvelope {
     pub updates: Vec<u8>,
     pub burned: Vec<String>,
     pub content: Vec<(String, ContentRecord)>,
+    /// Signed removal records announced to this old key epoch (no secrets in them).
+    pub removals: Vec<RemovalRecord>,
+    /// Signed admissions those records' surviving sets rest on.
+    pub admissions: Vec<AdmissionRecord>,
     /// Every item id the envelope names (content and file bytes).
     pub named: Vec<String>,
     /// When the processed envelope id may be forgotten.
@@ -234,6 +366,15 @@ pub struct Engine {
     burned: HashSet<String>,
     /// Mirror of the `purged` table (content garbage-collected here).
     purged: HashSet<String>,
+    /// The mesh secret per key epoch, oldest first (the last is current). Every epoch after the
+    /// ledger's checkpoint matches the adopted chain.
+    secrets: BTreeMap<u64, [u8; 32]>,
+    /// Who is in the mesh (see [`crate::ledger`]).
+    ledger: Ledger,
+    /// CRDT ledger entries already handed to the ledger (memory only).
+    seen_entries: HashSet<String>,
+    /// Hex of every stored ledger record, to re-assert entries a peer deletes from the CRDT.
+    stored_hex: BTreeMap<String, (bool, String)>,
     /// First-sight pins: item id → (kind, content commitment, creation time). CRDT data is not
     /// authenticated, so a peer could later rewrite these fields; this device ignores that.
     pins: HashMap<String, (ItemKind, String, i64)>,
@@ -264,6 +405,8 @@ struct Changes<'a> {
     purged: &'a [String],
     /// Item ids whose view row must be refreshed (their metadata changed locally).
     touched: &'a [String],
+    /// Ledger records, notices and state to store.
+    ledger: Option<&'a LedgerDelta>,
     meta: &'a [(&'a str, &'a [u8])],
 }
 
@@ -273,6 +416,7 @@ struct Accumulated {
     put: Vec<(String, ContentRecord)>,
     delete: BTreeSet<String>,
     burned: BTreeSet<String>,
+    ledger: LedgerDelta,
     touched: BTreeSet<String>,
     /// The document itself changed (an import, a burn or a scratchpad trim).
     crdt_changed: bool,
@@ -327,6 +471,10 @@ impl Engine {
             author,
             burned,
             purged,
+            secrets: BTreeMap::new(),
+            ledger: Ledger::new([0; 32], Checkpoint::genesis(BTreeSet::new(), [0; 32])),
+            seen_entries: HashSet::new(),
+            stored_hex: BTreeMap::new(),
             pins,
             fetch_misses: HashMap::new(),
             self_device: None,
@@ -337,6 +485,7 @@ impl Engine {
         };
         // A database upgraded from the old schema may hold items without first-sight pins.
         engine.ensure_pins()?;
+        engine.load_membership()?;
         Ok(engine)
     }
 
@@ -368,6 +517,7 @@ impl Engine {
         self.burned = self.db.burned_ids()?;
         self.purged = self.db.purged_ids()?;
         self.pins = self.db.item_pins()?;
+        self.load_membership()?;
         Ok(())
     }
 
@@ -457,6 +607,14 @@ impl Engine {
                     .map(|m| (m.id, m.kind, m.content_commit, m.created_at_ms))
             })
             .collect();
+        let ledger_meta = match changes.ledger {
+            Some(delta) if delta.state => self.ledger_meta()?,
+            _ => Vec::new(),
+        };
+        let mut meta: Vec<(&str, &[u8])> = changes.meta.to_vec();
+        meta.extend(ledger_meta.iter().map(|(k, v)| (*k, v.as_slice())));
+        let empty = LedgerDelta::default();
+        let delta = changes.ledger.unwrap_or(&empty);
         let set = SaveSet {
             view_upsert: &upserts,
             view_remove: &removes,
@@ -464,8 +622,15 @@ impl Engine {
             delete_content: changes.delete,
             burned: changes.burned,
             purged: changes.purged,
+            ledger: &delta.rows,
+            notices: &delta.notices,
+            legacy_members: &delta.legacy,
+            reset_ledger: delta.reset,
+            ledger_floor: delta
+                .state
+                .then(|| i64::try_from(self.ledger.checkpoint().epoch).unwrap_or(i64::MAX)),
             pins: &new_pins,
-            meta: changes.meta,
+            meta: &meta,
             now_ms,
         };
         self.write_state(&set)?;
@@ -490,6 +655,7 @@ impl Engine {
                 put: &acc.put,
                 delete: &delete,
                 burned: &burned,
+                ledger: (!acc.ledger.is_empty()).then_some(&acc.ledger),
                 touched: &touched,
                 ..Changes::default()
             },
@@ -780,15 +946,803 @@ impl Engine {
         self.secret_or_generate(NODE_SECRET_KEY)
     }
 
-    /// The mesh root secret. A first device generates one; joining a mesh replaces it.
+    fn signing_key(&mut self) -> Result<ed25519_dalek::SigningKey> {
+        let node = zeroize::Zeroizing::new(self.node_secret()?);
+        Ok(ed25519_dalek::SigningKey::from_bytes(&node))
+    }
+
+    /// This device's id (its node key's public half).
+    pub fn self_id(&mut self) -> Result<DeviceId> {
+        Ok(self.signing_key()?.verifying_key().to_bytes())
+    }
+
+    /// The mesh root secret of the current key epoch. A first device generates one; joining a
+    /// mesh replaces it, and an adopted removal rotates it ([`Engine::remove_device`]).
     pub fn mesh_secret(&mut self) -> Result<MeshSecret> {
-        self.secret_or_generate(MESH_SECRET_KEY)
-            .map(MeshSecret::from_bytes)
+        if self.secrets.is_empty() {
+            let fresh: [u8; 32] = scrip_proto::keys::random_bytes()?;
+            self.secrets.insert(0, fresh);
+            self.db
+                .meta_put(MESH_SECRETS_KEY, &secrets_json(&self.secrets)?)?;
+        }
+        self.secrets
+            .last_key_value()
+            .map(|(_, secret)| MeshSecret::from_bytes(*secret))
+            .ok_or_else(|| CoreError::Invalid("no mesh secret".into()))
+    }
+
+    /// The key epoch of the current secret (0 until the first removal). The ledger may already
+    /// know later epochs whose secret has not arrived yet.
+    pub fn mesh_epoch(&self) -> u64 {
+        self.secrets.keys().next_back().copied().unwrap_or(0)
+    }
+
+    /// The latest epoch the membership ledger adopted.
+    pub fn ledger_epoch(&self) -> u64 {
+        self.ledger.tip()
+    }
+
+    /// Whether this device may upload to the spool: only while it holds the secret of the
+    /// latest adopted epoch and was not removed. A device that learned of a removal (or a
+    /// contested epoch) without the new secret yet would otherwise keep sealing new clips with a
+    /// secret the removed device still holds; it only reads until a handshake brings the new
+    /// secret.
+    pub fn spool_upload_allowed(&self) -> bool {
+        self.ledger.tip() <= self.mesh_epoch() && !self.ledger.is_stopped()
+    }
+
+    /// Whether the mesh decided an epoch that removes this device. It then shares nothing more:
+    /// no sync data, no secret, no file and no spool upload, until a member admits it again.
+    pub fn is_stopped(&self) -> bool {
+        self.ledger.is_stopped()
+    }
+
+    /// The secret of one epoch, if this device still holds it.
+    pub fn secret_at(&self, epoch: u64) -> Option<[u8; 32]> {
+        self.secrets.get(&epoch).copied()
+    }
+
+    /// The current secret and the older ones this device still accepts for a handshake, newest
+    /// first: `(epoch, secret, blake3(secret))`, at most
+    /// [`scrip_proto::frames::MAX_SECRET_EPOCHS`]. A member that missed a removal proves an
+    /// older one, so it can authenticate and be sent the chain.
+    pub fn mesh_secret_versions(&mut self) -> Result<Vec<(u64, MeshSecret, [u8; 32])>> {
+        self.mesh_secret()?;
+        let mut out: Vec<(u64, MeshSecret, [u8; 32])> = self
+            .secrets
+            .iter()
+            .rev()
+            .map(|(epoch, secret)| (*epoch, MeshSecret::from_bytes(*secret), secret_hash(secret)))
+            .collect();
+        out.truncate(scrip_proto::frames::MAX_SECRET_EPOCHS);
+        Ok(out)
+    }
+
+    /// Whether this device holds the secret of `epoch` (so it can verify a proof there).
+    pub fn knows_epoch(&self, epoch: u64) -> bool {
+        self.secrets.contains_key(&epoch)
+    }
+
+    /// Whether this mesh removed `node_id`. Only signed records the ledger adopted can make this
+    /// true, and nothing a peer writes later can make it false again.
+    pub fn is_revoked(&self, node_id: &str) -> bool {
+        device_bytes(node_id).is_ok_and(|id| self.ledger.is_revoked(&id))
+    }
+
+    /// Whether `node_id` was removed in the latest adopted epoch, so it may still answer the
+    /// record that removed it with its own (judged as a mutual removal).
+    pub fn may_answer_its_removal(&self, node_id: &str) -> bool {
+        device_bytes(node_id).is_ok_and(|id| {
+            self.ledger.revoked_at(&id) == Some(self.ledger.tip())
+                && id != self.ledger.self_id()
+                && self.ledger.tip() > self.ledger.checkpoint().epoch
+        })
+    }
+
+    /// Devices this mesh removed, sorted.
+    pub fn revoked_ids(&self) -> Vec<String> {
+        self.ledger.revoked().iter().map(hex::encode).collect()
+    }
+
+    /// Adopted epochs where a removal was contested (a counter-removal happened).
+    pub fn conflict_epochs(&self) -> Vec<u64> {
+        self.ledger.conflicts().iter().copied().collect()
+    }
+
+    fn conflict_ack(&self) -> u64 {
+        self.db
+            .meta_get(CONFLICT_ACK_KEY)
+            .ok()
+            .flatten()
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map_or(0, u64::from_be_bytes)
+    }
+
+    /// Whether a contested removal happened that the person has not dismissed yet.
+    pub fn has_removal_conflict(&self) -> bool {
+        let ack = self.conflict_ack();
+        self.ledger.conflicts().iter().any(|epoch| *epoch > ack)
+    }
+
+    /// Dismisses the current removal conflicts; a later one shows again.
+    pub fn dismiss_removal_conflict(&mut self) -> Result<()> {
+        let newest = self.ledger.conflicts().last().copied().unwrap_or(0);
+        self.db.meta_put(
+            CONFLICT_ACK_KEY,
+            &newest.max(self.conflict_ack()).to_be_bytes(),
+        )
+    }
+
+    /// Every stored removal record (for status and tests).
+    pub fn removal_records(&self) -> Vec<RemovalRecord> {
+        self.ledger.removals().cloned().collect()
+    }
+
+    /// The signed records to hand a peer after the handshake (see [`Ledger::export`]).
+    pub fn ledger_export(&self) -> (Vec<AdmissionRecord>, Vec<RemovalRecord>) {
+        self.ledger.export()
     }
 
     /// Key proving membership of this device's mesh during sync (derived from the mesh secret).
     pub fn sync_auth_key(&mut self) -> Result<[u8; 32]> {
         Ok(self.mesh_secret()?.sync_auth_key())
+    }
+
+    /// Whether a leave was started but not finished (the next start resumes it).
+    pub fn is_leaving(&self) -> bool {
+        self.db.meta_get(LEAVING_KEY).ok().flatten().is_some()
+    }
+
+    /// Records that this device is leaving. The next start notifies a member (if it still can)
+    /// and finishes the wipe if the process dies half-way.
+    pub fn mark_leaving(&mut self) -> Result<()> {
+        self.db.meta_put(LEAVING_KEY, &[1])
+    }
+
+    fn load_secrets(&mut self) -> Result<()> {
+        self.secrets.clear();
+        if let Some(bytes) = self.db.meta_get(MESH_SECRETS_KEY)? {
+            let entries: Vec<(u64, [u8; 32])> = serde_json::from_slice(&bytes)
+                .map_err(|_| CoreError::Invalid("corrupt mesh secrets".into()))?;
+            self.secrets.extend(entries);
+        } else if let Some(secret) = self.db.meta_get("mesh_secret")? {
+            // A database from before key epochs: one secret, epoch 0.
+            let secret: [u8; 32] = secret
+                .try_into()
+                .map_err(|_| CoreError::Invalid("corrupt mesh secret".into()))?;
+            self.secrets.insert(0, secret);
+        }
+        Ok(())
+    }
+
+    /// Loads secrets and the ledger. A database without a ledger starts one: a new mesh of this
+    /// device alone, or (for a database from before signed membership) a one-time snapshot of
+    /// the devices it listed, which this device then attests with signed admissions.
+    fn load_membership(&mut self) -> Result<()> {
+        self.load_secrets()?;
+        self.seen_entries.clear();
+        let self_id = self.self_id()?;
+        let Some(checkpoint) = self.db.meta_get(LEDGER_CHECKPOINT_KEY)? else {
+            return self.start_ledger(self_id);
+        };
+        let checkpoint: Checkpoint = serde_json::from_slice(&checkpoint)
+            .map_err(|_| CoreError::Invalid("corrupt ledger checkpoint".into()))?;
+        let chain: Vec<Node> = match self.db.meta_get(LEDGER_CHAIN_KEY)? {
+            Some(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|_| CoreError::Invalid("corrupt ledger chain".into()))?,
+            None => Vec::new(),
+        };
+        let admissions: Vec<AdmissionRecord> = self
+            .db
+            .ledger_records(crate::db::LedgerTable::Admissions)?
+            .iter()
+            .filter_map(|bytes| AdmissionRecord::decode(bytes).ok())
+            .collect();
+        let removals: Vec<RemovalRecord> = self
+            .db
+            .ledger_records(crate::db::LedgerTable::Removals)?
+            .iter()
+            .filter_map(|bytes| RemovalRecord::decode(bytes).ok())
+            .collect();
+        self.ledger = Ledger::restore(self_id, checkpoint, chain, admissions, removals);
+        self.reconcile_secrets();
+        self.rebuild_stored_hex();
+        Ok(())
+    }
+
+    /// Genesis records only matter in a pairing acceptance, so they are not published.
+    fn rebuild_stored_hex(&mut self) {
+        self.stored_hex.clear();
+        for r in self.ledger.admissions().filter(|r| !r.is_genesis()) {
+            if let (Ok(id), Ok(hex)) = (r.id(), r.to_hex()) {
+                self.stored_hex.insert(hex::encode(id), (true, hex));
+            }
+        }
+        for r in self.ledger.removals() {
+            if let (Ok(id), Ok(hex)) = (r.id(), r.to_hex()) {
+                self.stored_hex.insert(hex::encode(id), (false, hex));
+            }
+        }
+    }
+
+    fn start_ledger(&mut self, self_id: DeviceId) -> Result<()> {
+        // A fresh ledger starts at epoch 0 with one secret: the newest one held (a database
+        // from an unreleased layout may hold several epochs).
+        let secret = *self.mesh_secret()?.as_bytes();
+        self.secrets = BTreeMap::from([(0, secret)]);
+        let hash = secret_hash(&secret);
+        let key = self.signing_key()?;
+        let mut members: BTreeSet<DeviceId> = BTreeSet::from([self_id]);
+        let mut legacy: Vec<String> = Vec::new();
+        if self.is_paired() {
+            // Taken once, from the devices this database listed before membership was signed;
+            // the snapshot never changes afterwards, whatever the CRDT says later.
+            let snapshot = self.db.legacy_members()?;
+            let listed: Vec<String> = if snapshot.is_empty() {
+                self.doc.devices().into_iter().map(|d| d.node_id).collect()
+            } else {
+                snapshot
+            };
+            for id in listed {
+                if members.len() >= scrip_proto::removal::MAX_MESH_DEVICES {
+                    break;
+                }
+                if let Ok(id) = device_bytes(&id)
+                    && id != [0; 32]
+                {
+                    members.insert(id);
+                }
+            }
+            legacy = members.iter().map(hex::encode).collect();
+        }
+        let now = now_ms();
+        let mut records = vec![AdmissionRecord::genesis(&key, hash, now)?];
+        for member in members.iter().filter(|m| **m != self_id) {
+            // Attest every other starting member, so devices whose snapshots differ still
+            // agree on who was in the mesh.
+            records.push(AdmissionRecord::sign(&key, *member, 0, hash, [0; 32], now)?);
+        }
+        self.ledger = Ledger::new(self_id, Checkpoint::genesis(members, hash));
+        let merged = self.ledger.merge(&records, &[]);
+        let mut delta = LedgerDelta {
+            legacy,
+            state: true,
+            ..LedgerDelta::default()
+        };
+        delta.absorb(&merged)?;
+        self.stored_hex.clear();
+        self.publish_records(&merged, &mut delta)?;
+        // Not `persist`: its rollback reloads, which would start the ledger again.
+        self.try_persist(
+            now,
+            false,
+            &Changes {
+                ledger: Some(&delta),
+                ..Changes::default()
+            },
+        )
+    }
+
+    /// The ledger's `meta` values: checkpoint, adopted chain and secrets.
+    fn ledger_meta(&self) -> Result<Vec<(&'static str, Vec<u8>)>> {
+        Ok(vec![
+            (LEDGER_CHECKPOINT_KEY, json(self.ledger.checkpoint())?),
+            (LEDGER_CHAIN_KEY, json(&self.ledger.chain())?),
+            (MESH_SECRETS_KEY, secrets_json(&self.secrets)?),
+        ])
+    }
+
+    /// Appends newly stored records to the CRDT, so members that only meet through the spool
+    /// learn them too (genesis records only matter in a pairing acceptance).
+    fn publish_records(
+        &mut self,
+        merged: &crate::ledger::Merged,
+        delta: &mut LedgerDelta,
+    ) -> Result<()> {
+        for record in merged.admissions.iter().filter(|r| !r.is_genesis()) {
+            let (id, hex) = (hex::encode(record.id()?), record.to_hex()?);
+            self.seen_entries.insert(hex.clone());
+            if !self.doc.has_admission(&id, &hex) {
+                self.doc.add_admission(&id, &hex)?;
+                delta.crdt = true;
+            }
+            self.stored_hex.insert(id, (true, hex));
+        }
+        for record in &merged.removals {
+            let (id, hex) = (hex::encode(record.id()?), record.to_hex()?);
+            self.seen_entries.insert(hex.clone());
+            if !self.doc.has_removal(&id, &hex) {
+                self.doc.add_removal(&id, &hex)?;
+                delta.crdt = true;
+            }
+            self.stored_hex.insert(id, (false, hex));
+        }
+        Ok(())
+    }
+
+    /// Drops held secrets that no longer match the adopted chain (after a re-base), from the
+    /// first mismatching epoch up. Returns whether anything was dropped.
+    fn reconcile_secrets(&mut self) -> bool {
+        let floor = self.ledger.checkpoint().epoch;
+        let cut = self.secrets.iter().find_map(|(epoch, secret)| {
+            (*epoch >= floor && self.ledger.new_secret_hash(*epoch) != Some(secret_hash(secret)))
+                .then_some(*epoch)
+        });
+        match cut {
+            Some(cut) => {
+                self.secrets.retain(|epoch, _| *epoch < cut);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Merges signed records from a peer (its ledger, a spool notice or the CRDT) into the
+    /// ledger and persists what was stored. Returns whether anything changed.
+    pub fn merge_ledger(
+        &mut self,
+        admissions: &[AdmissionRecord],
+        removals: &[RemovalRecord],
+    ) -> Result<bool> {
+        let mut delta = LedgerDelta::default();
+        let changed = self.merge_ledger_into(admissions, removals, &mut delta)?;
+        if !delta.is_empty() {
+            self.persist(
+                now_ms(),
+                false,
+                &Changes {
+                    ledger: Some(&delta),
+                    ..Changes::default()
+                },
+            )?;
+        }
+        Ok(changed)
+    }
+
+    fn merge_ledger_into(
+        &mut self,
+        admissions: &[AdmissionRecord],
+        removals: &[RemovalRecord],
+        delta: &mut LedgerDelta,
+    ) -> Result<bool> {
+        let merged = self.ledger.merge(admissions, removals);
+        let changed = !merged.is_empty();
+        delta.absorb(&merged)?;
+        self.publish_records(&merged, delta)?;
+        if merged.chain_changed && self.reconcile_secrets() {
+            delta.state = true;
+        }
+        self.fulfil_duties(delta)?;
+        Ok(changed)
+    }
+
+    /// What this device owes the mesh after its ledger changed: the lowest survivor of a
+    /// contested epoch rotates everyone to a fresh secret, a removal of this device's own that
+    /// lost to a concurrent one (or that a re-base undid) is signed again on top of the winner,
+    /// and a device this device admitted that a concurrent removal left out is admitted again.
+    fn fulfil_duties(&mut self, delta: &mut LedgerDelta) -> Result<()> {
+        let self_id = self.self_id()?;
+        if !self.ledger.is_member(&self_id) || self.ledger.is_stopped() {
+            return Ok(());
+        }
+        for _ in 0..MAX_DUTY_STEPS {
+            // Never sign two records on one parent: that would be equivocation.
+            let (next, parent) = (self.ledger.tip() + 1, self.ledger.tip_chain_hash());
+            if self
+                .ledger
+                .removals()
+                .any(|r| r.signer == self_id && r.epoch == next && r.prev_chain_hash == parent)
+            {
+                break;
+            }
+            if self.ledger.recovery_due() {
+                let (record, secret) = self.sign_rotation(KIND_RECOVER, [0; 32])?;
+                self.adopt_own(record, secret, delta)?;
+                continue;
+            }
+            // Only this device's own removals are signed again (one that lost to a concurrent
+            // removal, or that a re-base undid): a record another device signed is never
+            // re-signed on its behalf, so a removed device cannot launder its removals through
+            // an honest one. A contested tip waits for its recovery first.
+            if self.ledger.tip_is_contest() {
+                break;
+            }
+            let unfinished = self
+                .ledger
+                .removals()
+                .filter(|r| {
+                    r.signer == self_id
+                        && r.is_remove()
+                        && r.target != self_id
+                        && self.ledger.is_member(&r.target)
+                })
+                .min_by_key(|r| r.epoch)
+                .map(|r| r.target);
+            if let Some(target) = unfinished {
+                let (record, secret) = self.sign_rotation(KIND_REMOVE, target)?;
+                self.adopt_own(record, secret, delta)?;
+                continue;
+            }
+            break;
+        }
+        let tip = self.ledger.tip();
+        let chain_hash = self.ledger.tip_chain_hash();
+        let left_out: BTreeSet<DeviceId> = self
+            .ledger
+            .admissions()
+            .filter(|a| {
+                a.admitted_by == self_id
+                    && !a.is_genesis()
+                    && !self.ledger.is_member(&a.device)
+                    && !self.ledger.is_revoked(&a.device)
+            })
+            .map(|a| a.device)
+            .collect();
+        let already: BTreeSet<DeviceId> = self
+            .ledger
+            .admissions()
+            .filter(|a| {
+                a.admitted_by == self_id && a.epoch == tip && a.prev_chain_hash == chain_hash
+            })
+            .map(|a| a.device)
+            .collect();
+        let again: Vec<DeviceId> = left_out.difference(&already).copied().collect();
+        if !again.is_empty() {
+            let key = self.signing_key()?;
+            let secret_hash = self.ledger.tip_secret_hash();
+            let mut records = Vec::with_capacity(again.len());
+            for device in again {
+                records.push(AdmissionRecord::sign(
+                    &key,
+                    device,
+                    tip,
+                    secret_hash,
+                    chain_hash,
+                    now_ms(),
+                )?);
+            }
+            let merged = self.ledger.merge(&records, &[]);
+            delta.absorb(&merged)?;
+            self.publish_records(&merged, delta)?;
+        }
+        Ok(())
+    }
+
+    /// Signs a removal (or recovery) on top of the adopted tip, keeping every current member but
+    /// `target`, with a fresh secret. A record this device already signed for the same epoch on
+    /// the same parent is refused: signing a second one would prove it equivocated, and an
+    /// equivocator's records remove no one.
+    fn sign_rotation(&mut self, kind: u8, target: DeviceId) -> Result<(RemovalRecord, MeshSecret)> {
+        let epoch = self
+            .ledger
+            .tip()
+            .checked_add(1)
+            .filter(|epoch| *epoch < scrip_proto::removal::MAX_REMOVAL_EPOCH)
+            .ok_or_else(|| CoreError::Invalid("the mesh ran out of key epochs".into()))?;
+        let prev_chain_hash = self.ledger.tip_chain_hash();
+        let self_id = self.self_id()?;
+        if self.ledger.removals().any(|r| {
+            r.signer == self_id && r.epoch == epoch && r.prev_chain_hash == prev_chain_hash
+        }) {
+            return Err(CoreError::Invalid(
+                "this device already signed a rotation record for this epoch".into(),
+            ));
+        }
+        let new_secret = MeshSecret::generate()?;
+        let surviving: Vec<DeviceId> = self
+            .ledger
+            .members()
+            .iter()
+            .copied()
+            .filter(|id| *id != target)
+            .collect();
+        let key = self.signing_key()?;
+        let record = RemovalRecord::sign(
+            &key,
+            RemovalDraft {
+                kind,
+                target,
+                epoch,
+                prev_hash: self.ledger.tip_secret_hash(),
+                new_hash: secret_hash(new_secret.as_bytes()),
+                prev_chain_hash,
+                surviving,
+                at_ms: now_ms(),
+            },
+        )?;
+        Ok((record, new_secret))
+    }
+
+    /// Adopts a record this device just signed: it must become the tip. Stores its secret and
+    /// queues an old-epoch spool notice for it.
+    fn adopt_own(
+        &mut self,
+        record: RemovalRecord,
+        secret: MeshSecret,
+        delta: &mut LedgerDelta,
+    ) -> Result<()> {
+        let merged = self.ledger.merge(&[], std::slice::from_ref(&record));
+        let id = record.id()?;
+        if self
+            .ledger
+            .record_at(record.epoch)
+            .and_then(|r| r.id().ok())
+            != Some(id)
+        {
+            // Nothing of it may reach storage or the document: back to what is stored.
+            self.reload()?;
+            return Err(CoreError::Invalid(
+                "the removal could not be applied to this device's chain".into(),
+            ));
+        }
+        delta.absorb(&merged)?;
+        self.publish_records(&merged, delta)?;
+        self.reconcile_secrets();
+        self.secrets.insert(record.epoch, *secret.as_bytes());
+        self.trim_secrets();
+        delta.state = true;
+        // The notice goes to the mailbox of the secret this record rotated away from; when this
+        // device never got that secret, to the newest older one it holds (the notice then
+        // carries the chain from there).
+        if let Some(mailbox_epoch) = self
+            .secrets
+            .iter()
+            .rev()
+            .find(|(_, s)| secret_hash(s) == record.prev_hash)
+            .or_else(|| {
+                self.secrets
+                    .iter()
+                    .rev()
+                    .find(|(epoch, _)| **epoch < record.epoch)
+            })
+            .map(|(epoch, _)| *epoch)
+        {
+            let now = now_secs();
+            delta.notices.push(crate::db::NoticeRow {
+                record_id: hex::encode(id),
+                mailbox_epoch: i64::try_from(mailbox_epoch).unwrap_or(i64::MAX),
+                record: record.encode()?,
+                next_try_secs: now,
+                expires_secs: now.saturating_add(SPOOL_NOTICE_TTL_SECS),
+            });
+        }
+        Ok(())
+    }
+
+    /// Removes `target` from the mesh: signs a removal record with this device's node key that
+    /// keeps every other current member, adopts it, and rotates the mesh secret to the next
+    /// epoch, in one write. `by` must be this device's own id; a device cannot remove itself
+    /// (that is "leave"). Returns the new epoch and the record. Everything the target already
+    /// has (clips, files, the old secret) stays with it; it just cannot get or authenticate
+    /// anything new.
+    pub fn remove_device(
+        &mut self,
+        target: &str,
+        by: &str,
+        now_ms: i64,
+    ) -> Result<(u64, RemovalRecord)> {
+        let target = device_bytes(target)?;
+        let by = device_bytes(by)?;
+        let self_id = self.self_id()?;
+        if target == by {
+            return Err(CoreError::Invalid(
+                "use `leave` to remove this device from the mesh".into(),
+            ));
+        }
+        if by != self_id {
+            return Err(CoreError::Invalid(
+                "only this device's own node key can sign a removal".into(),
+            ));
+        }
+        if !self.ledger.is_member(&self_id) || self.ledger.is_stopped() {
+            return Err(CoreError::Invalid(
+                "only a member of this mesh can remove a device".into(),
+            ));
+        }
+        if !self.ledger.is_member(&target) {
+            return Err(CoreError::Invalid("that device is not in this mesh".into()));
+        }
+        let (record, secret) = self.sign_rotation(KIND_REMOVE, target)?;
+        let mut delta = LedgerDelta::default();
+        self.adopt_own(record.clone(), secret, &mut delta)?;
+        self.persist(
+            now_ms,
+            false,
+            &Changes {
+                ledger: Some(&delta),
+                ..Changes::default()
+            },
+        )?;
+        Ok((record.epoch, record))
+    }
+
+    /// Drops the oldest epochs so at most [`scrip_proto::frames::MAX_SECRET_EPOCHS`] remain.
+    fn trim_secrets(&mut self) {
+        while self.secrets.len() > scrip_proto::frames::MAX_SECRET_EPOCHS {
+            self.secrets.pop_first();
+        }
+    }
+
+    /// The secrets of the adopted chain this device holds, oldest first (contested epochs have
+    /// none, and epochs whose secret never reached this device are skipped). At most
+    /// [`scrip_proto::frames::MAX_ROTATION_STEPS`] steps (the newest).
+    pub fn rotation_chain(&self) -> Vec<scrip_proto::frames::RotationStep> {
+        let mut steps = Vec::new();
+        let first = self.ledger.checkpoint().epoch + 1;
+        for epoch in first..=self.ledger.tip() {
+            let Some(hash) = self.ledger.new_secret_hash(epoch) else {
+                continue;
+            };
+            match self.secrets.get(&epoch) {
+                Some(secret) if secret_hash(secret) == hash => {
+                    steps.push(scrip_proto::frames::RotationStep {
+                        epoch,
+                        secret: *secret,
+                    });
+                }
+                // A gap (a secret this device never got) does not hide the later ones: each
+                // step is checked against its own record.
+                _ => continue,
+            }
+        }
+        if steps.len() > scrip_proto::frames::MAX_ROTATION_STEPS {
+            let drop = steps.len() - scrip_proto::frames::MAX_ROTATION_STEPS;
+            steps.drain(..drop);
+        }
+        steps
+    }
+
+    /// Adopts secrets a peer sent: only for epochs of this device's adopted chain whose record
+    /// names the secret's hash, so a peer can never introduce a secret the signed chain does not
+    /// commit to. Returns whether any secret was new.
+    pub fn adopt_rotation(&mut self, steps: &[scrip_proto::frames::RotationStep]) -> Result<bool> {
+        let mut changed = false;
+        for step in steps {
+            if step.epoch > self.ledger.checkpoint().epoch
+                && !self.secrets.contains_key(&step.epoch)
+                && self.ledger.new_secret_hash(step.epoch) == Some(secret_hash(&step.secret))
+            {
+                self.secrets.insert(step.epoch, step.secret);
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(false);
+        }
+        self.trim_secrets();
+        let delta = LedgerDelta {
+            state: true,
+            ..LedgerDelta::default()
+        };
+        self.persist(
+            now_ms(),
+            false,
+            &Changes {
+                ledger: Some(&delta),
+                ..Changes::default()
+            },
+        )?;
+        Ok(true)
+    }
+
+    /// Old-epoch spool notices that are due now (see [`SpoolNotice`]).
+    pub fn due_spool_notices(&self, now_secs: i64) -> Result<Vec<SpoolNotice>> {
+        let mut out = Vec::new();
+        for row in self.db.spool_notices(now_secs)? {
+            if row.next_try_secs > now_secs {
+                continue;
+            }
+            let Ok(epoch) = u64::try_from(row.mailbox_epoch) else {
+                continue;
+            };
+            let (Some(secret), Ok(record)) =
+                (self.secrets.get(&epoch), RemovalRecord::decode(&row.record))
+            else {
+                continue;
+            };
+            let (removals, admissions) = self.notice_contents(record, epoch);
+            out.push(SpoolNotice {
+                record_id: row.record_id,
+                mailbox_epoch: epoch,
+                secret: *secret,
+                removals,
+                admissions,
+            });
+        }
+        Ok(out)
+    }
+
+    /// What a notice for `record`, read by a device still at `mailbox_epoch`, has to carry: every
+    /// adopted record from that epoch up to it (a recovery's contested records included), and
+    /// the admissions that prove each signer, target and survivor, with their admitters.
+    fn notice_contents(
+        &self,
+        record: RemovalRecord,
+        mailbox_epoch: u64,
+    ) -> (Vec<RemovalRecord>, Vec<AdmissionRecord>) {
+        let mut removals: Vec<RemovalRecord> = self
+            .ledger
+            .chain_records()
+            .into_iter()
+            .filter(|r| r.epoch > mailbox_epoch && r.epoch <= record.epoch)
+            .collect();
+        if !removals.contains(&record) {
+            removals.push(record);
+        }
+        let len = removals.len();
+        removals.drain(..len.saturating_sub(scrip_proto::removal::MAX_REMOVAL_RECORDS));
+        let mut referenced: BTreeSet<DeviceId> = BTreeSet::new();
+        for r in &removals {
+            referenced.insert(r.signer);
+            referenced.insert(r.target);
+            referenced.extend(r.surviving.iter().copied());
+        }
+        // Follow admitters transitively: an admission only counts if its admitter's own
+        // admission travels with it, so a multi-hop chain (D admitted by C, C by B, B by A)
+        // has to carry every link or the reader cannot validate the survivor at all.
+        loop {
+            let before = referenced.len();
+            for record in self.ledger.admissions() {
+                if referenced.contains(&record.device) {
+                    referenced.insert(record.admitted_by);
+                }
+            }
+            if referenced.len() == before {
+                break;
+            }
+        }
+        let mut admissions: Vec<&AdmissionRecord> = self
+            .ledger
+            .admissions()
+            .filter(|a| referenced.contains(&a.device))
+            .collect();
+        admissions.sort_by_key(|a| {
+            (
+                !self.ledger.is_member(&a.device),
+                std::cmp::Reverse(a.epoch),
+            )
+        });
+        let admissions: Vec<AdmissionRecord> = admissions
+            .into_iter()
+            .take(scrip_proto::admission::MAX_ADMISSION_RECORDS)
+            .cloned()
+            .collect();
+        (removals, admissions)
+    }
+
+    /// Records the outcome of one notice: a delivered notice is dropped again later (until it
+    /// expires), a failed one is retried soon.
+    pub fn spool_notice_done(
+        &mut self,
+        record_id: &str,
+        delivered: bool,
+        now_secs: i64,
+    ) -> Result<()> {
+        let wait = if delivered {
+            SPOOL_NOTICE_REPEAT_SECS
+        } else {
+            SPOOL_NOTICE_RETRY_SECS
+        };
+        self.db
+            .spool_notice_retry(record_id, now_secs.saturating_add(wait), now_secs)
+    }
+
+    /// Wipes this device's items, content, keys, secrets and membership, leaving a fresh
+    /// unpaired state with a new node key. The caller must have closed the blob store and must
+    /// restart networking afterwards (the device gets a new id).
+    pub fn reset_to_unpaired(&mut self) -> Result<()> {
+        self.db.wipe()?;
+        self.doc = ScripDoc::new();
+        self.saved_vv = self.doc.version_vector();
+        self.writes_since_snapshot = 0;
+        self.burned.clear();
+        self.purged.clear();
+        self.secrets.clear();
+        self.pins.clear();
+        self.fetch_misses.clear();
+        self.self_device = None;
+        self.stored_hex.clear();
+        self.load_membership()
     }
 
     /// Whether this device already belongs to a mesh with other devices.
@@ -798,18 +1752,81 @@ impl Engine {
         self.db.meta_get(PAIRED_KEY).ok().flatten().is_some()
     }
 
-    /// Admits a joiner: records it as a member and marks this device paired, atomically.
+    /// Admits a joiner: signs its admission at the current epoch, records its name, and marks
+    /// this device paired, atomically. A removed device is never admitted again.
     pub fn admit(&mut self, node_id: &str, name: &str, now_ms: i64) -> Result<()> {
-        self.doc.add_device(node_id, name, now_ms)?;
+        let device = device_bytes(node_id)?;
+        let self_id = self.self_id()?;
+        if !self.ledger.is_member(&self_id) || self.ledger.is_stopped() {
+            return Err(CoreError::Invalid(
+                "this device is no longer a member of its mesh".into(),
+            ));
+        }
+        if self.is_leaving() {
+            return Err(CoreError::Invalid("this device is leaving its mesh".into()));
+        }
+        if self.ledger.is_revoked(&device) {
+            return Err(CoreError::Invalid(
+                "that device was removed from this mesh; it must leave and pair again".into(),
+            ));
+        }
+        let mut delta = LedgerDelta::default();
+        if !self.ledger.is_member(&device) {
+            if self.ledger.members().len() >= scrip_proto::removal::MAX_MESH_DEVICES {
+                return Err(CoreError::Invalid("this mesh has too many devices".into()));
+            }
+            let key = self.signing_key()?;
+            let record = AdmissionRecord::sign(
+                &key,
+                device,
+                self.ledger.tip(),
+                self.ledger.tip_secret_hash(),
+                self.ledger.tip_chain_hash(),
+                now_ms,
+            )?;
+            let merged = self.ledger.merge(std::slice::from_ref(&record), &[]);
+            delta.absorb(&merged)?;
+            self.publish_records(&merged, &mut delta)?;
+            if !self.ledger.is_member(&device) {
+                return Err(CoreError::Invalid(
+                    "the admission could not be recorded".into(),
+                ));
+            }
+        }
+        self.doc.add_device(&hex::encode(device), name, now_ms)?;
         let meta = [(PAIRED_KEY, [1u8].as_slice())];
         self.persist(
             now_ms,
             false,
             &Changes {
+                ledger: Some(&delta),
                 meta: &meta,
                 ..Changes::default()
             },
         )
+    }
+
+    /// What this device hands a joiner it just admitted: its secrets, its ledger checkpoint, and
+    /// the records of its adopted chain and admissions (so the joiner computes the same chain).
+    pub fn pairing_grant(&mut self, joiner: Option<&str>) -> Result<PairingGrant> {
+        let secrets = self
+            .mesh_secret_versions()?
+            .into_iter()
+            .map(|(epoch, secret, _)| (epoch, *secret.as_bytes()))
+            .collect();
+        let joiner = joiner.map(device_bytes).transpose()?;
+        // The joiner's own admission comes first, so no truncation can ever drop it.
+        let admissions = self.ledger.needed_admissions(joiner.as_ref());
+        // Keep the newest when the chain is too long for one frame: the tip matters most.
+        let mut removals = self.ledger.chain_records();
+        let len = removals.len();
+        removals.drain(..len.saturating_sub(scrip_proto::removal::MAX_REMOVAL_RECORDS));
+        Ok(PairingGrant {
+            secrets,
+            checkpoint: self.ledger.checkpoint().to_wire(),
+            admissions,
+            removals,
+        })
     }
 
     /// Whether this device holds anything of its own (items or scratchpad text). Joining a mesh
@@ -823,19 +1840,21 @@ impl Engine {
         self.db.meta_put(PAIRED_KEY, &[1])
     }
 
-    /// Registers this device's own mesh entry; it is re-asserted after every import, so a peer
-    /// overwriting it cannot lock this device out of its mesh until a restart.
+    /// Registers this device's own display entry (name); it is re-asserted after every import.
+    /// Membership does not depend on it.
     pub fn register_self(&mut self, node_id: &str, name: &str, now_ms: i64) -> Result<()> {
         self.self_device = Some((node_id.to_owned(), name.to_owned()));
-        self.add_device(node_id, name, now_ms)
+        self.doc.add_device(node_id, name, now_ms)?;
+        self.persist(now_ms, false, &Changes::default())
     }
 
-    /// Joins the inviter's mesh: adopts its secret and records it as a member, atomically.
-    /// Refused if this device is already paired (switching meshes would merge two meshes'
-    /// data and membership; that requires an explicit reset).
+    /// Joins the inviter's mesh: takes its checkpoint, verifies its signed records (which must
+    /// make both this device and the inviter members), adopts the secrets that match the chain,
+    /// records the inviter's name, and marks this device paired, atomically. Refused if this
+    /// device is already paired (switching meshes would merge two meshes' data and membership).
     pub fn join_mesh(
         &mut self,
-        secret: &MeshSecret,
+        grant: &PairingGrant,
         inviter_id: &str,
         inviter_name: &str,
         now_ms: i64,
@@ -850,15 +1869,50 @@ impl Engine {
                 "this device is already paired; reset it before joining another mesh".into(),
             ));
         }
+        let checkpoint = Checkpoint::from_wire(&grant.checkpoint)
+            .ok_or_else(|| CoreError::Invalid("the other device sent a malformed ledger".into()))?;
+        let self_id = self.self_id()?;
+        let inviter = device_bytes(inviter_id)?;
+        let mut ledger = Ledger::new(self_id, checkpoint);
+        let merged = ledger.merge(&grant.admissions, &grant.removals);
+        if !ledger.is_member(&self_id) || !ledger.is_member(&inviter) {
+            return Err(CoreError::Invalid(
+                "the other device's ledger does not admit this device".into(),
+            ));
+        }
+        let previous = (
+            std::mem::replace(&mut self.ledger, ledger),
+            self.secrets.clone(),
+        );
+        self.secrets = grant.secrets.iter().copied().collect();
+        self.trim_secrets();
+        self.reconcile_secrets();
+        // The secret of the newest epoch that chose one must be here and match the chain (the
+        // tip's own unless the tip was contested): a joiner never starts on a stale key.
+        let newest = (self.ledger.checkpoint().epoch..=self.ledger.tip())
+            .rev()
+            .find(|e| self.ledger.new_secret_hash(*e).is_some());
+        if newest.is_none_or(|e| !self.secrets.contains_key(&e)) {
+            (self.ledger, self.secrets) = previous;
+            return Err(CoreError::Invalid(
+                "the other device sent no mesh secret that matches its ledger".into(),
+            ));
+        }
         self.doc.add_device(inviter_id, inviter_name, now_ms)?;
-        let meta = [
-            (MESH_SECRET_KEY, secret.as_bytes().as_slice()),
-            (PAIRED_KEY, [1u8].as_slice()),
-        ];
+        let mut delta = LedgerDelta {
+            state: true,
+            reset: true,
+            ..LedgerDelta::default()
+        };
+        delta.absorb(&merged)?;
+        self.stored_hex.clear();
+        self.rebuild_stored_hex();
+        let meta = [(PAIRED_KEY, [1u8].as_slice())];
         self.persist(
             now_ms,
             false,
             &Changes {
+                ledger: Some(&delta),
                 meta: &meta,
                 ..Changes::default()
             },
@@ -876,6 +1930,8 @@ impl Engine {
         Ok(fresh)
     }
 
+    /// Writes a device's display entry (its name). This never makes it a member: membership
+    /// comes from signed admissions ([`Engine::admit`]).
     pub fn add_device(&mut self, node_id: &str, name: &str, now_ms: i64) -> Result<()> {
         self.doc.add_device(node_id, name, now_ms)?;
         self.persist(now_ms, false, &Changes::default())
@@ -888,12 +1944,83 @@ impl Engine {
         self.persist(now_ms(), false, &Changes::default())
     }
 
-    pub fn devices(&self) -> Vec<Device> {
-        self.doc.devices()
+    /// Emulates a hostile member deleting `node_id`'s device entry. Test-only.
+    #[doc(hidden)]
+    pub fn delete_device_for_test(&mut self, node_id: &str) -> Result<()> {
+        self.doc.delete_device_for_test(node_id)?;
+        self.persist(now_ms(), false, &Changes::default())
     }
 
+    /// Current members, this device included, with their display names from the CRDT (an
+    /// empty name when a member has no entry there).
+    pub fn devices(&self) -> Vec<Device> {
+        let listed: HashMap<String, Device> = self
+            .doc
+            .devices()
+            .into_iter()
+            .map(|d| (d.node_id.clone(), d))
+            .collect();
+        self.ledger
+            .members()
+            .iter()
+            .map(|id| {
+                let node_id = hex::encode(id);
+                listed.get(&node_id).cloned().unwrap_or(Device {
+                    node_id,
+                    name: String::new(),
+                    added_at_ms: 0,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether `node_id` is a current member, by the signed ledger alone.
     pub fn is_device(&self, node_id: &str) -> bool {
-        self.doc.is_device(node_id)
+        device_bytes(node_id).is_ok_and(|id| self.ledger.is_member(&id))
+    }
+
+    /// Reads the CRDT's record lists: every entry not seen before is offered to the ledger once
+    /// (which keeps only what verifies), and stored records a peer deleted from the lists are
+    /// appended again.
+    fn merge_crdt_ledger(&mut self, acc: &mut Accumulated) -> Result<()> {
+        let admission_entries = self.doc.admission_entries();
+        let removal_entries = self.doc.removal_entries();
+        let admissions: Vec<AdmissionRecord> = admission_entries
+            .iter()
+            .filter(|e| self.seen_entries.insert((*e).clone()))
+            .filter_map(|e| AdmissionRecord::from_hex(e).ok())
+            .collect();
+        let removals: Vec<RemovalRecord> = removal_entries
+            .iter()
+            .filter(|e| self.seen_entries.insert((*e).clone()))
+            .filter_map(|e| RemovalRecord::from_hex(e).ok())
+            .collect();
+        if !admissions.is_empty() || !removals.is_empty() {
+            self.merge_ledger_into(&admissions, &removals, &mut acc.ledger)?;
+        }
+        // Keyed by record id: a re-assert writes only what is missing, once, however full the
+        // maps are.
+        let lost: Vec<(String, bool, String)> = self
+            .stored_hex
+            .iter()
+            .filter(|(id, (admission, hex))| {
+                if *admission {
+                    !self.doc.has_admission(id, hex)
+                } else {
+                    !self.doc.has_removal(id, hex)
+                }
+            })
+            .map(|(id, (admission, hex))| (id.clone(), *admission, hex.clone()))
+            .collect();
+        for (id, admission, hex) in lost {
+            if admission {
+                self.doc.add_admission(&id, &hex)?;
+            } else {
+                self.doc.add_removal(&id, &hex)?;
+            }
+            acc.crdt_changed = true;
+        }
+        Ok(())
     }
 
     // ---- CRDT sync -------------------------------------------------------------------
@@ -952,11 +2079,15 @@ impl Engine {
         // Never reject a causally complete import (that would wedge sync forever); instead pull
         // an oversized merged scratchpad back under the cap with a local edit that syncs out.
         self.doc.enforce_scratchpad_cap()?;
+        // Re-assert this device's own entry: a peer overwriting it cannot lock this device out.
         if let Some((id, name)) = self.self_device.clone()
             && !self.doc.is_device(&id)
         {
             self.doc.add_device(&id, &name, now_ms)?;
         }
+        // The record lists may contain anything: only what the ledger verifies counts, and a
+        // record this device stored is appended again if a peer deletes it from the lists.
+        self.merge_crdt_ledger(acc)?;
         // A burn counts if any imported op made it, or if the merged state shows it, however
         // malformed the rest of the item is.
         let mut newly_burned: Vec<String> = burned_in_batch
@@ -1353,8 +2484,10 @@ impl Engine {
         now_ms: i64,
         budget: usize,
     ) -> Result<Outbox> {
+        // An outbox built for another target (the epoch rotated since) is built again.
+        let rotated = self.db.meta_get(SPOOL_TARGET_KEY)?.as_deref() != Some(target.as_bytes());
         self.spool_target(target)?;
-        if self.doc.version_vector() != out.vv || self.unsent_burns()? != out.burned {
+        if rotated || self.doc.version_vector() != out.vv || self.unsent_burns()? != out.burned {
             // The document or the burned set moved: build the outbox again from what is here now.
             return self.spool_outbox(target, now_ms, true, budget);
         }
@@ -1589,7 +2722,8 @@ impl Engine {
             if let Some(why) = &refused[index] {
                 // A member's burns are values, not document edits, so they still apply even
                 // though the rest of the body was refused: the sender will not send them again.
-                if self.is_device(&envelope.sender) {
+                // A stopped device applies nothing at all: it is no longer a member anywhere.
+                if !self.is_stopped() && self.is_device(&envelope.sender) {
                     self.peer_burns_inner(&envelope.burned, &mut have, &mut acc)?;
                 }
                 outcomes.push(SpoolEnvelopeOutcome::Rejected(why.clone()));
@@ -1652,6 +2786,7 @@ impl Engine {
             }
         }
         if acc.crdt_changed
+            || !acc.ledger.is_empty()
             || !acc.put.is_empty()
             || !acc.delete.is_empty()
             || !acc.burned.is_empty()
@@ -1679,6 +2814,21 @@ impl Engine {
         book: &mut SpoolBookkeeping,
     ) -> std::result::Result<SpoolEnvelopeOutcome, EnvelopeFault> {
         if !self.is_device(&envelope.sender) {
+            // A sender removed earlier in this round (or before) may still carry the removal it
+            // made in the epoch it was removed in: only its removal records are judged, nothing
+            // else of the envelope is applied.
+            if self.is_revoked(&envelope.sender) && !envelope.removals.is_empty() {
+                self.merge_ledger_into(&envelope.admissions, &envelope.removals, &mut acc.ledger)?;
+            }
+            return Ok(SpoolEnvelopeOutcome::NotMember);
+        }
+        if !envelope.removals.is_empty() || !envelope.admissions.is_empty() {
+            self.merge_ledger_into(&envelope.admissions, &envelope.removals, &mut acc.ledger)?;
+        }
+        if self.is_stopped() || !self.is_device(&envelope.sender) {
+            // The ledger may just have taken this device (or the sender) out: a stopped device
+            // reads the records and nothing else, so no burn, update or content of a peer's
+            // envelope is ever applied here after it stopped.
             return Ok(SpoolEnvelopeOutcome::NotMember);
         }
         // Earlier envelopes in this round count as uploaded already: the version they left clean
@@ -2283,6 +3433,8 @@ mod tests {
             updates,
             burned: Vec::new(),
             content: Vec::new(),
+            removals: Vec::new(),
+            admissions: Vec::new(),
             named: Vec::new(),
             until_secs: TEST_NOW / 1000,
             record_processed: true,
@@ -2305,6 +3457,8 @@ mod tests {
         let seeded = uuid::Uuid::now_v7().to_string();
         source.add_item(&seeded, ItemKind::Text, &commit, "laptop", TEST_NOW)?;
         let shallow = source.shallow_snapshot_for_test()?;
+        // Membership comes from a signed admission, not from the device entry.
+        engine.admit(&sender, "laptop", TEST_NOW)?;
         engine.db.save(&shallow, &SaveSet::default())?;
         engine.recover()?;
         assert!(engine.is_device(&sender));
@@ -2362,6 +3516,8 @@ mod tests {
         let seeded = uuid::Uuid::now_v7().to_string();
         source.add_item(&seeded, ItemKind::Text, &commit, "laptop", TEST_NOW)?;
         let shallow = source.shallow_snapshot_for_test()?;
+        // Membership comes from a signed admission, not from the device entry.
+        engine.admit(&sender, "laptop", TEST_NOW)?;
         engine.db.save(&shallow, &SaveSet::default())?;
         engine.recover()?;
         assert!(engine.item(&seeded).is_ok());
@@ -2432,6 +3588,970 @@ mod tests {
         assert_eq!(ids, std::slice::from_ref(&item.id));
         assert!(acc.delete.is_empty(), "{:?}", acc.delete);
         assert_eq!(acc.put.len(), 1);
+        Ok(())
+    }
+
+    fn hex_id(engine: &mut Engine) -> Result<String> {
+        Ok(hex::encode(engine.self_id()?))
+    }
+
+    /// A mesh of `names.len()` engines: the first admits every other one in turn, and each
+    /// joins with the first's grant. Returns the engines and their hex ids.
+    fn mesh(names: &[&str]) -> Result<(Vec<Engine>, Vec<String>)> {
+        let mut engines = Vec::new();
+        let mut ids = Vec::new();
+        for name in names {
+            let mut engine = Engine::in_memory(*name)?;
+            let id = hex_id(&mut engine)?;
+            engine.register_self(&id, name, TEST_NOW)?;
+            engines.push(engine);
+            ids.push(id);
+        }
+        for i in 1..engines.len() {
+            let (first, rest) = engines.split_at_mut(1);
+            let inviter = &mut first[0];
+            inviter.admit(&ids[i], names[i], TEST_NOW)?;
+            let grant = inviter.pairing_grant(Some(&ids[i]))?;
+            rest[i - 1].join_mesh(&grant, &ids[0], names[0], TEST_NOW)?;
+        }
+        for i in 1..engines.len() {
+            exchange(&mut engines, 0, i)?;
+        }
+        Ok((engines, ids))
+    }
+
+    /// One handshake's worth of ledger and secret exchange between `engines[x]` and `[y]`.
+    fn exchange(engines: &mut [Engine], x: usize, y: usize) -> Result<()> {
+        for (from, to) in [(x, y), (y, x)] {
+            let (admissions, removals) = engines[from].ledger_export();
+            engines[to].merge_ledger(&admissions, &removals)?;
+        }
+        for (from, to) in [(x, y), (y, x)] {
+            let to_id = hex_id(&mut engines[to])?;
+            if engines[from].is_device(&to_id) {
+                let steps = engines[from].rotation_chain();
+                engines[to].adopt_rotation(&steps)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The CRDT half of a sync, one way.
+    fn crdt(from: &Engine, to: &mut Engine) -> Result<()> {
+        let update = from.updates_since(&to.version_vector())?;
+        to.apply_remote(&update, TEST_NOW)?;
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_device_signs_a_record_rotates_and_queues_a_notice() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b", "tablet"])?;
+        let old_secret = *e[0].mesh_secret()?.as_bytes();
+        assert_eq!(e[0].mesh_epoch(), 0);
+        let (epoch, record) = e[0].remove_device(&ids[2], &ids[0], TEST_NOW)?;
+        assert_eq!(epoch, 1);
+        assert!(record.verify());
+        assert_eq!(hex::encode(record.signer), ids[0]);
+        assert_eq!(hex::encode(record.target), ids[2]);
+        assert_eq!(record.surviving.len(), 2);
+        assert_eq!(record.prev_hash, secret_hash(&old_secret));
+        let new_secret = *e[0].mesh_secret()?.as_bytes();
+        assert_ne!(new_secret, old_secret);
+        assert_eq!(record.new_hash, secret_hash(&new_secret));
+        assert!(e[0].is_revoked(&ids[2]) && !e[0].is_device(&ids[2]));
+        assert_eq!(e[0].devices().len(), 2);
+        // The old-epoch notice is persisted and due now, sealed for epoch 0's mailbox.
+        let notices = e[0].due_spool_notices(now_ms() / 1000 + 1)?;
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].mailbox_epoch, 0);
+        assert_eq!(notices[0].secret, old_secret);
+        assert_eq!(notices[0].removals, vec![record]);
+        // A device cannot remove itself, a non-member, or sign as someone else.
+        assert!(e[0].remove_device(&ids[0], &ids[0], TEST_NOW).is_err());
+        assert!(
+            e[0].remove_device(&device_id(9), &ids[0], TEST_NOW)
+                .is_err()
+        );
+        assert!(e[0].remove_device(&ids[1], &ids[1], TEST_NOW).is_err());
+        // B learns everything in one exchange.
+        exchange(&mut e, 0, 1)?;
+        assert_eq!(e[1].mesh_epoch(), 1);
+        assert_eq!(*e[1].mesh_secret()?.as_bytes(), new_secret);
+        assert!(e[1].is_revoked(&ids[2]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_forged_crdt_device_entry_is_never_a_member() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b"])?;
+        let forged = device_id(7);
+        // A member (or a removed device through a stale peer) writes a device entry.
+        e[0].add_device(&forged, "sybil", TEST_NOW)?;
+        assert!(!e[0].is_device(&forged));
+        let (a, rest) = e.split_at_mut(1);
+        crdt(&a[0], &mut rest[0])?;
+        assert!(!rest[0].is_device(&forged));
+        assert!(rest[0].devices().iter().all(|d| d.node_id != forged));
+        // So its proof of an old secret is never asked for: it gets no chain secrets either.
+        assert!(rest[0].is_device(&ids[0]));
+        Ok(())
+    }
+
+    #[test]
+    fn records_from_non_members_are_never_stored() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b"])?;
+        let stranger = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let flood: Vec<RemovalRecord> = (0..40u8)
+            .filter_map(|i| {
+                RemovalRecord::sign(
+                    &stranger,
+                    RemovalDraft {
+                        kind: KIND_REMOVE,
+                        target: device_bytes(&ids[1]).ok()?,
+                        epoch: 1,
+                        prev_hash: [i; 32],
+                        new_hash: [i; 32],
+                        prev_chain_hash: [0; 32],
+                        surviving: vec![stranger.verifying_key().to_bytes()],
+                        at_ms: 0,
+                    },
+                )
+                .ok()
+            })
+            .collect();
+        assert!(!e[0].merge_ledger(&[], &flood)?);
+        assert!(e[0].removal_records().is_empty());
+        assert!(e[0].is_device(&ids[1]));
+        // Through the CRDT too.
+        for record in &flood {
+            e[0].doc
+                .add_removal(&hex::encode(record.id()?), &record.to_hex()?)?;
+        }
+        let (a, rest) = e.split_at_mut(1);
+        crdt(&a[0], &mut rest[0])?;
+        assert!(rest[0].removal_records().is_empty());
+        assert_eq!(rest[0].ledger_epoch(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn deleting_the_removers_entry_and_restarting_does_not_undo_a_removal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut e, ids) = mesh(&["a", "t"])?;
+        // B lives on disk.
+        let mut b = Engine::open(dir.path(), "b")?;
+        let b_id = hex_id(&mut b)?;
+        b.register_self(&b_id, "b", TEST_NOW)?;
+        e[0].admit(&b_id, "b", TEST_NOW)?;
+        let grant = e[0].pairing_grant(Some(&b_id))?;
+        b.join_mesh(&grant, &ids[0], "a", TEST_NOW)?;
+        e[0].remove_device(&ids[1], &ids[0], TEST_NOW)?;
+        crdt(&e[0], &mut b)?;
+        assert!(b.is_revoked(&ids[1]));
+        // A hostile member deletes A's device entry and overwrites T's.
+        e[1].delete_device_for_test(&ids[0])?;
+        e[1].poison_device_for_test(&ids[1])?;
+        crdt(&e[1], &mut b)?;
+        b.delete_device_for_test(&ids[0])?;
+        drop(b);
+        let mut b = Engine::open(dir.path(), "b")?;
+        assert!(b.is_revoked(&ids[1]), "a restart must not un-revoke");
+        assert!(!b.is_device(&ids[1]));
+        assert!(b.is_device(&ids[0]));
+        assert!(b.is_device(&b_id));
+        assert_eq!(b.ledger_epoch(), 1);
+        // A record that arrives before any device entry is still used.
+        crdt(&e[0], &mut b)?;
+        Ok(())
+    }
+
+    #[test]
+    fn records_through_the_crdt_alone_update_membership_but_not_the_secret() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b", "t"])?;
+        e[0].remove_device(&ids[2], &ids[0], TEST_NOW)?;
+        let (a, rest) = e.split_at_mut(1);
+        crdt(&a[0], &mut rest[0])?;
+        let b = &mut rest[0];
+        assert!(b.is_revoked(&ids[2]));
+        assert_eq!(b.ledger_epoch(), 1);
+        assert_eq!(b.mesh_epoch(), 0, "the secret only travels in a handshake");
+        // A step whose secret the record does not name is refused; so is an epoch off the chain.
+        let wrong = scrip_proto::frames::RotationStep {
+            epoch: 1,
+            secret: [5; 32],
+        };
+        let beyond = scrip_proto::frames::RotationStep {
+            epoch: 2,
+            secret: *a[0].mesh_secret()?.as_bytes(),
+        };
+        assert!(!b.adopt_rotation(&[wrong, beyond])?);
+        assert!(b.adopt_rotation(&a[0].rotation_chain())?);
+        assert_eq!(b.mesh_epoch(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_mutual_removal_hands_neither_secret_on_and_the_survivor_recovers() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b", "t"])?;
+        let base = *e[1].mesh_secret()?.as_bytes();
+        // A removes T while T removes A, both at epoch 1.
+        let (_, by_a) = e[0].remove_device(&ids[2], &ids[0], TEST_NOW)?;
+        let (_, by_t) = e[2].remove_device(&ids[0], &ids[2], TEST_NOW)?;
+        e[1].merge_ledger(&[], &[by_a.clone(), by_t.clone()])?;
+        let b = &mut e[1];
+        assert!(b.is_revoked(&ids[0]) && b.is_revoked(&ids[2]));
+        assert!(b.has_removal_conflict());
+        // B, the lowest (and only) survivor, rotated at once with a recovery record.
+        assert_eq!(b.ledger_epoch(), 2);
+        assert_eq!(b.mesh_epoch(), 2);
+        let secret = *b.mesh_secret()?.as_bytes();
+        assert!(secret != base && secret_hash(&secret) != by_a.new_hash);
+        assert_ne!(secret_hash(&secret), by_t.new_hash);
+        assert!(
+            b.secret_at(1).is_none(),
+            "no secret for the contested epoch"
+        );
+        let recover = b.ledger.record_at(2).cloned();
+        assert_eq!(recover.as_ref().map(|r| r.kind), Some(KIND_RECOVER));
+        assert_eq!(recover.map(|r| r.prev_hash), Some(secret_hash(&base)));
+        // The person can dismiss the warning.
+        b.dismiss_removal_conflict()?;
+        assert!(!b.has_removal_conflict());
+        // A judges the same records, sees that the epoch removes it too, and stops before it
+        // (it neither keeps its own secret nor signs anything more).
+        e[0].merge_ledger(&[], &[by_t])?;
+        assert_eq!(e[0].ledger_epoch(), 0);
+        assert!(e[0].ledger.is_stopped());
+        assert!(e[0].remove_device(&ids[1], &ids[0], TEST_NOW).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_removal_that_lost_is_signed_again_on_the_winner() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b", "u", "v"])?;
+        let (_, by_a) = e[0].remove_device(&ids[2], &ids[0], TEST_NOW)?;
+        let (_, by_b) = e[1].remove_device(&ids[3], &ids[1], TEST_NOW)?;
+        exchange(&mut e, 0, 1)?;
+        exchange(&mut e, 0, 1)?;
+        // Whichever record won epoch 1, its signer's peer signed its removal again at epoch 2,
+        // so both targets are out and both devices agree.
+        for engine in &e[..2] {
+            assert_eq!(engine.ledger_epoch(), 2);
+            assert!(engine.is_revoked(&ids[2]) && engine.is_revoked(&ids[3]));
+            assert!(!engine.has_removal_conflict());
+        }
+        assert_eq!(
+            e[0].mesh_secret()?.as_bytes(),
+            e[1].mesh_secret()?.as_bytes()
+        );
+        let _ = (by_a, by_b);
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_rotation_record_on_one_parent_is_refused() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b", "t"])?;
+        let (a_id, t_id) = (e[0].self_id()?, device_bytes(&ids[2])?);
+        let checkpoint = e[0].ledger.checkpoint().clone();
+        // A genuine record of this device for the next epoch on this parent, left in storage by
+        // an older state (it extends a secret the chain no longer names, so it is not adopted).
+        let stored = RemovalRecord::sign(
+            &e[0].signing_key()?,
+            RemovalDraft {
+                kind: KIND_REMOVE,
+                target: t_id,
+                epoch: checkpoint.epoch + 1,
+                prev_hash: secret_hash(&[9; 32]),
+                new_hash: secret_hash(&[8; 32]),
+                prev_chain_hash: checkpoint.chain_hash,
+                surviving: vec![a_id],
+                at_ms: TEST_NOW,
+            },
+        )?;
+        let stored_id = stored.id()?;
+        let admissions: Vec<AdmissionRecord> = e[0].ledger.admissions().cloned().collect();
+        e[0].ledger = Ledger::restore(a_id, checkpoint, Vec::new(), admissions, vec![stored]);
+        assert_eq!(e[0].ledger.tip(), 0);
+        assert!(e[0].ledger.is_member(&t_id));
+        assert!(
+            e[0].ledger
+                .removals()
+                .any(|r| r.id().ok() == Some(stored_id))
+        );
+        // A second record on that parent would prove this device equivocated, so it is refused
+        // and nothing is signed.
+        let refused = e[0].remove_device(&ids[2], &ids[0], TEST_NOW).err();
+        assert!(
+            matches!(refused, Some(CoreError::Invalid(ref why)) if why.contains("already signed")),
+            "{refused:?}"
+        );
+        assert_eq!(e[0].ledger.tip(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_secret_that_never_arrived_does_not_hide_later_ones() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b", "c", "x", "y"])?;
+        // A removes X, and goes away after its records reach B and C, but not its secret.
+        let (_, r1) = e[0].remove_device(&ids[3], &ids[0], TEST_NOW)?;
+        for i in [1, 2] {
+            e[i].merge_ledger(&[], std::slice::from_ref(&r1))?;
+            assert_eq!(e[i].ledger_epoch(), 1);
+            assert_eq!(e[i].mesh_epoch(), 0);
+        }
+        // B removes Y on top of it: its secret still reaches C.
+        let (_, r2) = e[1].remove_device(&ids[4], &ids[1], TEST_NOW)?;
+        assert_eq!(r2.epoch, 2);
+        let steps = e[1].rotation_chain();
+        assert_eq!(steps.iter().map(|s| s.epoch).collect::<Vec<_>>(), vec![2]);
+        e[2].merge_ledger(&[], std::slice::from_ref(&r2))?;
+        assert!(e[2].adopt_rotation(&steps)?);
+        assert_eq!(e[2].secret_at(2), e[1].secret_at(2));
+        assert!(e[2].spool_upload_allowed());
+        // B's notice goes to the newest mailbox it holds (epoch 0) and carries both records.
+        let notices = e[1].due_spool_notices(now_ms() / 1000 + 1)?;
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].mailbox_epoch, 0);
+        assert_eq!(notices[0].removals, vec![r1, r2]);
+        Ok(())
+    }
+
+    /// Removal records signed by this device, newest first.
+    fn signed_by(engine: &mut Engine) -> Result<Vec<RemovalRecord>> {
+        let own = engine.self_id()?;
+        Ok(engine
+            .removal_records()
+            .into_iter()
+            .filter(|r| r.signer == own)
+            .collect())
+    }
+
+    #[test]
+    fn a_rejudged_epoch_never_launders_a_removed_devices_later_removal() -> Result<()> {
+        // Stale S sees X remove A and then B; A's removal of X for the same epoch arrives last.
+        let (mut e, ids) = mesh(&["s", "x", "a", "b"])?;
+        let (_, x_a) = e[1].remove_device(&ids[2], &ids[1], TEST_NOW)?;
+        let (_, x_b) = e[1].remove_device(&ids[3], &ids[1], TEST_NOW)?;
+        let (_, a_x) = e[2].remove_device(&ids[1], &ids[2], TEST_NOW)?;
+        e[0].merge_ledger(&[], &[x_a, x_b])?;
+        assert!(e[0].is_revoked(&ids[3]));
+        e[0].merge_ledger(&[], &[a_x])?;
+        // Epoch 1 is a mutual removal; X's removal of B went with it and nobody signs it again.
+        assert!(e[0].is_revoked(&ids[1]) && e[0].is_revoked(&ids[2]));
+        assert!(e[0].is_device(&ids[3]) && !e[0].is_revoked(&ids[3]));
+        let b = device_bytes(&ids[3])?;
+        assert!(
+            signed_by(&mut e[0])?
+                .iter()
+                .all(|r| !r.is_remove() || r.target != b),
+            "S must not remove B on X's behalf"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_member_never_signs_a_removed_devices_removal() -> Result<()> {
+        // B removes U and then A; A's removal of B for epoch 1 competes there.
+        let (mut e, ids) = mesh(&["c", "a", "b", "u"])?;
+        let (_, b_u) = e[2].remove_device(&ids[3], &ids[2], TEST_NOW)?;
+        let (_, b_a) = e[2].remove_device(&ids[1], &ids[2], TEST_NOW)?;
+        let (_, a_b) = e[1].remove_device(&ids[2], &ids[1], TEST_NOW)?;
+        // When A's answer arrives before B's second step, A wins epoch 1 and B's later removal
+        // of A never counts.
+        e[0].merge_ledger(&[], &[b_u.clone(), a_b.clone()])?;
+        e[0].merge_ledger(&[], std::slice::from_ref(&b_a))?;
+        assert!(e[0].is_device(&ids[1]) && e[0].is_revoked(&ids[2]));
+        // And C never signs a removal of anyone on B's behalf.
+        assert!(signed_by(&mut e[0])?.iter().all(|r| !r.is_remove()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_hidden_sybils_undone_removal_is_never_revived() -> Result<()> {
+        // T admits Q, which only B hears of; Q's id sorts above P's, so P's record wins.
+        let (mut e, ids) = mesh(&["b", "p", "x", "h", "t"])?;
+        let (mut q, q_id) = loop {
+            let mut q = Engine::in_memory("q")?;
+            let q_id = hex_id(&mut q)?;
+            if q_id > ids[1] {
+                break (q, q_id);
+            }
+        };
+        e[4].admit(&q_id, "q", TEST_NOW)?;
+        let grant = e[4].pairing_grant(Some(&q_id))?;
+        q.join_mesh(&grant, &ids[4], "t", TEST_NOW)?;
+        let (admissions, removals) = e[4].ledger_export();
+        e[0].merge_ledger(&admissions, &removals)?;
+        let (_, q_h) = q.remove_device(&ids[3], &q_id, TEST_NOW)?;
+        e[0].merge_ledger(&[], std::slice::from_ref(&q_h))?;
+        assert!(e[0].is_revoked(&ids[3]));
+        // P removes X without knowing Q: P's record wins and leaves Q out.
+        let (_, p_x) = e[1].remove_device(&ids[2], &ids[1], TEST_NOW)?;
+        e[0].merge_ledger(&[], std::slice::from_ref(&p_x))?;
+        assert_eq!(e[0].ledger.record_at(1).map(|r| r.signer), Some(p_x.signer));
+        assert!(!e[0].is_device(&q_id));
+        // Q's removal of H is not signed again by anyone: H stays.
+        assert!(e[0].is_device(&ids[3]) && !e[0].is_revoked(&ids[3]));
+        assert!(signed_by(&mut e[0])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_record_that_lost_its_epoch_is_never_revived() -> Result<()> {
+        let (mut e, ids) = mesh(&["p", "h", "q", "x"])?;
+        // Of P and Q, the higher id signs a removal of H that loses to the lower one's.
+        let (low, high) = if ids[0] < ids[2] { (0, 2) } else { (2, 0) };
+        let (_, losing) = e[high].remove_device(&ids[1], &ids[high], TEST_NOW)?;
+        let (_, winning) = e[low].remove_device(&ids[3], &ids[low], TEST_NOW)?;
+        e[1].merge_ledger(&[], &[losing.clone(), winning.clone()])?;
+        assert_eq!(
+            e[1].ledger.record_at(1).map(|r| r.signer),
+            Some(winning.signer)
+        );
+        // The loser is then removed for good: its losing record stays dead, H stays.
+        e[low].merge_ledger(&[], std::slice::from_ref(&losing))?;
+        let high_id = ids[high].clone();
+        let low_id = ids[low].clone();
+        let (_, removal) = e[low].remove_device(&high_id, &low_id, TEST_NOW)?;
+        e[1].merge_ledger(&[], std::slice::from_ref(&removal))?;
+        assert!(e[1].is_revoked(&high_id));
+        assert!(e[1].is_device(&ids[1]) && e[low].is_device(&ids[1]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_joiner_refuses_a_grant_without_the_current_secret() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "t"])?;
+        e[0].remove_device(&ids[1], &ids[0], TEST_NOW)?;
+        let mut j = Engine::in_memory("j")?;
+        let j_id = hex_id(&mut j)?;
+        e[0].admit(&j_id, "j", TEST_NOW)?;
+        let mut grant = e[0].pairing_grant(Some(&j_id))?;
+        assert_eq!(
+            grant.admissions.first().map(|a| hex::encode(a.device)),
+            Some(j_id.clone())
+        );
+        // Only the stale epoch-0 secret: refused, and nothing changes.
+        grant.secrets.retain(|(epoch, _)| *epoch == 0);
+        assert!(j.join_mesh(&grant, &ids[0], "a", TEST_NOW).is_err());
+        assert!(!j.is_paired());
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_removed_after_its_own_removal_keeps_both_across_a_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut e, ids) = mesh(&["a", "b", "c"])?;
+        let mut d = Engine::open(dir.path(), "d")?;
+        let d_id = hex_id(&mut d)?;
+        e[0].admit(&d_id, "d", TEST_NOW)?;
+        let grant = e[0].pairing_grant(Some(&d_id))?;
+        d.join_mesh(&grant, &ids[0], "a", TEST_NOW)?;
+        exchange(&mut e, 0, 2)?;
+        // A removes B; C removes A; D gets both, with their secrets.
+        e[0].remove_device(&ids[1], &ids[0], TEST_NOW)?;
+        exchange(&mut e, 0, 2)?;
+        e[2].remove_device(&ids[0], &ids[2], TEST_NOW)?;
+        let (admissions, removals) = e[2].ledger_export();
+        d.merge_ledger(&admissions, &removals)?;
+        assert!(d.adopt_rotation(&e[2].rotation_chain())?);
+        let secret = *d.mesh_secret()?.as_bytes();
+        assert_eq!(d.mesh_epoch(), 2);
+        for _ in 0..2 {
+            d.merge_ledger(&[], &[])?;
+        }
+        drop(d);
+        let mut d = Engine::open(dir.path(), "d")?;
+        assert_eq!(d.ledger_epoch(), 2);
+        assert_eq!(d.mesh_epoch(), 2);
+        assert_eq!(*d.mesh_secret()?.as_bytes(), secret);
+        assert!(d.is_revoked(&ids[0]) && d.is_revoked(&ids[1]));
+        assert!(d.secret_at(1).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_device_out_of_a_mutual_removal_shares_nothing_more() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b", "t"])?;
+        e[0].remove_device(&ids[2], &ids[0], TEST_NOW)?;
+        assert!(e[0].spool_upload_allowed());
+        let (_, by_t) = e[2].remove_device(&ids[0], &ids[2], TEST_NOW)?;
+        e[0].merge_ledger(&[], &[by_t])?;
+        let a = &mut e[0];
+        assert!(a.is_stopped());
+        assert!(a.has_removal_conflict(), "the person is told");
+        assert!(!a.spool_upload_allowed());
+        assert!(a.remove_device(&ids[1], &ids[0], TEST_NOW).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_equivocator_kept_by_the_winner_never_gets_the_next_secret() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b", "c", "x"])?;
+        // A removes B keeping X, and X gets A's secret.
+        let (_, a_b) = e[0].remove_device(&ids[1], &ids[0], TEST_NOW)?;
+        exchange(&mut e, 0, 3)?;
+        assert_eq!(e[3].mesh_epoch(), 1);
+        // X then signs two removals for that epoch.
+        let x_key = e[3].signing_key()?;
+        let base = e[2].ledger.clone();
+        let sign = |target: &str, secret: u8| -> Result<RemovalRecord> {
+            let target = device_bytes(target)?;
+            Ok(RemovalRecord::sign(
+                &x_key,
+                RemovalDraft {
+                    kind: KIND_REMOVE,
+                    target,
+                    epoch: 1,
+                    prev_hash: base.tip_secret_hash(),
+                    new_hash: secret_hash(&[secret; 32]),
+                    prev_chain_hash: base.tip_chain_hash(),
+                    surviving: base
+                        .members()
+                        .iter()
+                        .copied()
+                        .filter(|m| *m != target)
+                        .collect(),
+                    at_ms: TEST_NOW,
+                },
+            )?)
+        };
+        let (x1, x2) = (sign(&ids[2], 1)?, sign(&ids[0], 2)?);
+        for i in [0, 2] {
+            e[i].merge_ledger(&[], &[a_b.clone(), x1.clone(), x2.clone()])?;
+            assert!(e[i].ledger.tip_is_contest() || e[i].ledger_epoch() == 2);
+            assert!(e[i].is_revoked(&ids[3]) && e[i].is_revoked(&ids[1]));
+        }
+        exchange(&mut e, 0, 2)?;
+        // The lowest survivor rotated; both survivors share the new secret, X does not.
+        assert_eq!(e[0].ledger_epoch(), 2);
+        assert_eq!(e[0].mesh_epoch(), 2);
+        assert_eq!(e[0].secret_at(2), e[2].secret_at(2));
+        assert!(
+            e[0].secret_at(1).is_none(),
+            "A's own secret for epoch 1 is dropped"
+        );
+        assert!(!e[0].is_device(&ids[3]));
+        assert_eq!(e[3].secret_at(2), None);
+        // The proof of equivocation travels with a pairing grant and a spool notice.
+        let mut j = Engine::in_memory("j")?;
+        let j_id = hex_id(&mut j)?;
+        e[0].admit(&j_id, "j", TEST_NOW)?;
+        let grant = e[0].pairing_grant(Some(&j_id))?;
+        assert!(grant.removals.contains(&x1) && grant.removals.contains(&x2));
+        let lowest = if e[0].ledger.record_at(2).map(|r| r.signer) == Some(e[0].self_id()?) {
+            0
+        } else {
+            2
+        };
+        let notices = e[lowest].due_spool_notices(now_ms() / 1000 + 1)?;
+        assert!(
+            notices
+                .iter()
+                .any(|n| n.removals.contains(&x1) && n.removals.contains(&x2))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_long_chain_catches_up_in_one_exchange() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b"])?;
+        for i in 0..scrip_proto::frames::MAX_ROTATION_STEPS {
+            let mut extra = Engine::in_memory("extra")?;
+            let extra_id = hex_id(&mut extra)?;
+            e[0].admit(&extra_id, &format!("old {i}"), TEST_NOW)?;
+            e[0].remove_device(&extra_id, &ids[0], TEST_NOW)?;
+        }
+        assert_eq!(e[0].mesh_epoch(), 64);
+        assert_eq!(e[0].rotation_chain().len(), 64);
+        exchange(&mut e, 0, 1)?;
+        assert_eq!(e[1].mesh_epoch(), 64);
+        assert_eq!(
+            e[1].mesh_secret()?.as_bytes(),
+            e[0].mesh_secret()?.as_bytes()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_database_from_before_signed_membership_snapshots_its_devices_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (x, y) = (device_id(0x11), device_id(0x22));
+        let own = {
+            let mut engine = Engine::open(dir.path(), "laptop")?;
+            let own = hex_id(&mut engine)?;
+            engine.register_self(&own, "laptop", TEST_NOW)?;
+            engine.add_device(&x, "phone", TEST_NOW)?;
+            engine.add_device(&y, "tablet", TEST_NOW)?;
+            engine.add_device(&hex::encode([0u8; 32]), "nobody", TEST_NOW)?;
+            engine.mark_paired()?;
+            own
+        };
+        {
+            // Roll the database back to the last released layout: no ledger at all.
+            let conn = rusqlite::Connection::open(dir.path().join(DB_FILE))?;
+            conn.execute_batch(
+                "DROP TABLE admissions; DROP TABLE removals; DROP TABLE legacy_members;
+                 DROP TABLE spool_notices;
+                 DELETE FROM meta WHERE key IN ('ledger_checkpoint', 'ledger_chain');
+                 PRAGMA user_version = 5;",
+            )?;
+        }
+        let mut engine = Engine::open(dir.path(), "laptop")?;
+        for id in [&own, &x, &y] {
+            assert!(engine.is_device(id), "{id}");
+        }
+        assert_eq!(engine.db.legacy_members()?.len(), 3);
+        // Later CRDT entries never extend the snapshot or the membership.
+        let late = device_id(0x33);
+        engine.add_device(&late, "late", TEST_NOW)?;
+        drop(engine);
+        let mut engine = Engine::open(dir.path(), "laptop")?;
+        assert!(!engine.is_device(&late));
+        assert_eq!(engine.db.legacy_members()?.len(), 3);
+        // This device attested the others with signed admissions, so a peer can check them.
+        let (admissions, _) = engine.ledger_export();
+        assert_eq!(admissions.len(), 3);
+        assert!(engine.is_device(&own));
+        let _ = hex_id(&mut engine)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_leave_flag_survives_a_reopen_and_reset_clears_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        {
+            let mut engine = Engine::open(dir.path(), "phone")?;
+            engine.mark_leaving()?;
+            assert!(engine.is_leaving());
+        }
+        let mut engine = Engine::open(dir.path(), "phone")?;
+        assert!(
+            engine.is_leaving(),
+            "the leave is resumed on the next start"
+        );
+        let before = hex_id(&mut engine)?;
+        engine.reset_to_unpaired()?;
+        assert!(!engine.is_leaving());
+        assert_ne!(hex_id(&mut engine)?, before, "a reset gives a new identity");
+        drop(engine);
+        let reopened = Engine::open(dir.path(), "phone")?;
+        assert!(!reopened.is_leaving());
+        assert!(!reopened.is_paired());
+        Ok(())
+    }
+
+    #[test]
+    fn a_pending_spool_notice_survives_a_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (record_id, secret) = {
+            let mut a = Engine::open(dir.path(), "a")?;
+            let a_id = hex_id(&mut a)?;
+            let mut t = Engine::in_memory("t")?;
+            let t_id = hex_id(&mut t)?;
+            a.admit(&t_id, "t", TEST_NOW)?;
+            let secret = *a.mesh_secret()?.as_bytes();
+            let (_, record) = a.remove_device(&t_id, &a_id, TEST_NOW)?;
+            (hex::encode(record.id()?), secret)
+        };
+        let mut a = Engine::open(dir.path(), "a")?;
+        let now = now_ms() / 1000;
+        let due = a.due_spool_notices(now)?;
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].record_id, record_id);
+        assert_eq!(due[0].secret, secret);
+        // A failed attempt is retried soon; a delivered one is repeated until it expires.
+        a.spool_notice_done(&record_id, false, now)?;
+        assert!(a.due_spool_notices(now)?.is_empty());
+        assert_eq!(a.due_spool_notices(now + SPOOL_NOTICE_RETRY_SECS)?.len(), 1);
+        a.spool_notice_done(&record_id, true, now)?;
+        assert!(
+            a.due_spool_notices(now + SPOOL_NOTICE_RETRY_SECS)?
+                .is_empty()
+        );
+        assert_eq!(
+            a.due_spool_notices(now + SPOOL_NOTICE_REPEAT_SECS)?.len(),
+            1
+        );
+        assert!(
+            a.due_spool_notices(now + SPOOL_NOTICE_TTL_SECS + 1)?
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_notice_carries_a_multi_hop_admission_chain() -> Result<()> {
+        // B admits C and C admits D, so D's admission rests on C's, which rests on B's. A
+        // removal that keeps only D must carry every link, or a reader that never saw them
+        // cannot validate the surviving set at all.
+        let (mut e, mut ids) = mesh(&["a", "b"])?;
+        let mut c = Engine::in_memory("c")?;
+        let c_id = hex_id(&mut c)?;
+        e[1].admit(&c_id, "c", TEST_NOW)?;
+        let grant = e[1].pairing_grant(Some(&c_id))?;
+        c.join_mesh(&grant, &ids[1], "b", TEST_NOW)?;
+        let mut d = Engine::in_memory("d")?;
+        let d_id = hex_id(&mut d)?;
+        c.admit(&d_id, "d", TEST_NOW)?;
+        let grant = c.pairing_grant(Some(&d_id))?;
+        d.join_mesh(&grant, &c_id, "c", TEST_NOW)?;
+        e.push(c);
+        e.push(d);
+        ids.push(c_id.clone());
+        ids.push(d_id.clone());
+        exchange(&mut e, 0, 2)?;
+        exchange(&mut e, 0, 3)?;
+        exchange(&mut e, 0, 1)?;
+        let (a_id, b_id, c_bytes, d_bytes) = (
+            e[0].self_id()?,
+            device_bytes(&ids[1])?,
+            device_bytes(&c_id)?,
+            device_bytes(&d_id)?,
+        );
+        assert!(e[0].ledger.is_member(&d_bytes) && e[0].ledger.is_member(&c_bytes));
+        // A removes B and keeps only itself and D (C is left out without being named).
+        let record = RemovalRecord::sign(
+            &e[0].signing_key()?,
+            RemovalDraft {
+                kind: KIND_REMOVE,
+                target: b_id,
+                epoch: e[0].ledger.tip() + 1,
+                prev_hash: e[0].ledger.tip_secret_hash(),
+                new_hash: secret_hash(&[7; 32]),
+                prev_chain_hash: e[0].ledger.tip_chain_hash(),
+                surviving: vec![a_id, d_bytes],
+                at_ms: TEST_NOW,
+            },
+        )?;
+        e[0].merge_ledger(&[], std::slice::from_ref(&record))?;
+        assert_eq!(e[0].ledger_epoch(), 1);
+        let (removals, admissions) = e[0].notice_contents(record, 0);
+        let devices: BTreeSet<DeviceId> = admissions.iter().map(|a| a.device).collect();
+        assert!(
+            devices.contains(&d_bytes) && devices.contains(&c_bytes),
+            "the notice must carry D's admission and C's, which D's rests on"
+        );
+        // A reader at the same checkpoint replays the notice alone and reaches the same members.
+        let mut reader = Ledger::restore(
+            a_id,
+            e[0].ledger.checkpoint().clone(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        reader.merge(&admissions, &removals);
+        assert_eq!(reader.tip(), 1);
+        assert_eq!(reader.members(), e[0].ledger.members());
+        assert!(reader.is_member(&d_bytes));
+        Ok(())
+    }
+
+    #[test]
+    fn a_notice_filters_referenced_admissions_before_truncating() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b"])?;
+        let (a_key, b_key) = (e[0].signing_key()?, e[1].signing_key()?);
+        let (a_id, b_id) = (e[0].self_id()?, device_bytes(&ids[1])?);
+        let fillers: Vec<DeviceId> = (0u8..55)
+            .map(|i| {
+                ed25519_dalek::SigningKey::from_bytes(&[10 + i; 32])
+                    .verifying_key()
+                    .to_bytes()
+            })
+            .collect();
+        let epoch0_fillers: Vec<AdmissionRecord> = fillers
+            .iter()
+            .map(|id| {
+                Ok(AdmissionRecord::sign(
+                    &a_key,
+                    *id,
+                    0,
+                    e[0].ledger.tip_secret_hash(),
+                    e[0].ledger.tip_chain_hash(),
+                    TEST_NOW,
+                )?)
+            })
+            .collect::<Result<_>>()?;
+        e[0].merge_ledger(&epoch0_fillers, &[])?;
+
+        for epoch in 1u64..=5 {
+            let tag = epoch.to_le_bytes()[0];
+            let z_id = ed25519_dalek::SigningKey::from_bytes(&[100 + tag; 32])
+                .verifying_key()
+                .to_bytes();
+            let admit_z = AdmissionRecord::sign(
+                &a_key,
+                z_id,
+                epoch - 1,
+                e[0].ledger.tip_secret_hash(),
+                e[0].ledger.tip_chain_hash(),
+                TEST_NOW,
+            )?;
+            e[0].merge_ledger(&[admit_z], &[])?;
+            let mut surviving = vec![a_id, b_id];
+            surviving.extend_from_slice(&fillers);
+            let remove_z = RemovalRecord::sign(
+                &a_key,
+                RemovalDraft {
+                    kind: KIND_REMOVE,
+                    target: z_id,
+                    epoch,
+                    prev_hash: e[0].ledger.tip_secret_hash(),
+                    new_hash: secret_hash(&[tag; 32]),
+                    prev_chain_hash: e[0].ledger.tip_chain_hash(),
+                    surviving,
+                    at_ms: TEST_NOW,
+                },
+            )?;
+            e[0].merge_ledger(&[], std::slice::from_ref(&remove_z))?;
+            assert_eq!(e[0].ledger_epoch(), epoch);
+
+            let extra: Vec<AdmissionRecord> = fillers
+                .iter()
+                .map(|id| {
+                    Ok(AdmissionRecord::sign(
+                        &a_key,
+                        *id,
+                        epoch,
+                        e[0].ledger.tip_secret_hash(),
+                        e[0].ledger.tip_chain_hash(),
+                        TEST_NOW,
+                    )?)
+                })
+                .collect::<Result<_>>()?;
+            e[0].merge_ledger(&extra, &[])?;
+        }
+
+        // Snapshot before C and D exist: the reader has caught up to epoch 5 without them.
+        let mut reader = e[0].ledger.clone();
+        let c_key = ed25519_dalek::SigningKey::from_bytes(&[200; 32]);
+        let d_key = ed25519_dalek::SigningKey::from_bytes(&[201; 32]);
+        let c_bytes = c_key.verifying_key().to_bytes();
+        let d_bytes = d_key.verifying_key().to_bytes();
+        let admit_c = AdmissionRecord::sign(
+            &b_key,
+            c_bytes,
+            5,
+            e[0].ledger.tip_secret_hash(),
+            e[0].ledger.tip_chain_hash(),
+            TEST_NOW,
+        )?;
+        let admit_d = AdmissionRecord::sign(
+            &c_key,
+            d_bytes,
+            5,
+            e[0].ledger.tip_secret_hash(),
+            e[0].ledger.tip_chain_hash(),
+            TEST_NOW,
+        )?;
+        e[0].merge_ledger(&[admit_c, admit_d], &[])?;
+        assert!(e[0].ledger.is_member(&c_bytes) && e[0].ledger.is_member(&d_bytes));
+
+        // A removes B at epoch 6 keeping only itself and D (leaving C out), then A's filler
+        // members retain 7 * 55 = 385 > MAX_ADMISSION_RECORDS stored admissions so an unfiltered
+        // ledger export drops non-member C under the frame cap.
+        let record = RemovalRecord::sign(
+            &a_key,
+            RemovalDraft {
+                kind: KIND_REMOVE,
+                target: b_id,
+                epoch: 6,
+                prev_hash: e[0].ledger.tip_secret_hash(),
+                new_hash: secret_hash(&[7; 32]),
+                prev_chain_hash: e[0].ledger.tip_chain_hash(),
+                surviving: vec![a_id, d_bytes],
+                at_ms: TEST_NOW,
+            },
+        )?;
+        e[0].merge_ledger(&[], std::slice::from_ref(&record))?;
+        assert_eq!(e[0].ledger_epoch(), 6);
+        let epoch6_fillers: Vec<AdmissionRecord> = fillers
+            .iter()
+            .map(|id| {
+                Ok(AdmissionRecord::sign(
+                    &a_key,
+                    *id,
+                    6,
+                    e[0].ledger.tip_secret_hash(),
+                    e[0].ledger.tip_chain_hash(),
+                    TEST_NOW,
+                )?)
+            })
+            .collect::<Result<_>>()?;
+        e[0].merge_ledger(&epoch6_fillers, &[])?;
+        assert!(
+            e[0].ledger
+                .needed_admissions(None)
+                .iter()
+                .all(|a| a.device != c_bytes)
+        );
+
+        let (removals, admissions) = e[0].notice_contents(record, 5);
+        assert!(admissions.len() <= scrip_proto::admission::MAX_ADMISSION_RECORDS);
+        let devices: BTreeSet<DeviceId> = admissions.iter().map(|a| a.device).collect();
+        assert!(devices.contains(&c_bytes) && devices.contains(&d_bytes));
+
+        reader.merge(&admissions, &removals);
+        assert_eq!(reader.tip(), 6);
+        assert!(reader.is_member(&d_bytes));
+        assert!(!reader.is_member(&b_id));
+        Ok(())
+    }
+
+    #[test]
+    fn records_that_arrive_before_any_device_entry_still_count() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b", "t"])?;
+        let mut j = Engine::in_memory("j")?;
+        let j_id = hex_id(&mut j)?;
+        e[0].admit(&j_id, "j", TEST_NOW)?;
+        e[0].remove_device(&ids[2], &ids[0], TEST_NOW)?;
+        // B gets the signed records alone, before any CRDT update (so no device entry for J).
+        let (admissions, removals) = e[0].ledger_export();
+        e[1].merge_ledger(&admissions, &removals)?;
+        assert!(e[1].doc.devices().iter().all(|d| d.node_id != j_id));
+        assert!(e[1].is_device(&j_id));
+        assert!(e[1].is_revoked(&ids[2]));
+        // The device entries arriving later change nothing about membership.
+        let (a, rest) = e.split_at_mut(1);
+        crdt(&a[0], &mut rest[0])?;
+        assert!(rest[0].is_device(&j_id) && rest[0].is_revoked(&ids[2]));
+        assert!(
+            rest[0]
+                .devices()
+                .iter()
+                .any(|d| d.node_id == j_id && d.name == "j")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_removed_device_cannot_be_admitted_again() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "t"])?;
+        e[0].remove_device(&ids[1], &ids[0], TEST_NOW)?;
+        assert!(e[0].admit(&ids[1], "t", TEST_NOW).is_err());
+        assert!(!e[0].is_device(&ids[1]));
+        Ok(())
+    }
+
+    #[test]
+    fn resetting_wipes_every_local_secret_item_and_tombstone() -> Result<()> {
+        let (mut e, ids) = mesh(&["laptop", "tablet"])?;
+        let engine = &mut e[0];
+        engine.remove_device(&ids[1], &ids[0], TEST_NOW)?;
+        text_item(engine, "gone")?;
+        engine.set_scratchpad("gone too")?;
+        assert!(engine.is_paired());
+        let old_secret = *engine.mesh_secret()?.as_bytes();
+
+        engine.reset_to_unpaired()?;
+        assert!(!engine.is_paired());
+        assert_eq!(engine.devices().len(), 1, "only the new identity");
+        assert_eq!(engine.visible_count(TEST_NOW)?, 0);
+        assert_eq!(engine.scratchpad(), "");
+        assert!(engine.revoked_ids().is_empty());
+        assert_eq!(engine.mesh_epoch(), 0);
+        assert_ne!(*engine.mesh_secret()?.as_bytes(), old_secret);
+        assert!(engine.due_spool_notices(i64::MAX / 2)?.is_empty());
         Ok(())
     }
 

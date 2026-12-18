@@ -882,3 +882,84 @@ fn clipboard_notifications_are_on_by_default_and_can_be_turned_off() -> TestResu
     assert_eq!(loud["status"]["notify"], true);
     Ok(())
 }
+
+/// Removing another device rotates the mesh secret; the removed device stops syncing but keeps
+/// what it has. Leaving wipes this device and gives it a fresh identity.
+#[test]
+fn removing_a_device_and_leaving_the_mesh_over_the_socket() -> TestResult {
+    let laptop = daemon("laptop")?;
+    let phone = daemon("phone")?;
+    pair(&laptop, &phone, "y\n")?;
+    let phone_id = scrip_json(&phone, &["status"])?["node_id"]
+        .as_str()
+        .ok_or("no node id")?
+        .to_owned();
+    scrip(&phone, &["add", "on the phone"])?;
+    scrip(&laptop, &["sync"])?;
+
+    // A device cannot remove itself this way.
+    let out = scrip_with_input(&laptop, &["devices", "remove", "laptop"], "y\n")?;
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("scrip leave"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Unknown devices are refused.
+    let out = scrip_with_input(&laptop, &["devices", "remove", "printer"], "y\n")?;
+    assert!(!out.status.success());
+    // The confirmation defaults to no.
+    let out = scrip_with_input(&laptop, &["devices", "remove", "phone"], "n\n")?;
+    assert!(!out.status.success());
+    assert!(scrip(&laptop, &["devices"])?.contains("phone"));
+
+    // Confirmed: the device goes and the secret rotates.
+    let out = scrip_with_input(&laptop, &["devices", "remove", "phone"], "y\n")?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("removed phone"), "{text}");
+    assert!(text.contains("rotated"), "{text}");
+    let devices = scrip(&laptop, &["devices"])?;
+    assert!(!devices.contains("phone"), "{devices}");
+    // An ordinary removal is no conflict, and dismissing is always safe.
+    assert!(!scrip(&laptop, &["status"])?.contains("warning"));
+    scrip(&laptop, &["devices", "dismiss"])?;
+
+    // The removed device cannot sync any more, but still has its clip.
+    let sync = scrip(&phone, &["sync"])?;
+    assert!(sync.contains("not reached"), "{sync}");
+    assert_eq!(texts(&scrip_json(&phone, &["list"])?), ["on the phone"]);
+
+    // Leaving wipes it and gives it a fresh identity (JSON output names the outcome).
+    let left = scrip_json(&phone, &["leave", "--yes"])?;
+    assert_eq!(left["kind"], "left");
+    let status = scrip_json(&phone, &["status"])?;
+    assert_eq!(status["paired"], false);
+    assert_ne!(status["node_id"].as_str(), Some(phone_id.as_str()));
+    assert!(
+        scrip(&phone, &["status"])?.contains("not paired yet"),
+        "a fresh device"
+    );
+    assert_eq!(
+        scrip_json(&phone, &["list"])?["items"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+
+    // Still fresh and unpaired after a restart.
+    let mut phone = phone;
+    phone.restart("phone")?;
+    assert!(scrip(&phone, &["status"])?.contains("not paired yet"));
+    assert_eq!(
+        scrip_json(&phone, &["list"])?["items"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+    Ok(())
+}

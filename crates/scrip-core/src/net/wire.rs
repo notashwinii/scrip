@@ -4,9 +4,11 @@ use std::collections::HashSet;
 
 use iroh::endpoint::{RecvStream, SendStream};
 use scrip_proto::frames::{
-    ContentWire, MAX_FRAME_LEN, MAX_SYNC_CONTENT, MAX_SYNC_UPDATES, MAX_WANT_IDS, PairFrame,
-    SYNC_CHUNK, SyncFrame, decode_frame, decode_pair_frame, encode_frame, frame_len,
+    ContentWire, MAX_FRAME_LEN, MAX_HANDSHAKE_FRAME, MAX_ROTATE_FRAME, MAX_ROTATION_STEPS,
+    MAX_SECRET_EPOCHS, MAX_SYNC_CONTENT, MAX_SYNC_UPDATES, MAX_WANT_IDS, PairFrame, RotationStep,
+    SYNC_CHUNK, SecretProof, SyncFrame, decode_frame, decode_pair_frame, encode_frame, frame_len,
 };
+use scrip_proto::{AdmissionRecord, RemovalRecord};
 use serde::Serialize;
 
 use crate::doc::is_item_id;
@@ -15,11 +17,12 @@ use crate::model::{ContentRecord, ItemContent, MAX_CONTENT_RECORD};
 
 /// Bytes read per step while filling a frame body.
 const READ_STEP: usize = 64 * 1024;
-/// Handshake frames (`Challenge`, `Proof`) are tiny; nothing large is read before the peer has
-/// proven it belongs to the mesh.
-const MAX_HANDSHAKE_FRAME: usize = 128;
-/// Pairing frames are tiny (a token, a name, or a secret); anything larger is hostile.
-const MAX_PAIR_FRAME: usize = 256;
+/// What the inviter reads from a joiner it has not admitted (a token and a name, or a
+/// decision); anything larger is hostile.
+const MAX_PAIR_REQUEST: usize = 1024;
+/// What the joiner reads from the inviter it dialled: up to an acceptance carrying the
+/// inviter's secrets and ledger.
+const MAX_PAIR_REPLY: usize = MAX_ROTATE_FRAME + 4 * 1024;
 /// Most chunks one chunked message may use (honest peers stay far below this).
 const MAX_CHUNKS: usize = 1024;
 
@@ -38,6 +41,10 @@ fn unexpected(frame: &SyncFrame) -> CoreError {
         SyncFrame::Content { .. } => "Content",
         SyncFrame::Burned { .. } => "Burned",
         SyncFrame::Bye { .. } => "Bye",
+        SyncFrame::Ledger { .. } => "Ledger",
+        SyncFrame::Rotate { .. } => "Rotate",
+        SyncFrame::Leave => "Leave",
+        SyncFrame::Left { .. } => "Left",
     };
     CoreError::Net(format!("unexpected sync frame: {kind}"))
 }
@@ -75,6 +82,52 @@ impl FrameWriter {
     }
 
     /// Sends the burned set in frames of at most [`MAX_WANT_IDS`] ids (capped overall).
+    /// Sends one proof per secret epoch this device still accepts.
+    pub async fn send_proof(&mut self, nonce: &[u8; 32], proofs: &[SecretProof]) -> Result<()> {
+        if proofs.len() > MAX_SECRET_EPOCHS {
+            return Err(CoreError::Net("too many secret proofs".into()));
+        }
+        self.send(&SyncFrame::Proof {
+            nonce: *nonce,
+            proofs: proofs.to_vec(),
+        })
+        .await
+    }
+
+    /// Sends this device's signed ledger records (no secrets).
+    pub async fn send_ledger(
+        &mut self,
+        admissions: Vec<AdmissionRecord>,
+        removals: Vec<RemovalRecord>,
+    ) -> Result<()> {
+        self.send(&SyncFrame::Ledger {
+            admissions,
+            removals,
+        })
+        .await
+    }
+
+    /// Sends the secrets of the adopted chain (possibly none).
+    pub async fn send_rotate(&mut self, steps: &[RotationStep]) -> Result<()> {
+        if steps.len() > MAX_ROTATION_STEPS {
+            return Err(CoreError::Net("rotation chain too long".into()));
+        }
+        self.send(&SyncFrame::Rotate {
+            steps: steps.to_vec(),
+        })
+        .await
+    }
+
+    /// Asks the peer to remove this device from the mesh.
+    pub async fn send_leave(&mut self) -> Result<()> {
+        self.send(&SyncFrame::Leave).await
+    }
+
+    /// Answers a leave request with the epoch this device rotated to.
+    pub async fn send_left(&mut self, epoch: u64) -> Result<()> {
+        self.send(&SyncFrame::Left { epoch }).await
+    }
+
     pub async fn send_burned(&mut self, ids: &[String]) -> Result<()> {
         let ids = &ids[..ids.len().min(MAX_SYNC_BURNS)];
         let mut chunks = ids.chunks(MAX_WANT_IDS).peekable();
@@ -163,8 +216,15 @@ impl FrameReader {
         decode_frame(&body).map_err(Into::into)
     }
 
+    /// Reads a frame from a joiner (small: it is not admitted yet).
     pub async fn recv_pair(&mut self) -> Result<PairFrame> {
-        let body = self.read_body(MAX_PAIR_FRAME).await?;
+        let body = self.read_body(MAX_PAIR_REQUEST).await?;
+        decode_pair_frame(&body).map_err(Into::into)
+    }
+
+    /// Reads a frame from the inviter this device dialled (up to an acceptance with a ledger).
+    pub async fn recv_pair_reply(&mut self) -> Result<PairFrame> {
+        let body = self.read_body(MAX_PAIR_REPLY).await?;
         decode_pair_frame(&body).map_err(Into::into)
     }
 
@@ -180,10 +240,52 @@ impl FrameReader {
         }
     }
 
-    /// Returns the peer's `(nonce, mac)`.
-    pub async fn recv_proof(&mut self) -> Result<([u8; 32], [u8; 32])> {
+    /// Returns the peer's nonce and one proof per secret epoch it still accepts (at most
+    /// [`MAX_SECRET_EPOCHS`], enforced while decoding).
+    pub async fn recv_proof(&mut self) -> Result<([u8; 32], Vec<SecretProof>)> {
         match self.recv_handshake().await? {
-            SyncFrame::Proof { nonce, mac } => Ok((nonce, mac)),
+            SyncFrame::Proof { nonce, proofs } => Ok((nonce, proofs)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Receives a peer's ledger records (read only after its proof verified, bounded by
+    /// [`MAX_ROTATE_FRAME`]).
+    pub async fn recv_ledger(&mut self) -> Result<(Vec<AdmissionRecord>, Vec<RemovalRecord>)> {
+        let body = self.read_body(MAX_ROTATE_FRAME).await?;
+        match decode_frame(&body)? {
+            SyncFrame::Ledger {
+                admissions,
+                removals,
+            } => Ok((admissions, removals)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Receives a peer's chain secrets (possibly none).
+    pub async fn recv_rotate(&mut self) -> Result<Vec<RotationStep>> {
+        match self.recv_handshake().await? {
+            SyncFrame::Rotate { steps } => Ok(steps),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Receives the first frame after the handshake: either a leave request or the usual
+    /// `Hello` (whose version vector is returned). The peer has proven its membership by now,
+    /// so this is read under the ordinary [`MAX_FRAME_LEN`]: a version vector grows with every
+    /// Loro peer a mesh has ever had.
+    pub async fn recv_after_proof(&mut self) -> Result<AfterProof> {
+        match self.recv().await? {
+            SyncFrame::Leave => Ok(AfterProof::Leave),
+            SyncFrame::Hello { version_vector } => Ok(AfterProof::Hello(version_vector)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Receives the responder's answer to a leave request.
+    pub async fn recv_left(&mut self) -> Result<u64> {
+        match self.recv_handshake().await? {
+            SyncFrame::Left { epoch } => Ok(epoch),
             other => Err(unexpected(&other)),
         }
     }
@@ -296,6 +398,14 @@ impl FrameReader {
             }
         }
     }
+}
+
+/// What follows the membership proofs on the initiator's side.
+pub enum AfterProof {
+    /// The initiator is leaving the mesh.
+    Leave,
+    /// The initiator's version vector.
+    Hello(Vec<u8>),
 }
 
 fn wire_size(record: &ContentWire) -> usize {

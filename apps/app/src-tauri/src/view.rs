@@ -130,6 +130,8 @@ pub struct StatusView {
     pub spool_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spool_last: Option<SpoolView>,
+    /// A removal was contested and the person has not dismissed the warning yet.
+    pub removal_conflict: bool,
 }
 
 impl From<Status> for StatusView {
@@ -142,6 +144,7 @@ impl From<Status> for StatusView {
             items: s.items,
             spool_url: s.spool,
             spool_last: s.spool_last.map(SpoolView::from),
+            removal_conflict: s.removal_conflict,
         }
     }
 }

@@ -16,7 +16,7 @@ use crate::model::{
     ContentRecord, DEFAULT_TTL_MS, Item, ItemContent, ItemKind, ItemStatus, MAX_CLOCK_SKEW_MS,
 };
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 8;
 /// Longest search string accepted; longer queries are truncated.
 pub const MAX_QUERY_LEN: usize = 256;
 
@@ -52,6 +52,35 @@ const MIGRATION_5: &str = "
 CREATE TABLE doc_updates (
     seq   INTEGER PRIMARY KEY AUTOINCREMENT,
     bytes BLOB NOT NULL
+) STRICT;
+";
+
+/// v5 → v8: the membership ledger. Signed admission and removal records (append-only), the
+/// one-time snapshot of the devices a database from before signed membership listed, and
+/// old-epoch spool notices still to be delivered. Tables from unreleased layouts (`revoked`,
+/// the first `removals`) are replaced.
+const MIGRATION_8: &str = "
+DROP TABLE IF EXISTS revoked;
+DROP TABLE IF EXISTS removals;
+CREATE TABLE removals (
+    record_id TEXT PRIMARY KEY CHECK (length(record_id) = 64),
+    epoch     INTEGER NOT NULL,
+    record    BLOB NOT NULL
+) STRICT;
+CREATE TABLE admissions (
+    record_id TEXT PRIMARY KEY CHECK (length(record_id) = 64),
+    epoch     INTEGER NOT NULL,
+    record    BLOB NOT NULL
+) STRICT;
+CREATE TABLE legacy_members (
+    node_id TEXT PRIMARY KEY CHECK (length(node_id) = 64)
+) STRICT;
+CREATE TABLE spool_notices (
+    record_id     TEXT PRIMARY KEY CHECK (length(record_id) = 64),
+    mailbox_epoch INTEGER NOT NULL,
+    record        BLOB NOT NULL,
+    next_try_secs INTEGER NOT NULL,
+    expires_secs  INTEGER NOT NULL
 ) STRICT;
 ";
 
@@ -114,6 +143,32 @@ pub(crate) struct ViewRow {
     pub sort_ms: i64,
 }
 
+/// Which ledger table a [`LedgerRow`] belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LedgerTable {
+    Admissions,
+    Removals,
+}
+
+/// One signed ledger record, as stored locally (append-only).
+#[derive(Clone, Debug)]
+pub struct LedgerRow {
+    pub table: LedgerTable,
+    pub record_id: String,
+    pub epoch: i64,
+    pub record: Vec<u8>,
+}
+
+/// One old-epoch spool notice still to be delivered (see [`Db::spool_notices`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoticeRow {
+    pub record_id: String,
+    pub mailbox_epoch: i64,
+    pub record: Vec<u8>,
+    pub next_try_secs: i64,
+    pub expires_secs: i64,
+}
+
 /// Changes to apply atomically with a snapshot save.
 #[derive(Default)]
 pub struct SaveSet<'a> {
@@ -129,6 +184,16 @@ pub struct SaveSet<'a> {
     pub burned: &'a [String],
     /// Item ids whose content was garbage-collected; recorded forever.
     pub purged: &'a [String],
+    /// Signed ledger records to store (only ones the ledger accepted).
+    pub ledger: &'a [LedgerRow],
+    /// Old-epoch spool notices to queue.
+    pub notices: &'a [NoticeRow],
+    /// The snapshot of a database from before signed membership (written once).
+    pub legacy_members: &'a [String],
+    /// Empties the ledger tables first (this device is joining another mesh).
+    pub reset_ledger: bool,
+    /// The ledger's checkpoint epoch: records folded into it are deleted.
+    pub ledger_floor: Option<i64>,
     /// First-sight pins to record: `(item_id, kind, content_commit, created_at_ms)`.
     pub pins: &'a [(String, ItemKind, String, i64)],
     /// Local-only `meta` values written in the same transaction (e.g. a newly adopted secret).
@@ -184,6 +249,7 @@ impl Db {
             tx.execute_batch(MIGRATION_3)?;
             tx.execute_batch(MIGRATION_4)?;
             tx.execute_batch(MIGRATION_5)?;
+            tx.execute_batch(MIGRATION_8)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         } else if version < SCHEMA_VERSION {
@@ -194,7 +260,10 @@ impl Db {
             if version < 4 {
                 tx.execute_batch(MIGRATION_4)?;
             }
-            tx.execute_batch(MIGRATION_5)?;
+            if version < 5 {
+                tx.execute_batch(MIGRATION_5)?;
+            }
+            tx.execute_batch(MIGRATION_8)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
@@ -501,6 +570,62 @@ impl Db {
         rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 
+    /// Stored ledger records of one table, oldest epoch first.
+    pub fn ledger_records(&self, table: LedgerTable) -> Result<Vec<Vec<u8>>> {
+        let sql = match table {
+            LedgerTable::Admissions => "SELECT record FROM admissions ORDER BY epoch, record_id",
+            LedgerTable::Removals => "SELECT record FROM removals ORDER BY epoch, record_id",
+        };
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    /// The one-time snapshot of members a database from before signed membership listed.
+    pub fn legacy_members(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT node_id FROM legacy_members ORDER BY node_id")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    /// Old-epoch spool notices not yet expired, due ones first.
+    pub fn spool_notices(&self, now_secs: i64) -> Result<Vec<NoticeRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT record_id, mailbox_epoch, record, next_try_secs, expires_secs
+             FROM spool_notices WHERE expires_secs > ?1 ORDER BY next_try_secs, record_id",
+        )?;
+        let rows = stmt.query_map([now_secs], |r| {
+            Ok(NoticeRow {
+                record_id: r.get(0)?,
+                mailbox_epoch: r.get(1)?,
+                record: r.get(2)?,
+                next_try_secs: r.get(3)?,
+                expires_secs: r.get(4)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    /// Reschedules a notice, and forgets every expired one.
+    pub fn spool_notice_retry(
+        &self,
+        record_id: &str,
+        next_try_secs: i64,
+        now_secs: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE spool_notices SET next_try_secs = ?2 WHERE record_id = ?1",
+            params![record_id, next_try_secs],
+        )?;
+        self.conn.execute(
+            "DELETE FROM spool_notices WHERE expires_secs <= ?1",
+            [now_secs],
+        )?;
+        Ok(())
+    }
+
     pub fn burned_ids(&self) -> Result<HashSet<String>> {
         let mut stmt = self.conn.prepare_cached("SELECT item_id FROM burned")?;
         let ids = stmt
@@ -594,6 +719,54 @@ impl Db {
                 [item_id],
             )?;
         }
+        if set.reset_ledger {
+            for table in ["admissions", "removals", "spool_notices", "legacy_members"] {
+                tx.execute(&format!("DELETE FROM {table}"), [])?;
+            }
+        }
+        for row in set.ledger {
+            let sql = match row.table {
+                LedgerTable::Admissions => {
+                    "INSERT OR IGNORE INTO admissions (record_id, epoch, record) VALUES (?1, ?2, ?3)"
+                }
+                LedgerTable::Removals => {
+                    "INSERT OR IGNORE INTO removals (record_id, epoch, record) VALUES (?1, ?2, ?3)"
+                }
+            };
+            tx.execute(sql, params![row.record_id, row.epoch, row.record])?;
+        }
+        // After the inserts, so a record folded in the same write is not left behind.
+        if let Some(floor) = set.ledger_floor {
+            tx.execute("DELETE FROM removals WHERE epoch <= ?1", [floor])?;
+            tx.execute("DELETE FROM admissions WHERE epoch < ?1", [floor])?;
+        }
+        for row in set.notices {
+            tx.execute(
+                "INSERT OR IGNORE INTO spool_notices
+                     (record_id, mailbox_epoch, record, next_try_secs, expires_secs)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    row.record_id,
+                    row.mailbox_epoch,
+                    row.record,
+                    row.next_try_secs,
+                    row.expires_secs
+                ],
+            )?;
+        }
+        if !set.legacy_members.is_empty() {
+            // Written once: a snapshot that exists is never extended or replaced.
+            let existing: i64 =
+                tx.query_row("SELECT COUNT(*) FROM legacy_members", [], |r| r.get(0))?;
+            if existing == 0 {
+                for id in set.legacy_members {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO legacy_members (node_id) VALUES (?1)",
+                        [id],
+                    )?;
+                }
+            }
+        }
         for item_id in set.view_remove {
             tx.execute("DELETE FROM items WHERE id = ?1", [item_id])?;
         }
@@ -645,6 +818,34 @@ impl Db {
             ])?;
         }
         Ok(())
+    }
+
+    /// Erases everything this device stores, leaving a fresh database (used when the device
+    /// leaves its mesh). Every page is overwritten (`secure_delete`), the file is rebuilt by
+    /// `VACUUM`, and the WAL is truncated, so no clip, key or membership survives on disk.
+    pub fn wipe(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for table in [
+            "meta",
+            "content",
+            "burned",
+            "purged",
+            "removals",
+            "admissions",
+            "legacy_members",
+            "spool_notices",
+            "seen",
+            "items",
+            "item_pins",
+            "spool_seen",
+            "spool_sent",
+            "doc_updates",
+        ] {
+            tx.execute(&format!("DELETE FROM {table}"), [])?;
+        }
+        tx.commit()?;
+        self.conn.execute_batch("VACUUM;")?;
+        self.scrub()
     }
 
     /// Forces freed pages out of the WAL file after a burn.
@@ -1001,13 +1202,33 @@ mod tests {
             (
                 2,
                 "DROP TABLE item_pins; DROP TABLE spool_seen; DROP TABLE spool_sent;
-                 DROP TABLE doc_updates;",
+                 DROP TABLE doc_updates; DROP TABLE removals; DROP TABLE admissions;
+                 DROP TABLE legacy_members; DROP TABLE spool_notices;",
             ),
             (
                 3,
-                "DROP TABLE spool_seen; DROP TABLE spool_sent; DROP TABLE doc_updates;",
+                "DROP TABLE spool_seen; DROP TABLE spool_sent; DROP TABLE doc_updates;
+                 DROP TABLE removals; DROP TABLE admissions; DROP TABLE legacy_members;
+                 DROP TABLE spool_notices;",
             ),
-            (4, "DROP TABLE doc_updates;"),
+            (
+                4,
+                "DROP TABLE doc_updates; DROP TABLE removals; DROP TABLE admissions;
+                 DROP TABLE legacy_members; DROP TABLE spool_notices;",
+            ),
+            (
+                5,
+                "DROP TABLE removals; DROP TABLE admissions; DROP TABLE legacy_members;
+                 DROP TABLE spool_notices;",
+            ),
+            // An unreleased layout: its `revoked` and old-format `removals` are replaced.
+            (
+                7,
+                "DROP TABLE removals; DROP TABLE admissions; DROP TABLE legacy_members;
+                 DROP TABLE spool_notices; CREATE TABLE revoked (node_id TEXT);
+                 CREATE TABLE removals (record_id TEXT, target TEXT, signer TEXT, epoch INTEGER,
+                                        record BLOB);",
+            ),
         ] {
             let dir = tempfile::tempdir()?;
             let path = dir.path().join("scrip.sqlite");
@@ -1024,7 +1245,54 @@ mod tests {
             assert!(db.item_pins()?.is_empty());
             assert!(db.spool_seen(0)?.is_empty());
             assert!(db.load_updates()?.is_empty());
+            assert!(db.ledger_records(LedgerTable::Removals)?.is_empty());
+            assert!(db.ledger_records(LedgerTable::Admissions)?.is_empty());
+            assert!(db.legacy_members()?.is_empty());
+            assert!(db.spool_notices(0)?.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_legacy_snapshot_is_written_once_and_notices_expire() -> Result<()> {
+        let mut db = Db::open_in_memory()?;
+        let first = vec!["a".repeat(64), "b".repeat(64)];
+        db.save_updates(
+            &[],
+            &SaveSet {
+                legacy_members: &first,
+                ..SaveSet::default()
+            },
+        )?;
+        let later = vec!["c".repeat(64)];
+        db.save_updates(
+            &[],
+            &SaveSet {
+                legacy_members: &later,
+                ..SaveSet::default()
+            },
+        )?;
+        assert_eq!(db.legacy_members()?, first);
+        let notice = NoticeRow {
+            record_id: "d".repeat(64),
+            mailbox_epoch: 0,
+            record: vec![1, 2],
+            next_try_secs: 10,
+            expires_secs: 100,
+        };
+        db.save_updates(
+            &[],
+            &SaveSet {
+                notices: std::slice::from_ref(&notice),
+                ..SaveSet::default()
+            },
+        )?;
+        assert_eq!(db.spool_notices(50)?, vec![notice.clone()]);
+        db.spool_notice_retry(&notice.record_id, 60, 50)?;
+        assert_eq!(db.spool_notices(50)?[0].next_try_secs, 60);
+        assert!(db.spool_notices(100)?.is_empty());
+        db.spool_notice_retry(&notice.record_id, 70, 100)?;
+        assert!(db.spool_notices(0)?.is_empty());
         Ok(())
     }
 

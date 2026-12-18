@@ -158,3 +158,59 @@ async fn a_declined_join_ends_the_invite_and_a_retry_is_refused() -> Result<()> 
     assert_eq!(status.devices, 1, "only the laptop is in the mesh");
     Ok(())
 }
+
+/// A leave that crashed half-way is resumed on the next start: the persisted flag makes the
+/// service ask a member to remove this device (here none is reachable, so it gives up within its
+/// budget), then wipe the database and shred the blob directory before it serves anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_leave_is_finished_on_start() -> Result<()> {
+    use scrip_core::{Engine, NewItem, now_ms};
+
+    let dir = tempfile::tempdir()?;
+    {
+        let mut laptop = Engine::in_memory("laptop")?;
+        let laptop_id = hex::encode(laptop.self_id()?);
+        let mut engine = Engine::open(dir.path(), "phone")?;
+        let phone_id = hex::encode(engine.self_id()?);
+        laptop.admit(&phone_id, "phone", now_ms())?;
+        let grant = laptop.pairing_grant(Some(&phone_id))?;
+        engine.join_mesh(&grant, &laptop_id, "laptop", now_ms())?;
+        assert!(engine.is_paired());
+        engine.add(
+            NewItem::Text {
+                text: "gone".into(),
+            },
+            now_ms(),
+        )?;
+        engine.mark_leaving()?;
+    }
+    let blob = dir.path().join("blobs").join("left-behind");
+    std::fs::create_dir_all(blob.parent().unwrap_or(dir.path()))?;
+    std::fs::write(&blob, b"clip bytes")?;
+
+    let started = Instant::now();
+    let service = Service::start(config(dir.path(), "phone")).await?;
+    assert!(
+        started.elapsed() < Duration::from_secs(45),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!service.is_paired().await?);
+    match service
+        .handle(
+            Request::List {
+                limit: 10,
+                query: None,
+                kinds: None,
+            },
+            &mut NoPrompts,
+        )
+        .await?
+    {
+        Response::Items { items, .. } => assert!(items.is_empty(), "the wipe did not finish"),
+        other => return Err(CoreError::Invalid(format!("unexpected reply: {other:?}"))),
+    }
+    assert!(!blob.exists(), "blob bytes were not shredded");
+    service.shutdown().await?;
+    Ok(())
+}

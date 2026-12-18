@@ -12,12 +12,19 @@
 //! derived from the mesh secret.
 //!
 //! **Keys.** Envelopes are sealed and the mailbox owned with [`scrip_proto::SpoolKeys`] of the
-//! mesh's current key epoch ([`crate::engine::SPOOL_EPOCH`]); each epoch has its own envelope
-//! key and mailbox. Inside, each payload is signed by the sending device's own identity key
-//! ([`scrip_proto::spool_payload`]), and a receiver applies nothing unless the signer is in the
-//! mesh's `devices` list, so a holder of the mesh secret who is not a member (an ex-member, a
-//! stolen device whose entry was removed) cannot get changes applied. Such a holder can still
-//! read, delete and flood the mailbox until key rotation exists.
+//! mesh's current key epoch ([`crate::Engine::mesh_epoch`]); each epoch has its own envelope
+//! key and mailbox. Removing a device rotates the secret and the epoch ([`crate::Engine::
+//! remove_device`]), so the removed device's old keys no longer open anything new and remaining
+//! devices stop using the old mailbox once they have the new secret. The signed removal record
+//! itself (no secret in it) is also dropped into the old mailbox as a notice, persisted and
+//! repeated until it expires ([`Spool::announce_due`]), so a member that has not synced since
+//! the rotation learns to reject the removed device. This is best effort: the removed device
+//! holds the old mailbox's credentials and can delete the notice. Inside, each payload is
+//! signed by the sending device's own identity key ([`scrip_proto::spool_payload`]), and a
+//! receiver applies nothing unless the signer is a current member of its signed ledger, so a
+//! holder of the mesh secret who is not a member (an ex-member) cannot get changes applied.
+//! Such a holder can still read, delete and flood the *old* mailbox until its drops expire
+//! (48 h).
 //!
 //! **Outbox** ([`Spool::push`]). One push uploads, in at most [`MAX_ENVELOPES_PER_PUSH`]
 //! envelopes, the CRDT updates since what this device last uploaded (its whole state with the
@@ -66,7 +73,7 @@ use scrip_proto::{MailboxId, MeshSecret, SpoolKeys, pow};
 use serde::{Deserialize, Serialize};
 
 use crate::blobs::BlobStore;
-use crate::engine::{SPOOL_EPOCH, SpoolEnvelope, SpoolEnvelopeOutcome, Uploaded, now_ms};
+use crate::engine::{SpoolEnvelope, SpoolEnvelopeOutcome, Uploaded, now_ms};
 use crate::error::{CoreError, Result};
 use crate::model::{BlobRef, ContentRecord};
 use crate::net::{SharedEngine, with_engine};
@@ -327,13 +334,17 @@ struct Identity {
 }
 
 async fn identity(engine: &SharedEngine) -> Result<Identity> {
-    let (mesh, node) = with_engine(engine, |e| {
-        Ok((e.mesh_secret()?, zeroize::Zeroizing::new(e.node_secret()?)))
-    })
-    .await?;
+    with_engine(engine, identity_of).await
+}
+
+/// This device's spool identity, read from the engine in the caller's own engine call.
+fn identity_of(e: &mut crate::engine::Engine) -> Result<Identity> {
+    let mesh = e.mesh_secret()?;
+    let epoch = e.mesh_epoch();
+    let node = zeroize::Zeroizing::new(e.node_secret()?);
     let device = iroh::SecretKey::from_bytes(&node);
     Ok(Identity {
-        keys: MeshSecret::spool_keys(&mesh, SPOOL_EPOCH),
+        keys: MeshSecret::spool_keys(&mesh, epoch),
         own: *device.public().as_bytes(),
         device,
     })
@@ -420,6 +431,7 @@ fn plan(
             updates,
             full: full && has_updates,
             burned: burned.clone(),
+            removals: Vec::new(),
             ..SpoolBody::default()
         },
         has_updates,
@@ -651,18 +663,102 @@ impl Spool {
         }
     }
 
+    /// Drops one old-epoch notice (a signed removal record and the admissions it rests on, no
+    /// secret) into the mailbox of the key epoch the record rotated away from, so a member still
+    /// on that epoch learns of the removal, and stops trusting the removed device, even when no
+    /// remaining member is online to sync with it. Best effort: the removed device holds that
+    /// mailbox's credentials too and can delete the drop, so the engine repeats it until it
+    /// expires ([`crate::engine::SPOOL_NOTICE_REPEAT_SECS`]).
+    pub async fn announce_notice(
+        &self,
+        engine: &SharedEngine,
+        notice: &crate::engine::SpoolNotice,
+    ) -> Result<()> {
+        let node = with_engine(engine, |e| Ok(zeroize::Zeroizing::new(e.node_secret()?))).await?;
+        let body = SpoolBody {
+            removals: notice.removals.clone(),
+            admissions: notice.admissions.clone(),
+            ..SpoolBody::default()
+        };
+        let encoded = body.encode()?;
+        let epoch = notice.mailbox_epoch;
+        let keys = MeshSecret::spool_keys(&MeshSecret::from_bytes(notice.secret), epoch);
+        let device = iroh::SecretKey::from_bytes(&node);
+        let created = now_secs();
+        let mailbox = keys.mailbox_id;
+        let envelope_key = keys.envelope_key.clone();
+        let sealed = tokio::task::spawn_blocking(move || {
+            let payload =
+                sign_payload(device.as_signing_key(), &mailbox, epoch, created, &encoded)?;
+            seal(&envelope_key, &mailbox, &payload)
+        })
+        .await
+        .map_err(|e| CoreError::Spool(e.to_string()))??;
+        let mut report = PushReport::default();
+        match self
+            .upload(&keys, Bytes::from(sealed), 0, &mut report)
+            .await?
+        {
+            PutOutcome::Stored { .. } | PutOutcome::AlreadyDelivered => Ok(()),
+            PutOutcome::Refused(refusal) => Err(self.back_off(&refusal)),
+            PutOutcome::PowRequired(_) => {
+                Err(CoreError::Spool("proof of work was not accepted".into()))
+            }
+        }
+    }
+
+    /// Delivers every due old-epoch notice (persisted by the engine, so they survive restarts)
+    /// and records each outcome. Returns how many were delivered.
+    pub async fn announce_due(&self, engine: &SharedEngine) -> usize {
+        let now = i64::try_from(now_secs()).unwrap_or(i64::MAX);
+        let due = match with_engine(engine, move |e| e.due_spool_notices(now)).await {
+            Ok(due) => due,
+            Err(e) => {
+                tracing::warn!(error = %e, "reading old-epoch notices failed");
+                return 0;
+            }
+        };
+        let mut delivered = 0;
+        for notice in due {
+            let ok = match self.announce_notice(engine, &notice).await {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::info!(error = %e, "an old-epoch notice was not delivered; retrying later");
+                    false
+                }
+            };
+            delivered += usize::from(ok);
+            let id = notice.record_id.clone();
+            if let Err(e) = with_engine(engine, move |e| e.spool_notice_done(&id, ok, now)).await {
+                tracing::warn!(error = %e, "recording an old-epoch notice failed");
+            }
+        }
+        delivered
+    }
+
     /// Uploads what the mesh has not seen from this device yet (see the module docs). Returns
-    /// at once with an error while backing off after a refusal.
+    /// at once with an error while backing off after a refusal, and uploads nothing while the
+    /// ledger is ahead of the secret this device holds.
     pub async fn push(&self, engine: &SharedEngine, blobs: &BlobStore) -> Result<PushReport> {
         self.check_backoff()?;
-        let id = identity(engine).await?;
-        let target = self.url().target(SPOOL_EPOCH);
+        let url = self.url().clone();
         let budget = MAX_ENVELOPES_PER_PUSH * (MAX_BODY_LEN - BODY_MARGIN);
-        let outbox = with_engine(engine, {
-            let target = target.clone();
-            move |e| e.spool_outbox(&target, now_ms(), true, budget)
+        // One engine call: the check, the key and the outbox all see the same epoch.
+        let ready = with_engine(engine, move |e| {
+            if !e.spool_upload_allowed() {
+                return Ok(None);
+            }
+            let id = identity_of(e)?;
+            let target = url.target(id.keys.epoch);
+            let outbox = e.spool_outbox(&target, now_ms(), true, budget)?;
+            Ok(Some((id, target, outbox)))
         })
         .await?;
+        // The ledger moved past the secret this device holds: nothing new is sealed with a
+        // secret a removed device may still hold.
+        let Some((id, target, outbox)) = ready else {
+            return Ok(PushReport::default());
+        };
         self.push_outbox(engine, blobs, id, target, outbox).await
     }
 
@@ -676,14 +772,21 @@ impl Spool {
         pending: crate::engine::Outbox,
     ) -> Result<PushReport> {
         self.check_backoff()?;
-        let id = identity(engine).await?;
-        let target = self.url().target(SPOOL_EPOCH);
+        let url = self.url().clone();
         let budget = MAX_ENVELOPES_PER_PUSH * (MAX_BODY_LEN - BODY_MARGIN);
-        let outbox = with_engine(engine, {
-            let target = target.clone();
-            move |e| e.spool_upgrade_refresh(pending, &target, now_ms(), budget)
+        let ready = with_engine(engine, move |e| {
+            if !e.spool_upload_allowed() {
+                return Ok(None);
+            }
+            let id = identity_of(e)?;
+            let target = url.target(id.keys.epoch);
+            let outbox = e.spool_upgrade_refresh(pending, &target, now_ms(), budget)?;
+            Ok(Some((id, target, outbox)))
         })
         .await?;
+        let Some((id, target, outbox)) = ready else {
+            return Ok(PushReport::default());
+        };
         self.push_outbox(engine, blobs, id, target, outbox).await
     }
 
@@ -765,15 +868,11 @@ impl Spool {
             let created = now_secs();
             let device = id.device.clone();
             let mailbox = id.keys.mailbox_id;
+            let epoch = id.keys.epoch;
             let envelope_key = id.keys.envelope_key.clone();
             let sealed = tokio::task::spawn_blocking(move || {
-                let payload = sign_payload(
-                    device.as_signing_key(),
-                    &mailbox,
-                    SPOOL_EPOCH,
-                    created,
-                    &encoded,
-                )?;
+                let payload =
+                    sign_payload(device.as_signing_key(), &mailbox, epoch, created, &encoded)?;
                 seal(&envelope_key, &mailbox, &payload)
             })
             .await
@@ -830,7 +929,8 @@ impl Spool {
         engine: &SharedEngine,
         pending: crate::engine::Outbox,
     ) -> Result<()> {
-        let target = self.url().target(SPOOL_EPOCH);
+        let id = identity(engine).await?;
+        let target = self.url().target(id.keys.epoch);
         let has_updates = !pending.updates.is_empty();
         let uploaded = Uploaded {
             vv: has_updates.then_some(pending.vv),
@@ -854,7 +954,8 @@ impl Spool {
 
     /// The outbox as it stands, without a full refresh (see [`Spool::mark_delivered`]).
     pub async fn pending(&self, engine: &SharedEngine) -> Result<crate::engine::Outbox> {
-        let target = self.url().target(SPOOL_EPOCH);
+        let id = identity(engine).await?;
+        let target = self.url().target(id.keys.epoch);
         let budget = MAX_ENVELOPES_PER_PUSH * (MAX_BODY_LEN - BODY_MARGIN);
         with_engine(engine, move |e| {
             e.spool_outbox(&target, now_ms(), false, budget)
@@ -978,7 +1079,7 @@ impl Spool {
 
         // One engine call, one write for the whole round: new envelopes in order, then the
         // envelopes that were waiting for metadata or history.
-        let target = self.url().target(SPOOL_EPOCH);
+        let target = self.url().target(id.keys.epoch);
         let mut opened: Vec<std::sync::Arc<Opened>> =
             opened.into_iter().map(std::sync::Arc::new).collect();
         let mut batch: Vec<SpoolEnvelope> = Vec::with_capacity(opened.len() + pending.len());
@@ -1119,10 +1220,11 @@ impl Spool {
     ) -> std::result::Result<Opened, Outcome> {
         let now = now_secs();
         let mailbox = id.keys.mailbox_id;
+        let epoch = id.keys.epoch;
         let key = id.keys.envelope_key.clone();
         let opened = tokio::task::spawn_blocking(move || -> Result<(u64, [u8; 32], SpoolBody)> {
             let plain = open(&key, &mailbox, &sealed)?;
-            let signed = open_payload(&mailbox, SPOOL_EPOCH, &plain)?;
+            let signed = open_payload(&mailbox, epoch, &plain)?;
             Ok((
                 signed.created_secs,
                 signed.sender,
@@ -1159,9 +1261,30 @@ impl Spool {
         }
         let sender_hex = hex::encode(sender);
         let check = sender_hex.clone();
-        let member = with_engine(engine, move |e| Ok(e.is_device(&check)))
-            .await
-            .map_err(|e| Outcome::Failed(e.to_string()))?;
+        // A removed sender's notice may still carry the removal it made in the epoch it was
+        // removed in (a counter-removal judged with the one that removed it), exactly as a
+        // ledger-only sync would deliver it: only its removal records are read, nothing else.
+        // Admissions it carries are read too (an honest notice's surviving set may rest on one
+        // by a member that is still in); one signed by a removed device is still refused.
+        let (admissions, removals) = if body.removals.is_empty() && body.admissions.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            (body.admissions.clone(), body.removals.clone())
+        };
+        let member = with_engine(engine, move |e| {
+            if !e.is_stopped() && e.is_device(&check) {
+                return Ok(true);
+            }
+            // A removed sender's notice may still carry the removal it made in the epoch it was
+            // removed in, and a stopped device reads the ledger records even though nothing
+            // else of the body may be applied: merge them either way.
+            if !admissions.is_empty() || !removals.is_empty() {
+                e.merge_ledger(&admissions, &removals)?;
+            }
+            Ok(!e.is_stopped() && e.is_device(&check))
+        })
+        .await
+        .map_err(|e| Outcome::Failed(e.to_string()))?;
         if !member {
             self.state().not_member.insert(entry.id, members);
             return Err(Outcome::NotMember);
@@ -1241,6 +1364,8 @@ fn spool_envelope(opened: &Opened, now: u64) -> SpoolEnvelope {
         updates: opened.body.updates.clone(),
         burned: opened.body.burned.clone(),
         content,
+        removals: opened.body.removals.clone(),
+        admissions: opened.body.admissions.clone(),
         named,
         until_secs: until,
         record_processed: opened.body.blobs.is_empty(),

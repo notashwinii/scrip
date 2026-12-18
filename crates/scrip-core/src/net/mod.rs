@@ -1,9 +1,57 @@
-//! Mesh networking over iroh: pairing (`/scrip/pair/2`) and sync (`/scrip/sync/1`).
+//! Mesh networking over iroh: pairing (`/scrip/pair/5`) and sync (`/scrip/sync/4`).
 //!
-//! Membership is the CRDT `devices` map. Any listed device may sync with any other, and any
-//! member may admit a new device by pairing, so a mesh is one trust domain (revocation is v0.2).
-//! Every inbound sync is checked against the map using the peer's TLS-authenticated
-//! `EndpointId`; every outbound sync refuses non-members.
+//! Membership is the signed ledger ([`crate::ledger`]): admissions signed by members, and
+//! removal records that each commit to the surviving members and extend a hash chain. The CRDT
+//! `devices` map only names devices; nothing a peer writes there (or deletes) makes a device a
+//! member or undoes a removal. Any member may sync with any other and admit a new device by
+//! pairing, so a mesh is one trust domain. Every inbound sync is checked against the ledger
+//! using the peer's TLS-authenticated `EndpointId`; every outbound sync refuses non-members.
+//!
+//! # Removing a device
+//!
+//! Any member may remove another ([`crate::Engine::remove_device`]); a device removes itself by
+//! leaving. The remover's iroh key signs a record naming the target, the next key epoch, the
+//! hashes of the old and new mesh secrets, the chain hash it extends and the complete set of
+//! surviving members ([`scrip_proto::removal`]). The ledger adopts at most one record per epoch:
+//! a record whose signer is removed by another record of the same epoch never wins, a mutual
+//! removal adopts neither secret and the lowest survivor rotates again, and a removed device
+//! cannot backdate a record before its own removal. Every device judges an epoch over the same
+//! records; a device whose own removal wins stops before that epoch instead of adopting
+//! anything else.
+//!
+//! After the proofs, both sides exchange their signed records (`Ledger`, no secrets) and merge
+//! them, then send the secrets of their adopted chain (`Rotate`), but only to a peer that is
+//! still a member after the merge. A receiver stores a secret only for an epoch whose adopted
+//! record names its hash, so a forged or jumping chain changes nothing. A removed device can
+//! still prove an old secret to deliver its records (they are judged like any other), but the
+//! exchange stops there: no secret and no data.
+//!
+//! A member that is behind still authenticates with an older secret it holds (the proof MAC
+//! covers each epoch and that epoch's secret hash), so it can receive the chain; old-epoch
+//! proofs count only for current members. A member that is offline at removal time gets the
+//! records at its next sync with any member; the remover also drops a notice (the signed record,
+//! no secret) into the *old* spool mailbox, persisted and repeated until it expires, which a
+//! stale member still drains. Background sync retries unreached members. A removed device keeps
+//! every clip, file and note it already had and the old secret; it cannot get new clips or open
+//! drops sealed for the new epoch. Old mailbox drops stay readable to it until they expire, and
+//! a member that has not heard of the removal yet still trusts it until it syncs or reads the
+//! notice. Pairing refuses a removed node id, so a removed device must leave (which wipes it and
+//! gives it a new identity).
+//!
+//! ```text
+//! I → R  Challenge{n_I}
+//! R → I  Proof{n_R, proof(epoch, H(secret)) for each accepted epoch}
+//! I → R  Proof{n_I, ...}
+//! both   Ledger{admissions, removals}   (signed records, no secrets)
+//! both   Rotate{(epoch, secret)…}       (only to a current member; checked against the chain)
+//! I → R  Hello{vv_I}, Burned*           (or Leave, below)
+//! R → I  Hello{vv_R}, Burned*, Updates*, ...        (as before)
+//! ```
+//!
+//! Leaving is the same handshake with `Leave` instead of `Hello`: the responder signs a removal
+//! record, rotates, and answers `Left{epoch}`; the leaver asks members one at a time and stops
+//! at the first answer (one leave, one record), then wipes itself. The sync and pairing ALPNs
+//! are versioned, so an older peer is told to update.
 //!
 //! Pairing makes both devices show the same six-digit code at the same time. The joiner dials
 //! first: the inviter can derive the code only once it has the joining device's id, so it has to
@@ -15,9 +63,15 @@
 //! I → J  Proceed                        (the token matched an open invite)
 //!        both devices now show the code and ask their person
 //! J → I  Decision{approve}
-//! I → J  Accept{mesh_secret, inviter_name}   (only when both people approved)
+//! I → J  Accept{secrets, checkpoint, admissions, removals, inviter_name}
+//!                                       (only when both approved)
 //!   or   Reject{reason}
 //! ```
+//!
+//! The inviter admits the joiner by signing an admission record bound to its current epoch and
+//! chain hash; the joiner takes the inviter's ledger checkpoint and verifies the records it is
+//! handed, so both compute the same members. The inviter fails closed: if it cannot check that
+//! the joiner was never removed, it admits no one.
 //!
 //! Neither side trusts the other's approval: the inviter records the joiner and releases the
 //! mesh secret only after *its* person approved and it read `Decision{approve: true}`, and the
@@ -36,8 +90,10 @@
 //!
 //! ```text
 //! I → R  Challenge{n_I}
-//! R → I  Proof{n_R, mac_R}
-//! I → R  Proof{n_I, mac_I}, Hello{vv_I}, Burned*(I's burned set)
+//! R → I  Proof{n_R, macs…}
+//! I → R  Proof{n_I, macs…}
+//! both   Ledger{…}, then Rotate{…}       (see above)
+//! I → R  Hello{vv_I}, Burned*(I's burned set)
 //! R → I  Hello{vv_R}, Burned*(R's burned set), Updates*(what I lacks)
 //! I → R  Updates*(what R lacks), Want{ids I lacks content for}
 //! R → I  Content*(for I), Want{ids R lacks content for}
@@ -45,11 +101,11 @@
 //! R → I  Bye{digest_R}            (after R has stored everything)
 //! ```
 //!
-//! Both sides prove they hold the mesh secret before anything else is sent: each `mac` is
-//! [`scrip_proto::keys::sync_proof`] over the role, both endpoint ids and both fresh nonces, so
-//! a proof cannot be replayed into another session or reflected back. Membership in `devices`
-//! alone is not enough, because a member can relay another mesh's history and with it foreign
-//! device entries.
+//! Both sides prove they hold a mesh secret before anything else is sent: each `mac` is
+//! [`scrip_proto::keys::sync_proof`] over the role, both endpoint ids, both fresh nonces, the
+//! epoch and the hash of that epoch's secret, so a proof cannot be replayed into another session,
+//! reflected back, or reused for another epoch or secret. Membership in `devices` alone is not
+//! enough, because a member can relay another mesh's history and with it foreign device entries.
 //!
 //! The closing `Bye` from `R` means a completed `sync_with` guarantees the peer has durably
 //! applied every update and content record it was sent. Burned sets travel by value, first,
@@ -82,14 +138,16 @@ use iroh::address_lookup::pkarr::{PkarrPublisher, PkarrResolver};
 use iroh::endpoint::{Connection, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr};
-use scrip_proto::frames::{MAX_SYNC_CONTENT, MAX_WANT_IDS, PairFrame, SyncFrame};
+use scrip_proto::frames::{MAX_SYNC_CONTENT, MAX_WANT_IDS, PairFrame, SecretProof, SyncFrame};
 use scrip_proto::keys::{SyncRole, random_bytes, sync_proof, verify_sync_proof};
 use scrip_proto::ticket::{PairingTicket, pairing_code};
-use scrip_proto::{MeshSecret, SCRIP_PAIR_ALPN, SCRIP_PAIR_ALPN_V1, SCRIP_SYNC_ALPN};
+use scrip_proto::{
+    MeshSecret, OLDER_PAIR_ALPNS, OLDER_SYNC_ALPNS, RemovalRecord, SCRIP_PAIR_ALPN, SCRIP_SYNC_ALPN,
+};
 
 use crate::blobs::BlobStore;
 use crate::doc::clamp_device_name;
-use crate::engine::{Engine, now_ms};
+use crate::engine::{Engine, PairingGrant, now_ms};
 use crate::error::{CoreError, Result};
 use crate::model::Item;
 use wire::{FrameReader, FrameWriter, content_from_wire, content_to_wire};
@@ -110,6 +168,17 @@ const REACH_TIMEOUT: Duration = Duration::from_secs(6);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Concurrent inbound connections served per ALPN.
 const MAX_INBOUND_SYNC: usize = 8;
+/// Attempts of one outbound sync that the peer turned away as busy (it was still closing the
+/// previous sync with this device), and the backoff between them (times the attempt number).
+const SYNC_ATTEMPTS: u32 = 4;
+const SYNC_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+/// Refusals that retrying cannot change.
+const PERMANENT_REFUSALS: [&str; 4] = [
+    "not a mesh member",
+    "leaving the mesh",
+    "removed",
+    "sync failed",
+];
 const MAX_INBOUND_PAIR: usize = 4;
 /// How long an inbound connection may wait for a free slot before it is refused.
 const SLOT_WAIT: Duration = Duration::from_secs(10);
@@ -282,7 +351,14 @@ pub struct NetConfig {
     /// Signalled after an inbound sync applied new clips, so the service can react without
     /// waiting for its own next round (the incoming clipboard direction uses this).
     pub imported: Option<Arc<tokio::sync::Notify>>,
+    /// Called with every signed removal record this node creates (an inbound leave), so the
+    /// service can pass the new secret on to the other members soon. Its old-epoch spool notice
+    /// is already queued by the engine.
+    pub removal_made: Option<RemovalMade>,
 }
+
+/// A callback for removal records created by the node.
+pub type RemovalMade = Arc<dyn Fn(RemovalRecord) + Send + Sync>;
 
 impl std::fmt::Debug for NetConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -294,6 +370,17 @@ impl std::fmt::Debug for NetConfig {
             .field("approval_timeout", &self.approval_timeout)
             .finish_non_exhaustive()
     }
+}
+
+/// What a leave request achieved: the members that removed this device (and rotated), and those
+/// that could not be reached before one did. The others learn from the member that removed
+/// this device.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeaveReport {
+    /// The hex node id that removed this device (at most one: one removal per leave).
+    pub notified: Vec<String>,
+    /// Hex node ids tried first that could not be reached (offline, or busy).
+    pub unreached: Vec<String>,
 }
 
 /// What one sync moved, for logging and tests.
@@ -393,6 +480,7 @@ impl MeshNode {
                     blobs: blobs.clone(),
                     fetcher: fetcher.clone(),
                     imported: config.imported.clone(),
+                    removal_made: config.removal_made.clone(),
                 },
             )
             .accept(
@@ -518,7 +606,7 @@ impl MeshNode {
         }
         self.known.add_endpoint_info(addr.clone());
         let mut attempt = 0;
-        let (secret, inviter_name) = loop {
+        let (grant, inviter_name) = loop {
             attempt += 1;
             let result =
                 tokio::time::timeout(PAIR_TIMEOUT, self.pair_exchange(&addr, ticket, confirm))
@@ -536,7 +624,7 @@ impl MeshNode {
         let inviter_hex = hex::encode(ticket.node_id);
         let inviter_name = clamp_device_name(&inviter_name);
         with_engine(&self.engine, move |e| {
-            e.join_mesh(&secret, &inviter_hex, &inviter_name, now_ms())
+            e.join_mesh(&grant, &inviter_hex, &inviter_name, now_ms())
         })
         .await?;
         // Invites minted before joining would now admit holders into this new mesh.
@@ -551,7 +639,7 @@ impl MeshNode {
         addr: &EndpointAddr,
         ticket: &PairingTicket,
         confirm: &Confirm,
-    ) -> Result<(MeshSecret, String)> {
+    ) -> Result<PairReply> {
         let conn = match self
             .router
             .endpoint()
@@ -593,8 +681,8 @@ impl MeshNode {
         rx: &mut FrameReader,
         ticket: &PairingTicket,
         confirm: &Confirm,
-    ) -> Result<(MeshSecret, String)> {
-        match rx.recv_pair().await? {
+    ) -> Result<PairReply> {
+        match rx.recv_pair_reply().await? {
             PairFrame::Proceed => {
                 let prompt = PairingPrompt {
                     peer_id: hex::encode(ticket.node_id),
@@ -610,17 +698,18 @@ impl MeshNode {
                 tokio::pin!(asking);
                 let approved = tokio::select! {
                     answered = &mut asking => answered.unwrap_or(false),
-                    reply = rx.recv_pair() => return early_refusal(reply?),
+                    reply = rx.recv_pair_reply() => return early_refusal(reply?),
                 };
                 if !approved {
                     // Explicit, so the inviter never records this device. Its refusal is read
                     // before the connection closes, so the decision cannot be lost in flight.
                     tx.send(&PairFrame::Decision { approve: false }).await?;
-                    let _ = tokio::time::timeout(DECISION_REPLY_TIMEOUT, rx.recv_pair()).await;
+                    let _ =
+                        tokio::time::timeout(DECISION_REPLY_TIMEOUT, rx.recv_pair_reply()).await;
                     return Err(CoreError::Invalid("pairing declined on this device".into()));
                 }
                 tx.send(&PairFrame::Decision { approve: true }).await?;
-                pair_reply(rx.recv_pair().await?)
+                pair_reply(rx.recv_pair_reply().await?)
             }
             other => Err(CoreError::Net(format!(
                 "unexpected pairing frame: {other:?}"
@@ -628,25 +717,53 @@ impl MeshNode {
         }
     }
 
-    /// Whether `addr` answers the first pairing ALPN, which only an older build does now (the
+    /// Whether `addr` answers an older pairing ALPN, which only an older build does now (the
     /// current protocol is served under [`SCRIP_PAIR_ALPN`]).
     async fn speaks_older_pairing(&self, addr: &EndpointAddr) -> bool {
-        let probe = self
-            .router
-            .endpoint()
-            .connect(addr.clone(), SCRIP_PAIR_ALPN_V1);
-        let Ok(Ok(conn)) = tokio::time::timeout(OLDER_PROTOCOL_PROBE, probe).await else {
-            return false;
-        };
-        conn.close(0u32.into(), b"version check");
-        true
+        for alpn in OLDER_PAIR_ALPNS {
+            let probe = self.router.endpoint().connect(addr.clone(), alpn);
+            let Ok(Ok(conn)) = tokio::time::timeout(OLDER_PROTOCOL_PROBE, probe).await else {
+                continue;
+            };
+            conn.close(0u32.into(), b"version check");
+            return true;
+        }
+        false
+    }
+
+    /// Whether `addr` answers the first sync ALPN, which only an older build does now.
+    async fn speaks_older_sync(&self, addr: &EndpointAddr) -> bool {
+        for alpn in OLDER_SYNC_ALPNS {
+            let probe = self.router.endpoint().connect(addr.clone(), alpn);
+            let Ok(Ok(conn)) = tokio::time::timeout(OLDER_PROTOCOL_PROBE, probe).await else {
+                continue;
+            };
+            conn.close(0u32.into(), b"version check");
+            return true;
+        }
+        false
     }
 
     /// Runs one full sync with a mesh member, then applies burned files to the blob store and
     /// starts downloading missing file blobs from it in the background (see [`blobs`]); the
     /// sync never waits for file transfers.
     pub async fn sync_with(&self, addr: EndpointAddr) -> Result<SyncReport> {
-        let report = self.exchange(addr.clone()).await;
+        let mut attempt = 0;
+        let report = loop {
+            attempt += 1;
+            match self.exchange(addr.clone()).await {
+                // The peer may still be closing the previous sync with this device (it allows
+                // one at a time per device): a sync is idempotent, so try again shortly.
+                Err(CoreError::Net(message))
+                    if attempt < SYNC_ATTEMPTS
+                        && (message.contains("busy") || message.contains("connection lost"))
+                        && !PERMANENT_REFUSALS.iter().any(|r| message.contains(r)) =>
+                {
+                    tokio::time::sleep(SYNC_RETRY_BACKOFF * attempt).await;
+                }
+                other => break other,
+            }
+        };
         // Even a failed exchange may have applied burns: drop their bytes either way.
         if let Err(e) = blobs::reconcile(&self.engine, &self.blobs).await {
             tracing::warn!(error = %e, "updating the file store failed");
@@ -731,13 +848,29 @@ impl MeshNode {
             return Err(CoreError::NotAMember(peer));
         }
         tokio::time::timeout(SYNC_TIMEOUT, async {
-            let conn = tokio::time::timeout(
+            let attempt = tokio::time::timeout(
                 REACH_TIMEOUT,
-                self.router.endpoint().connect(addr, SCRIP_SYNC_ALPN),
+                self.router
+                    .endpoint()
+                    .connect(addr.clone(), SCRIP_SYNC_ALPN),
             )
             .await
-            .map_err(|_| CoreError::Net("peer unreachable".into()))?
-            .map_err(net)?;
+            .map_err(|_| CoreError::Net("peer unreachable".into()))?;
+            let conn = match attempt {
+                Ok(conn) => conn,
+                Err(e) => {
+                    // A peer that answers the first sync ALPN is an older build: say what to do
+                    // instead of reporting a handshake failure it cannot act on.
+                    if self.speaks_older_sync(&addr).await {
+                        return Err(CoreError::Invalid(
+                            "the other device uses an older sync protocol; update Scrip on the \
+                             other device"
+                                .into(),
+                        ));
+                    }
+                    return Err(net(e));
+                }
+            };
             let (send, recv) = conn.open_bi().await.map_err(net)?;
             let ids = Pair {
                 initiator: *self.router.endpoint().id().as_bytes(),
@@ -781,10 +914,89 @@ impl MeshNode {
         Ok(peers.into_iter().zip(results).collect())
     }
 
-    pub async fn shutdown(self) -> Result<()> {
+    /// Asks the other members, one at a time, to remove this device and rotate, and stops at
+    /// the first that confirms: one leave makes exactly one removal record, so it never races
+    /// itself into a conflict. Each attempt is bounded by [`SYNC_TIMEOUT`]; the members not
+    /// asked learn from the one that removed this device. If none answers, nothing is removed
+    /// (another device has to remove this one).
+    pub async fn leave(&self) -> Result<LeaveReport> {
+        let own = hex::encode(self.id().as_bytes());
+        let peers: Vec<String> = with_engine(&self.engine, |e| Ok(e.devices()))
+            .await?
+            .into_iter()
+            .map(|d| d.node_id)
+            .filter(|id| *id != own)
+            .collect();
+        let mut report = LeaveReport::default();
+        for peer in peers {
+            if self.leave_one(&peer).await.is_ok() {
+                report.notified.push(peer);
+                break;
+            } else {
+                report.unreached.push(peer);
+            }
+        }
+        Ok(report)
+    }
+
+    async fn leave_one(&self, node_id: &str) -> Result<()> {
+        let member = with_engine(&self.engine, {
+            let node_id = node_id.to_owned();
+            move |e| Ok(e.is_device(&node_id))
+        })
+        .await?;
+        if !member {
+            return Err(CoreError::NotAMember(node_id.to_owned()));
+        }
+        let addr = endpoint_addr(node_id)?;
+        let peer = hex::encode(addr.id.as_bytes());
+        let peer_id = *addr.id.as_bytes();
+        tokio::time::timeout(SYNC_TIMEOUT, async {
+            let conn = tokio::time::timeout(
+                REACH_TIMEOUT,
+                self.router.endpoint().connect(addr, SCRIP_SYNC_ALPN),
+            )
+            .await
+            .map_err(|_| CoreError::Net("peer unreachable".into()))?
+            .map_err(net)?;
+            let (send, recv) = conn.open_bi().await.map_err(net)?;
+            let ids = Pair {
+                initiator: *self.router.endpoint().id().as_bytes(),
+                responder: peer_id,
+            };
+            let mut tx = FrameWriter(send);
+            let mut rx = FrameReader(recv);
+            let result = async {
+                prove_as_initiator(&self.engine, ids, &mut tx, &mut rx).await?;
+                tx.send_leave().await?;
+                let _epoch = rx.recv_left().await?;
+                Ok::<(), CoreError>(())
+            }
+            .await;
+            tx.finish();
+            conn.close(0u32.into(), b"left");
+            result
+        })
+        .await
+        .map_err(|_| CoreError::Net(format!("leaving {peer} timed out")))?
+    }
+
+    /// Stops the node: no more connections are served and the blob store is flushed (the service
+    /// restarts both with a fresh identity after a reset).
+    pub async fn stop(&self) -> Result<()> {
         self.router.shutdown().await.map_err(net)?;
         self.blobs.shutdown().await
     }
+
+    pub async fn shutdown(self) -> Result<()> {
+        self.stop().await
+    }
+}
+
+/// Whether the inviter must turn a joiner away, given its "removed or leaving" check: only a
+/// successful check that found neither admits (it fails closed).
+fn refuses_joiner(check: &Result<bool>) -> bool {
+    !matches!(check, Ok(false))
 }
 
 /// A refusal from the inviter, worded the same wherever it is read.
@@ -792,13 +1004,27 @@ fn rejected(reason: &str) -> CoreError {
     CoreError::Invalid(format!("invite rejected: {}", clamp_device_name(reason)))
 }
 
-/// The mesh secret and inviter name from the inviter's final `Accept`, or its refusal.
-fn pair_reply(frame: PairFrame) -> Result<(MeshSecret, String)> {
+/// What a successful pairing reply grants, and the inviter's name.
+type PairReply = (PairingGrant, String);
+
+/// The grant and inviter name from the inviter's final `Accept`, or its refusal.
+fn pair_reply(frame: PairFrame) -> Result<PairReply> {
     match frame {
         PairFrame::Accept {
-            mesh_secret,
+            secrets,
+            checkpoint,
+            admissions,
+            removals,
             inviter_name,
-        } => Ok((MeshSecret::from_bytes(mesh_secret), inviter_name)),
+        } => Ok((
+            PairingGrant {
+                secrets,
+                checkpoint,
+                admissions,
+                removals,
+            },
+            inviter_name,
+        )),
         PairFrame::Reject { reason } => Err(rejected(&reason)),
         other => Err(CoreError::Net(format!(
             "unexpected pairing frame: {other:?}"
@@ -808,7 +1034,7 @@ fn pair_reply(frame: PairFrame) -> Result<(MeshSecret, String)> {
 
 /// The only frame the inviter may send before the joiner has decided is a refusal. Anything else
 /// (an early `Accept` included) would bypass this device's person not having approved yet.
-fn early_refusal(frame: PairFrame) -> Result<(MeshSecret, String)> {
+fn early_refusal(frame: PairFrame) -> Result<PairReply> {
     match frame {
         PairFrame::Reject { reason } => Err(rejected(&reason)),
         _ => Err(CoreError::Net("unexpected pairing frame".into())),
@@ -836,6 +1062,198 @@ fn not_same_mesh() -> CoreError {
     CoreError::NotAMember("peer could not prove it belongs to this mesh".into())
 }
 
+/// This device's mesh secrets, newest first, with each epoch's secret hash.
+struct SecretSet {
+    versions: Vec<(u64, MeshSecret, [u8; 32])>,
+}
+
+async fn secret_set(engine: &SharedEngine) -> Result<SecretSet> {
+    let versions = with_engine(engine, |e| e.mesh_secret_versions()).await?;
+    if versions.is_empty() {
+        return Err(CoreError::Invalid("no mesh secret".into()));
+    }
+    Ok(SecretSet { versions })
+}
+
+/// One proof per secret still accepted, bound to this session's role, ids, both nonces, the
+/// epoch and the hash of that epoch's secret.
+fn secret_proofs(
+    set: &SecretSet,
+    role: SyncRole,
+    ids: &Pair,
+    nonce_i: &[u8; 32],
+    nonce_r: &[u8; 32],
+) -> Vec<SecretProof> {
+    set.versions
+        .iter()
+        .map(|(epoch, secret, hash)| {
+            let key = secret.sync_auth_key();
+            SecretProof {
+                epoch: *epoch,
+                mac: sync_proof(
+                    &key,
+                    role,
+                    &ids.initiator,
+                    &ids.responder,
+                    nonce_i,
+                    nonce_r,
+                    *epoch,
+                    hash,
+                ),
+            }
+        })
+        .collect()
+}
+
+/// Whether any proof matches a secret this device accepts, for the session it is bound to.
+fn proves_a_shared_secret(
+    set: &SecretSet,
+    role: SyncRole,
+    ids: &Pair,
+    nonce_i: &[u8; 32],
+    nonce_r: &[u8; 32],
+    proofs: &[SecretProof],
+) -> bool {
+    set.versions.iter().any(|(epoch, secret, hash)| {
+        let key = secret.sync_auth_key();
+        let expected = sync_proof(
+            &key,
+            role,
+            &ids.initiator,
+            &ids.responder,
+            nonce_i,
+            nonce_r,
+            *epoch,
+            hash,
+        );
+        proofs
+            .iter()
+            .any(|p| p.epoch == *epoch && verify_sync_proof(&expected, &p.mac))
+    })
+}
+
+/// After the proofs, both sides hand over their signed ledger records (no secrets) and merge
+/// the peer's, then send the secrets of their adopted chain, but only to a peer that is still a
+/// current member once the merge is done. A removed peer (which may connect only to deliver a
+/// counter-removal for the current epoch) gets an empty ledger, no secret, and the sync stops.
+/// Only a device that proved a shared secret gets this far, and secrets travel inside QUIC.
+async fn exchange_ledger(
+    engine: &SharedEngine,
+    ids: Pair,
+    initiator: bool,
+    tx: &mut FrameWriter,
+    rx: &mut FrameReader,
+) -> Result<()> {
+    let peer = hex::encode(if initiator {
+        ids.responder
+    } else {
+        ids.initiator
+    });
+    // A removed device that connects only to hand over its own records is told nothing.
+    let (admissions, removals) = with_engine(engine, {
+        let peer = peer.clone();
+        move |e| {
+            Ok(if e.is_device(&peer) {
+                e.ledger_export()
+            } else {
+                (Vec::new(), Vec::new())
+            })
+        }
+    })
+    .await?;
+    // Sent and read at once: both sides send first, and a ledger can exceed a stream window.
+    let (_, (their_admissions, their_removals)) =
+        tokio::try_join!(tx.send_ledger(admissions, removals), rx.recv_ledger())?;
+    let (member, stopped, steps) = with_engine(engine, {
+        let peer = peer.clone();
+        move |e| {
+            e.merge_ledger(&their_admissions, &their_removals)?;
+            let member = e.is_device(&peer);
+            let stopped = e.is_stopped();
+            Ok((
+                member,
+                stopped,
+                if member && !stopped {
+                    e.rotation_chain()
+                } else {
+                    Vec::new()
+                },
+            ))
+        }
+    })
+    .await?;
+    tx.send_rotate(&steps).await?;
+    let incoming = rx.recv_rotate().await?;
+    if stopped {
+        // The mesh removed this device: the ledger exchange could have re-admitted it, but it
+        // did not, so nothing else is shared on this connection (no clips, files or secrets).
+        return Err(CoreError::NotAMember(
+            "this device was removed from its mesh".into(),
+        ));
+    }
+    if !member {
+        return Err(CoreError::NotAMember(peer));
+    }
+    with_engine(engine, move |e| e.adopt_rotation(&incoming)).await?;
+    Ok(())
+}
+
+/// Proves membership as the initiator: sends the challenge, verifies the responder's proof,
+/// then sends its own proof and exchanges ledgers.
+async fn prove_as_initiator(
+    engine: &SharedEngine,
+    ids: Pair,
+    tx: &mut FrameWriter,
+    rx: &mut FrameReader,
+) -> Result<()> {
+    let set = secret_set(engine).await?;
+    let nonce_i: [u8; 32] = random_bytes()?;
+    tx.send(&SyncFrame::Challenge { nonce: nonce_i }).await?;
+    let (nonce_r, peer_proofs) = rx.recv_proof().await?;
+    if !proves_a_shared_secret(
+        &set,
+        SyncRole::Responder,
+        &ids,
+        &nonce_i,
+        &nonce_r,
+        &peer_proofs,
+    ) {
+        // Refuse before sending or applying anything to a device of another mesh.
+        return Err(not_same_mesh());
+    }
+    let mine = secret_proofs(&set, SyncRole::Initiator, &ids, &nonce_i, &nonce_r);
+    tx.send_proof(&nonce_i, &mine).await?;
+    exchange_ledger(engine, ids, true, tx, rx).await
+}
+
+/// The responder's half: answers the challenge, verifies the initiator's proof, then exchanges
+/// ledgers. Nothing but small handshake frames is read before a proof verifies.
+async fn prove_as_responder(
+    engine: &SharedEngine,
+    ids: Pair,
+    tx: &mut FrameWriter,
+    rx: &mut FrameReader,
+) -> Result<()> {
+    let nonce_i = rx.recv_challenge().await?;
+    let set = secret_set(engine).await?;
+    let nonce_r: [u8; 32] = random_bytes()?;
+    let mine = secret_proofs(&set, SyncRole::Responder, &ids, &nonce_i, &nonce_r);
+    tx.send_proof(&nonce_r, &mine).await?;
+    let (_, peer_proofs) = rx.recv_proof().await?;
+    if !proves_a_shared_secret(
+        &set,
+        SyncRole::Initiator,
+        &ids,
+        &nonce_i,
+        &nonce_r,
+        &peer_proofs,
+    ) {
+        // Refuse before reading or applying anything from a device of another mesh.
+        return Err(not_same_mesh());
+    }
+    exchange_ledger(engine, ids, false, tx, rx).await
+}
+
 async fn initiate_sync(
     engine: &SharedEngine,
     ids: Pair,
@@ -843,35 +1261,7 @@ async fn initiate_sync(
     mut rx: FrameReader,
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
-    let key = with_engine(engine, Engine::sync_auth_key).await?;
-    let nonce_i: [u8; 32] = random_bytes()?;
-    tx.send(&SyncFrame::Challenge { nonce: nonce_i }).await?;
-    let (nonce_r, mac_r) = rx.recv_proof().await?;
-    let expected = sync_proof(
-        &key,
-        SyncRole::Responder,
-        &ids.initiator,
-        &ids.responder,
-        &nonce_i,
-        &nonce_r,
-    );
-    // Refuse before sending or applying anything to a device of another mesh.
-    if !verify_sync_proof(&expected, &mac_r) {
-        return Err(not_same_mesh());
-    }
-    let mac_i = sync_proof(
-        &key,
-        SyncRole::Initiator,
-        &ids.initiator,
-        &ids.responder,
-        &nonce_i,
-        &nonce_r,
-    );
-    tx.send(&SyncFrame::Proof {
-        nonce: nonce_i,
-        mac: mac_i,
-    })
-    .await?;
+    prove_as_initiator(engine, ids, &mut tx, &mut rx).await?;
 
     let (vv, burned) = with_engine(engine, |e| Ok((e.version_vector(), e.burned_ids()))).await?;
     tx.send(&SyncFrame::Hello { version_vector: vv }).await?;
@@ -907,66 +1297,49 @@ async fn initiate_sync(
     Ok(report)
 }
 
-/// The responder's half of the membership proof: answers the challenge, then checks the
-/// initiator's proof. Reads nothing but tiny handshake frames.
-async fn respond_handshake(
-    engine: &SharedEngine,
-    ids: Pair,
-    tx: &mut FrameWriter,
-    rx: &mut FrameReader,
-) -> Result<()> {
-    let nonce_i = rx.recv_challenge().await?;
-    let key = with_engine(engine, Engine::sync_auth_key).await?;
-    let nonce_r: [u8; 32] = random_bytes()?;
-    let mac_r = sync_proof(
-        &key,
-        SyncRole::Responder,
-        &ids.initiator,
-        &ids.responder,
-        &nonce_i,
-        &nonce_r,
-    );
-    tx.send(&SyncFrame::Proof {
-        nonce: nonce_r,
-        mac: mac_r,
-    })
-    .await?;
-    let (_, mac_i) = rx.recv_proof().await?;
-    let expected = sync_proof(
-        &key,
-        SyncRole::Initiator,
-        &ids.initiator,
-        &ids.responder,
-        &nonce_i,
-        &nonce_r,
-    );
-    // Refuse before reading or applying anything from a device of another mesh.
-    if !verify_sync_proof(&expected, &mac_i) {
-        return Err(not_same_mesh());
-    }
-    Ok(())
-}
-
 async fn respond_sync(
     engine: &SharedEngine,
     ids: Pair,
     slots: &Arc<Semaphore>,
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
+    removal_made: Option<&RemovalMade>,
     mut tx: FrameWriter,
     mut rx: FrameReader,
 ) -> Result<SyncReport> {
     let mut report = SyncReport::default();
     tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
-        respond_handshake(engine, ids, &mut tx, &mut rx),
+        prove_as_responder(engine, ids, &mut tx, &mut rx),
     )
     .await
     .map_err(|_| CoreError::Net("sync handshake timed out".into()))??;
-    // Only a proven member of this mesh occupies one of the sync slots.
-    let Ok(Ok(_slot)) = tokio::time::timeout(SLOT_WAIT, slots.clone().acquire_owned()).await else {
-        return Err(CoreError::Net("too many inbound syncs".into()));
+    // Only a proven member of this mesh occupies one of the sync slots (a removed device's
+    // exchange already holds the one it was let in with).
+    let _slot = match slot {
+        Some(slot) => slot,
+        None => match tokio::time::timeout(SLOT_WAIT, slots.clone().acquire_owned()).await {
+            Ok(Ok(slot)) => slot,
+            _ => return Err(CoreError::Net("too many inbound syncs".into())),
+        },
     };
 
-    let their_vv = rx.recv_hello().await?;
+    let their_vv = match rx.recv_after_proof().await? {
+        wire::AfterProof::Hello(version_vector) => version_vector,
+        wire::AfterProof::Leave => {
+            // The initiator is leaving the mesh: remove it and rotate, so its old secret stops
+            // opening new spool envelopes. It wipes itself right after; no data exchange.
+            let peer = hex::encode(ids.initiator);
+            let by = hex::encode(ids.responder);
+            let (epoch, record) =
+                with_engine(engine, move |e| e.remove_device(&peer, &by, now_ms())).await?;
+            if let Some(hook) = removal_made {
+                hook(record);
+            }
+            tx.send_left(epoch).await?;
+            tx.finish();
+            return Ok(report);
+        }
+    };
     let their_burns = Arc::new(rx.recv_burned().await?);
     report.burns_received = apply_burns(engine, &their_burns).await?;
     let (vv, burned, for_them) = with_engine(engine, move |e| {
@@ -1094,7 +1467,7 @@ fn refuse(connection: &Connection, reason: &[u8]) {
     connection.close(1u32.into(), reason);
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct SyncHandler {
     engine: SharedEngine,
     node_id: [u8; 32],
@@ -1106,6 +1479,14 @@ struct SyncHandler {
     fetcher: blobs::Fetcher,
     /// Told when an inbound sync brought in new clips.
     imported: Option<Arc<tokio::sync::Notify>>,
+    /// Told about removal records created by an inbound leave.
+    removal_made: Option<RemovalMade>,
+}
+
+impl std::fmt::Debug for SyncHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncHandler").finish_non_exhaustive()
+    }
 }
 
 impl SyncHandler {
@@ -1123,15 +1504,31 @@ impl ProtocolHandler for SyncHandler {
     async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
         // Membership first, so outsiders never occupy a slot.
         let peer = hex::encode(connection.remote_id().as_bytes());
-        let member = with_engine(&self.engine, {
+        // A device removed in the latest epoch may still prove an old secret and hand over its
+        // signed records (a removal it made in that same epoch must reach this device to be
+        // judged), but the exchange stops right after the ledgers: no secret, no data. Any other
+        // removed device is refused at once.
+        let (member, answering, leaving) = with_engine(&self.engine, {
             let peer = peer.clone();
-            move |e| Ok(e.is_device(&peer))
+            move |e| {
+                Ok((
+                    e.is_device(&peer),
+                    e.may_answer_its_removal(&peer),
+                    e.is_leaving(),
+                ))
+            }
         })
         .await
         .map_err(AcceptError::from_err)?;
-        if !member {
+        if !member && !answering {
             refuse(&connection, b"not a mesh member");
             return Err(AcceptError::from_err(CoreError::NotAMember(peer)));
+        }
+        if leaving {
+            refuse(&connection, b"leaving the mesh");
+            return Err(AcceptError::from_err(CoreError::Invalid(
+                "this device is leaving its mesh".into(),
+            )));
         }
         // Listed is not proven (a member can list foreign devices), so a listed device gets one
         // connection at a time, and takes a sync slot only once its proof verifies.
@@ -1140,6 +1537,21 @@ impl ProtocolHandler for SyncHandler {
             return Err(AcceptError::from_err(CoreError::Net(
                 "a sync with this device is already running".into(),
             )));
+        };
+        // A removed device's ledger-only exchange takes a sync slot before any work is done for
+        // it, so removed devices can never crowd out members.
+        let answer_slot = if member {
+            None
+        } else {
+            match tokio::time::timeout(SLOT_WAIT, self.slots.clone().acquire_owned()).await {
+                Ok(Ok(slot)) => Some(slot),
+                _ => {
+                    refuse(&connection, b"busy");
+                    return Err(AcceptError::from_err(CoreError::Net(
+                        "too many inbound syncs".into(),
+                    )));
+                }
+            }
         };
         let outcome = tokio::time::timeout(SYNC_TIMEOUT, async {
             let (send, recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, connection.accept_bi())
@@ -1154,6 +1566,8 @@ impl ProtocolHandler for SyncHandler {
                 &self.engine,
                 ids,
                 &self.slots,
+                answer_slot,
+                self.removal_made.as_ref(),
                 FrameWriter(send),
                 FrameReader(recv),
             )
@@ -1401,6 +1815,42 @@ impl ProtocolHandler for PairHandler {
             let PairFrame::Request { token, device_name } = frame else {
                 return Err(CoreError::Net("unexpected pairing frame".into()));
             };
+            // A removed device must leave (which wipes it and gives it a new id) rather than
+            // pair back in under the id the mesh revoked: it would be a half-member that could
+            // still read the current spool mailbox.
+            // Fail closed: a device that cannot check its ledger admits no one.
+            let check = with_engine(&self.engine, {
+                let joiner = joiner.clone();
+                move |e| Ok((e.is_revoked(&joiner), e.is_leaving() || e.is_stopped()))
+            })
+            .await;
+            let check = match check {
+                Ok((revoked, false)) => Ok(revoked),
+                Ok((_, true)) => {
+                    tx.send(&PairFrame::Reject {
+                        reason: "the other device is leaving the mesh".into(),
+                    })
+                    .await?;
+                    tx.finish();
+                    return Ok(false);
+                }
+                Err(e) => {
+                    tx.send(&PairFrame::Reject {
+                        reason: "the other device could not check its membership".into(),
+                    })
+                    .await?;
+                    tx.finish();
+                    return Err(e);
+                }
+            };
+            if refuses_joiner(&check) {
+                tx.send(&PairFrame::Reject {
+                    reason: "this device was removed; leave it and pair again".into(),
+                })
+                .await?;
+                tx.finish();
+                return Ok(false);
+            }
             let replay = self.was_just_admitted(remote, &token);
             if !replay && !self.token_open(&token) {
                 tx.send(&PairFrame::Reject {
@@ -1498,15 +1948,15 @@ impl ProtocolHandler for PairHandler {
                 report.failed("pairing is busy; try again");
                 return Err(CoreError::Net("pairing slots busy".into()));
             };
-            let secret = match with_engine(&self.engine, move |e| {
+            let grant = match with_engine(&self.engine, move |e| {
                 if !replay {
                     e.admit(&joiner, &device_name, now_ms())?;
                 }
-                e.mesh_secret()
+                e.pairing_grant(Some(&joiner))
             })
             .await
             {
-                Ok(secret) => secret,
+                Ok(grant) => grant,
                 Err(e) => {
                     report.failed("the device could not record the join");
                     return Err(e);
@@ -1519,7 +1969,10 @@ impl ProtocolHandler for PairHandler {
             // member and the joiner's retry (which `remember_admitted` allows) completes it.
             report.admitted();
             tx.send(&PairFrame::Accept {
-                mesh_secret: *secret.as_bytes(),
+                secrets: grant.secrets,
+                checkpoint: grant.checkpoint,
+                admissions: grant.admissions,
+                removals: grant.removals,
                 inviter_name: self.name.clone(),
             })
             .await?;
@@ -1623,6 +2076,15 @@ mod tests {
             pending: Arc::default(),
             node_id: [0; 32],
         })
+    }
+
+    #[test]
+    fn the_removed_device_check_fails_closed() {
+        assert!(!refuses_joiner(&Ok(false)));
+        assert!(refuses_joiner(&Ok(true)));
+        assert!(refuses_joiner(&Err(CoreError::Invalid(
+            "database locked".into()
+        ))));
     }
 
     #[test]

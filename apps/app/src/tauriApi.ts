@@ -164,9 +164,15 @@ export function createTauriApi(options: { readonly embedded?: boolean } = {}): S
   const embedded = options.embedded === true;
   return {
     embedded,
+    // The native side confirms removing or leaving in a system dialog on every platform (as it
+    // does for the spool), so the window never asks a second time.
+    nativeConfirm: true,
     connect: () => call<Status>("connect"),
     status: () => call<Status>("status"),
     devices: () => call<Device[]>("devices"),
+    removeDevice: (nodeId) => call<void>("remove_device", { nodeId }),
+    dismissRemovalConflict: () => call<void>("dismiss_removal_conflict"),
+    leaveMesh: () => call<void>("leave_mesh"),
     feed: (query) => call<Item[]>("feed", { query: query ?? null, limit: null }),
     addText: (text) => call<Item>("add_text", { text }),
     addFiles: (photos) => call<Item[]>("add_files", { photos: photos === true }),

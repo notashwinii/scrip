@@ -56,6 +56,10 @@ use scrip_proto::ticket::{PairingTicket, TICKET_TTL_SECS};
 /// its timeout) reaches this request first.
 const INVITE_OUTCOME_TIMEOUT: Duration = Duration::from_secs(190);
 
+/// How long a restart spends asking the other devices to remove this one when it finds a leave
+/// that was interrupted, before it wipes anyway.
+const RESUMED_LEAVE_BUDGET: Duration = Duration::from_secs(30);
+
 /// One operation on the service.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -92,6 +96,14 @@ pub enum Request {
     },
     /// The devices in this mesh.
     Devices,
+    /// Removes another device from the mesh and rotates the mesh secret (the removed device
+    /// keeps what it already has, but can no longer sync, read new spool drops or authenticate).
+    RemoveDevice { device: String },
+    /// Dismisses the warning about a contested removal (a later one shows again).
+    DismissRemovalConflict,
+    /// Leaves the mesh: asks the other devices to remove this one (best effort), then wipes this
+    /// device's clips, files and keys and starts a fresh, unpaired identity.
+    Leave,
     /// Syncs with every other device now, and drains and pushes the mesh's spool.
     Sync,
     /// Sets the mesh-wide Blind Spool URL for every device (`None` turns the spool off).
@@ -164,6 +176,22 @@ pub enum Response {
     Devices {
         devices: Vec<DeviceView>,
     },
+    /// A device was removed and the mesh secret rotated; `unreached` devices learn later.
+    Removed {
+        node_id: String,
+        name: String,
+        /// The new mesh-secret key epoch.
+        epoch: u64,
+        /// Remaining devices reached now (they got the removal and the new secret).
+        reached: usize,
+        /// Remaining devices that were offline now.
+        unreached: Vec<String>,
+    },
+    /// This device left and was wiped; `unreached` devices still list it until a later sync.
+    Left {
+        notified: Vec<String>,
+        unreached: Vec<String>,
+    },
     Synced {
         results: Vec<SyncOutcome>,
         /// What the spool round did, when the mesh has a spool.
@@ -215,6 +243,11 @@ pub struct Status {
     /// The mesh's spool URL, if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spool: Option<String>,
+    /// A removal was contested (a device being removed tried to remove another in the same
+    /// epoch) and the person has not dismissed it yet ([`Request::DismissRemovalConflict`]).
+    /// A removed device's counter-removal never wins; a mutual removal removes both devices.
+    #[serde(default)]
+    pub removal_conflict: bool,
     /// The last spool round's outcome since this service started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spool_last: Option<SpoolOutcome>,
@@ -349,7 +382,7 @@ impl Approver {
 /// Closes an invite session, and withdraws its invite, however its request ends.
 struct SessionGuard<'a> {
     approver: &'a Approver,
-    node: &'a MeshNode,
+    node: Arc<MeshNode>,
     session: u64,
     /// Set once a joiner is approved: it still has to redeem the invite, which also uses it up.
     approved: bool,
@@ -396,7 +429,11 @@ async fn ask_invite(
 
 pub struct Service {
     engine: SharedEngine,
-    node: MeshNode,
+    /// The running mesh node. Taken out while a leave wipes and restarts it.
+    node: Mutex<Option<Arc<MeshNode>>>,
+    /// How the node was started, so a leave can start a fresh one with a new identity.
+    data_dir: PathBuf,
+    bind: SocketAddr,
     /// This device's name, which is also the author recorded on clips it creates.
     device_name: String,
     /// Signalled when a sync round or an inbound sync may have brought in new clips.
@@ -416,6 +453,10 @@ pub struct Service {
     spool_last: Mutex<Option<SpoolOutcome>>,
     /// One guest-room operation at a time (they rewrite the stored room list).
     guest: tokio::sync::Mutex<()>,
+    /// One sync round at a time, so a removal's round and a background round never overlap.
+    sync_lock: tokio::sync::Mutex<()>,
+    /// Set while a leave wipes local data; new requests are refused until it finishes.
+    leaving: std::sync::atomic::AtomicBool,
     /// Clipboard watching: the current status, a listener for toggles, and recently added or
     /// shown content whose copy must not come back as a new clip.
     clipboard: Mutex<ClipboardStatus>,
@@ -443,6 +484,9 @@ impl Service {
         let engine = tokio::task::spawn_blocking(move || Engine::open(&dir, name))
             .await
             .map_err(|e| CoreError::Invalid(e.to_string()))??;
+        // A leave that was interrupted is resumed once the node runs (below): it still asks a
+        // member to remove this device before wiping.
+        let resume_leave = engine.is_leaving();
         let clipboard_enabled = engine.clipboard_watch()?;
         let clipboard_notify = engine.clipboard_notify()?;
         let clipboard_detail = if clipboard_enabled {
@@ -454,46 +498,36 @@ impl Service {
         let blobs = BlobStore::open(&config.data_dir.join(BLOB_DIR)).await?;
         let engine: SharedEngine = Arc::new(Mutex::new(engine));
         let approver = Arc::new(Approver::default());
-        let approve_joiner: Confirm = {
-            let approver = approver.clone();
-            Arc::new(move |prompt, report| {
-                let session = approver.current();
-                Box::pin(async move {
-                    match session {
-                        Some(tx) => ask_invite(&tx, prompt, report).await,
-                        None => false,
-                    }
-                })
-            })
-        };
         let imports: Arc<Notify> = Arc::default();
-        let node = MeshNode::spawn(
+        let changed: Arc<Notify> = Arc::default();
+        let node = spawn_node(
             engine.clone(),
             blobs,
-            NetConfig {
-                device_name: config.device_name,
-                offline: config.offline,
-                bind: config.bind,
-                approve_joiner,
-                pair_retry_backoff: PAIR_RETRY_BACKOFF,
-                approval_timeout: APPROVAL_TIMEOUT,
-                imported: Some(imports.clone()),
-            },
+            &config.device_name,
+            config.offline,
+            config.bind,
+            approver.clone(),
+            imports.clone(),
+            changed.clone(),
         )
         .await?;
-        Ok(Self {
+        let service = Self {
             engine,
-            node,
+            node: Mutex::new(Some(Arc::new(node))),
+            data_dir: config.data_dir.clone(),
+            bind: config.bind,
             device_name,
             imports,
             approver,
             invite_setup: tokio::sync::Mutex::new(()),
-            changed: Arc::default(),
+            changed,
             spool: tokio::sync::Mutex::new(None),
             spool_round: tokio::sync::Mutex::new(()),
             offline: config.offline,
             spool_last: Mutex::new(None),
             guest: tokio::sync::Mutex::new(()),
+            sync_lock: tokio::sync::Mutex::new(()),
+            leaving: std::sync::atomic::AtomicBool::new(false),
             clipboard: Mutex::new(ClipboardStatus::idle(
                 clipboard_enabled,
                 clipboard_notify,
@@ -503,7 +537,45 @@ impl Service {
             clipboard_recent: Mutex::new(Recent::default()),
             #[cfg(unix)]
             _lock: lock,
-        })
+        };
+        if resume_leave {
+            tracing::warn!("finishing an interrupted leave");
+            service
+                .leaving
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let resumed = service.leave_inner(Some(RESUMED_LEAVE_BUDGET)).await;
+            service
+                .leaving
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            resumed?;
+        }
+        Ok(service)
+    }
+
+    /// The running node, or an error while a leave restarts it.
+    fn node(&self) -> Result<Arc<MeshNode>> {
+        self.node
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                CoreError::Invalid("this device is leaving its mesh; try again in a moment".into())
+            })
+    }
+
+    /// Spawns a node with the configuration this service was started with.
+    async fn spawn_fresh_node(&self, blobs: BlobStore) -> Result<MeshNode> {
+        spawn_node(
+            self.engine.clone(),
+            blobs,
+            &self.device_name,
+            self.offline,
+            self.bind,
+            self.approver.clone(),
+            self.imports.clone(),
+            self.changed.clone(),
+        )
+        .await
     }
 
     /// Signalled whenever local data changes, so a background loop can sync soon.
@@ -531,6 +603,13 @@ impl Service {
         request: Request,
         prompter: &mut P,
     ) -> Result<Response> {
+        if self.leaving.load(std::sync::atomic::Ordering::SeqCst)
+            && !matches!(request, Request::Status)
+        {
+            return Err(CoreError::Invalid(
+                "this device is leaving its mesh; try again in a moment".into(),
+            ));
+        }
         let now = now_ms();
         match request {
             Request::Status => self.status().await.map(Response::Status),
@@ -543,6 +622,7 @@ impl Service {
                 query,
                 kinds,
             } => {
+                let node = self.node()?;
                 let items = with_engine(&self.engine, move |e| match kinds {
                     Some(kinds) => e.feed_kinds(now, query.as_deref(), &kinds, limit),
                     None => e.feed(now, query.as_deref(), limit, 0),
@@ -552,7 +632,7 @@ impl Service {
                 for item in &items {
                     let blob = item.content.as_ref().and_then(|c| c.blob.as_ref());
                     if let Some(blob) = blob
-                        && !self.node.blobs().has(blob).await?
+                        && !node.blobs().has(blob).await?
                     {
                         not_here.push(item.id.clone());
                     }
@@ -570,7 +650,7 @@ impl Service {
                 let id = self.resolve(&id).await?;
                 with_engine(&self.engine, move |e| e.burn(&id)).await?;
                 // The item is burned either way; a failure here is retried by `maintain`.
-                if let Err(e) = self.node.reconcile_blobs().await {
+                if let Err(e) = self.node()?.reconcile_blobs().await {
                     tracing::warn!(error = %e, "dropping a burned file's bytes failed");
                 }
                 self.changed.notify_one();
@@ -580,7 +660,7 @@ impl Service {
                 let id = self.resolve(&id).await?;
                 with_engine(&self.engine, move |e| e.set_pinned(&id, pinned)).await?;
                 // Pinning changes how long the file is served and kept.
-                if let Err(e) = self.node.reconcile_blobs().await {
+                if let Err(e) = self.node()?.reconcile_blobs().await {
                     tracing::warn!(error = %e, "updating the file store failed");
                 }
                 self.changed.notify_one();
@@ -601,6 +681,12 @@ impl Service {
             Request::Devices => Ok(Response::Devices {
                 devices: self.devices().await?,
             }),
+            Request::RemoveDevice { device } => self.remove_device(&device).await,
+            Request::DismissRemovalConflict => {
+                with_engine(&self.engine, |e| e.dismiss_removal_conflict()).await?;
+                Ok(Response::Done)
+            }
+            Request::Leave => self.leave().await,
             Request::Sync => {
                 let (results, spool) = self.sync_round().await?;
                 Ok(Response::Synced { results, spool })
@@ -649,7 +735,7 @@ impl Service {
     where
         S: Stream<Item = std::io::Result<Bytes>> + Send + 'static,
     {
-        let item = self.node.add_file(name, data).await?;
+        let item = self.node()?.add_file(name, data).await?;
         self.note_item_content(&item);
         self.changed.notify_one();
         Ok(item)
@@ -715,10 +801,11 @@ impl Service {
         if clipboard::image_too_large(blob.size) {
             return Ok(None);
         }
-        if !self.node.blobs().has(blob).await? {
+        let node = self.node()?;
+        if !node.blobs().has(blob).await? {
             match tokio::time::timeout(
                 crate::clipboard_incoming::IMAGE_FETCH_TIMEOUT,
-                self.node.fetch_file(id),
+                node.fetch_file(id),
             )
             .await
             {
@@ -730,7 +817,7 @@ impl Service {
                 Err(_) => return Ok(None),
             }
         }
-        let reader = self.node.blobs().reader(blob).await?;
+        let reader = node.blobs().reader(blob).await?;
         let mut bytes = Vec::new();
         let mut limited = reader.take(blob.size.saturating_add(1));
         limited.read_to_end(&mut bytes).await?;
@@ -844,10 +931,11 @@ impl Service {
                     "this file's details have not arrived yet; run `scrip sync`".into(),
                 )
             })?;
-        if !self.node.blobs().has(&blob).await? {
-            self.node.fetch_file(&id).await?;
+        let node = self.node()?;
+        if !node.blobs().has(&blob).await? {
+            node.fetch_file(&id).await?;
         }
-        let reader = self.node.blobs().reader(&blob).await?;
+        let reader = node.blobs().reader(&blob).await?;
         Ok((item, blob, reader))
     }
 
@@ -876,11 +964,12 @@ impl Service {
     /// [`Engine::collect_garbage`]) and drops the bytes of files no longer retained.
     pub async fn maintain(&self) -> Result<()> {
         with_engine(&self.engine, |e| e.collect_garbage(now_ms())).await?;
-        self.node.reconcile_blobs().await?;
+        self.node()?.reconcile_blobs().await?;
         // Best effort: a bad room list or an unreachable spool must not stop the rest.
         if let Err(e) = self.sweep_guest_rooms().await {
             tracing::warn!(error = %e, "guest room housekeeping failed");
         }
+        self.announce_notices().await;
         Ok(())
     }
 
@@ -892,8 +981,8 @@ impl Service {
             .into_iter()
             .map(|d| (d.node_id, d.name))
             .collect();
-        Ok(self
-            .node
+        let node = self.node()?;
+        Ok(node
             .sync_all()
             .await?
             .into_iter()
@@ -919,10 +1008,26 @@ impl Service {
             .collect())
     }
 
+    /// Delivers the due old-epoch spool notices (persisted by the engine, so a restart keeps
+    /// them). Best effort: a mesh without a spool keeps them until one is set or they expire.
+    async fn announce_notices(&self) {
+        match self.spool_client().await {
+            Ok(Some(spool)) => {
+                spool.announce_due(&self.engine).await;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "could not open the spool for old-epoch notices");
+            }
+        }
+    }
+
     /// A full round: drains the mesh's spool (when it has one), syncs with every other device,
     /// then pushes what some unreached device may lack to the spool. When every device was
     /// reached, nothing is uploaded and the outbox is recorded as delivered.
     pub async fn sync_round(&self) -> Result<(Vec<SyncOutcome>, Option<SpoolOutcome>)> {
+        // A removal round and a background round never overlap.
+        let _one_round = self.sync_lock.lock().await;
         let result = self.sync_round_inner().await;
         // Whatever arrived is stored now; the incoming clipboard direction may have work to do.
         self.imports.notify_one();
@@ -930,6 +1035,7 @@ impl Service {
     }
 
     async fn sync_round_inner(&self) -> Result<(Vec<SyncOutcome>, Option<SpoolOutcome>)> {
+        let node = self.node()?;
         let spool = if self.is_paired().await? {
             self.spool_client().await?
         } else {
@@ -944,7 +1050,7 @@ impl Service {
             ..SpoolOutcome::default()
         };
         let mut errors = Vec::new();
-        match spool.drain(&self.engine, self.node.blobs()).await {
+        match spool.drain(&self.engine, node.blobs()).await {
             Ok(r) => {
                 outcome.applied = r.applied;
                 // Only fresh refusals: cached non-member skips are not news.
@@ -969,13 +1075,13 @@ impl Service {
             Ok(_) if results.is_empty() => {}
             // Reuse the outbox computed above instead of building it a second time.
             Ok(pending) => match spool
-                .push_pending(&self.engine, self.node.blobs(), pending)
+                .push_pending(&self.engine, node.blobs(), pending)
                 .await
             {
                 Ok(r) => outcome.sent = r.envelopes,
                 Err(e) => errors.push(format!("push: {e}")),
             },
-            Err(_) => match spool.push(&self.engine, self.node.blobs()).await {
+            Err(_) => match spool.push(&self.engine, node.blobs()).await {
                 Ok(r) => outcome.sent = r.envelopes,
                 Err(e) => errors.push(format!("push: {e}")),
             },
@@ -985,6 +1091,7 @@ impl Service {
         }
         outcome.at_ms = now_ms();
         *self.spool_last.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome.clone());
+        self.announce_notices().await;
         Ok((results, Some(outcome)))
     }
 
@@ -1008,14 +1115,18 @@ impl Service {
     }
 
     pub async fn shutdown(self) -> Result<()> {
-        self.node.shutdown().await?;
+        let node = self.node.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(node) = node {
+            node.stop().await?;
+        }
         // Compact the CRDT update log on a clean shutdown so the next open starts from a
         // snapshot. A crash before this simply replays the log.
         with_engine(&self.engine, |e| e.checkpoint()).await
     }
 
     async fn status(&self) -> Result<Status> {
-        let node_id = hex::encode(self.node.id().as_bytes());
+        let node = self.node()?;
+        let node_id = hex::encode(node.id().as_bytes());
         let id = node_id.clone();
         let offline = self.offline;
         let spool_last = self
@@ -1038,13 +1149,14 @@ impl Service {
                 items: e.visible_count(now_ms())?,
                 spool: e.spool_url(offline).map(|u| u.as_str().to_owned()),
                 spool_last,
+                removal_conflict: e.has_removal_conflict(),
             })
         })
         .await
     }
 
     async fn devices(&self) -> Result<Vec<DeviceView>> {
-        let own = hex::encode(self.node.id().as_bytes());
+        let own = hex::encode(self.node()?.id().as_bytes());
         let mut devices: Vec<DeviceView> = with_engine(&self.engine, |e| Ok(e.devices()))
             .await?
             .into_iter()
@@ -1056,6 +1168,140 @@ impl Service {
             .collect();
         devices.sort_by(|a, b| (!a.this_device, &a.name).cmp(&(!b.this_device, &b.name)));
         Ok(devices)
+    }
+
+    /// Removes another device and rotates the mesh secret. `device` is a full node id, a unique
+    /// id suffix, or a device name. The removal is recorded in the CRDT and every remaining
+    /// device that can be reached now gets the new secret over its authenticated sync connection;
+    /// unreached ones get both at their next sync with any remaining device.
+    async fn remove_device(&self, device: &str) -> Result<Response> {
+        let _one_round = self.sync_lock.lock().await;
+        let node = self.node()?;
+        let own = hex::encode(node.id().as_bytes());
+        let found = resolve_device_reference(device, &self.devices().await?)?;
+        if found.this_device {
+            return Err(CoreError::Invalid(
+                "use `scrip leave` to remove this device from the mesh".into(),
+            ));
+        }
+        let (id, name) = (found.node_id, found.name);
+        let (epoch, _record) = with_engine(&self.engine, {
+            let (id, own) = (id.clone(), own);
+            move |e| e.remove_device(&id, &own, now_ms())
+        })
+        .await?;
+        // Deliver the removal and the new secret to everyone still here, now.
+        let mut reached = 0usize;
+        let mut unreached = Vec::new();
+        for (peer, result) in node.sync_all().await? {
+            match result {
+                Ok(_) => reached += 1,
+                Err(e) => {
+                    tracing::info!(device = %peer, error = %e, "a member did not get the removal yet");
+                    unreached.push(peer);
+                }
+            }
+        }
+        self.announce_notices().await;
+        self.changed.notify_one();
+        Ok(Response::Removed {
+            node_id: id,
+            name,
+            epoch,
+            reached,
+            unreached,
+        })
+    }
+
+    /// Leaves the mesh: asks the other devices to remove this one, then wipes every clip, file
+    /// and key here and starts again with a fresh, unpaired identity. Remaining devices keep the
+    /// clips they already have.
+    async fn leave(&self) -> Result<Response> {
+        let _one_round = self.sync_lock.lock().await;
+        self.leaving
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = self.leave_inner(None).await;
+        self.leaving
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        result
+    }
+
+    /// Leaves, or (with a `budget`) finishes a leave that a restart found interrupted: a member
+    /// is still asked to remove this device first, within the budget, then this device wipes.
+    async fn leave_inner(&self, budget: Option<Duration>) -> Result<Response> {
+        let paired = self.is_paired().await?;
+        if !paired && budget.is_none() {
+            return Err(CoreError::Invalid("this device is not in a mesh".into()));
+        }
+        // Recorded before anything is destroyed, so a crash half-way is resumed on next start:
+        // the keys are still here, so it can still ask a member before wiping.
+        with_engine(&self.engine, |e| e.mark_leaving()).await?;
+        let node = self
+            .node
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| CoreError::Invalid("this device is already leaving".into()))?;
+        // No one may pair in through this device while it leaves.
+        node.revoke_invites();
+        // One member removes this device; the rest learn from it. If none answers, this device
+        // is wiped anyway and another device has to remove it.
+        let asking = async {
+            if !paired {
+                return Ok(crate::net::LeaveReport::default());
+            }
+            match budget {
+                Some(budget) => tokio::time::timeout(budget, node.leave())
+                    .await
+                    .unwrap_or_else(|_| Ok(crate::net::LeaveReport::default())),
+                None => node.leave().await,
+            }
+        };
+        let report = match asking.await {
+            Ok(report) => report,
+            Err(e) => {
+                tracing::warn!(error = %e, "asking the other devices to remove this one failed");
+                crate::net::LeaveReport::default()
+            }
+        };
+        let outcome = async {
+            node.stop().await?;
+            // Shred first: a failure leaves the persisted flag for the next start.
+            let blob_dir = self.data_dir.join(BLOB_DIR);
+            tokio::task::spawn_blocking(move || crate::blobs::shred_dir(&blob_dir))
+                .await
+                .map_err(|e| CoreError::Invalid(e.to_string()))??;
+            with_engine(&self.engine, |e| e.reset_to_unpaired()).await?;
+            let blobs = BlobStore::open(&self.data_dir.join(BLOB_DIR)).await?;
+            let fresh = self.spawn_fresh_node(blobs).await?;
+            *self.node.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(fresh));
+            Ok::<(), CoreError>(())
+        }
+        .await;
+        if let Err(e) = outcome {
+            tracing::error!(error = %e, "leaving did not finish; recovering the service");
+            if let Ok(blobs) = BlobStore::open(&self.data_dir.join(BLOB_DIR)).await
+                && let Ok(fresh) = self.spawn_fresh_node(blobs).await
+            {
+                *self.node.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(fresh));
+            }
+            return Err(e);
+        }
+        *self.spool.lock().await = None;
+        *self.spool_last.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = self.clipboard_wake.send(false);
+        // The wiped meta table holds no settings: back to the defaults (sync off, notify on).
+        *self.clipboard.lock().unwrap_or_else(|e| e.into_inner()) =
+            ClipboardStatus::idle(false, true, None);
+        *self
+            .clipboard_recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Recent::default();
+        self.changed.notify_one();
+        Ok(Response::Left {
+            notified: report.notified,
+            unreached: report.unreached,
+        })
     }
 
     /// A full item id, or the one feed item whose id ends with `reference`.
@@ -1073,15 +1319,16 @@ impl Service {
         // withdrawn, and this one is withdrawn as soon as this request ends.
         // Open the session first, so an older request ending now cannot withdraw this invite.
         let setup = self.invite_setup.lock().await;
+        let node = self.node()?;
         let (session, mut asks) = self.approver.open();
         let mut guard = SessionGuard {
             approver: &self.approver,
-            node: &self.node,
+            node: node.clone(),
             session,
             approved: false,
         };
-        self.node.revoke_invites();
-        let ticket = self.node.invite().await?;
+        node.revoke_invites();
+        let ticket = node.invite().await?;
         drop(setup);
         prompter.ticket(&ticket.encode()?).await?;
         let wait = Duration::from_secs(TICKET_TTL_SECS);
@@ -1149,7 +1396,8 @@ impl Service {
         let inviter_id = hex::encode(ticket.node_id);
         let (tx, mut asks) = mpsc::channel::<JoinAsk>(1);
         let confirm = forwarding_confirm(tx);
-        let joining = self.node.join(&ticket, &confirm);
+        let node = self.node()?;
+        let joining = node.join(&ticket, &confirm);
         tokio::pin!(joining);
         let result = loop {
             let (prompt, answer) = tokio::select! {
@@ -1184,6 +1432,48 @@ impl Service {
     }
 }
 
+/// Starts a mesh node for `engine`, serving pairing, sync and blobs with the approval prompts the
+/// service forwards.
+#[allow(clippy::too_many_arguments)]
+async fn spawn_node(
+    engine: SharedEngine,
+    blobs: BlobStore,
+    device_name: &str,
+    offline: bool,
+    bind: SocketAddr,
+    approver: Arc<Approver>,
+    imports: Arc<Notify>,
+    changed: Arc<Notify>,
+) -> Result<MeshNode> {
+    let approve_joiner: Confirm = Arc::new(move |prompt, report| {
+        let session = approver.current();
+        Box::pin(async move {
+            match session {
+                Some(tx) => ask_invite(&tx, prompt, report).await,
+                None => false,
+            }
+        })
+    });
+    // A device left through this one: pass the new secret on to the others soon (the engine
+    // already queued the old-epoch spool notice).
+    let removal_made: crate::net::RemovalMade = Arc::new(move |_record| changed.notify_one());
+    MeshNode::spawn(
+        engine,
+        blobs,
+        NetConfig {
+            device_name: device_name.to_owned(),
+            offline,
+            bind,
+            approve_joiner,
+            pair_retry_backoff: PAIR_RETRY_BACKOFF,
+            approval_timeout: APPROVAL_TIMEOUT,
+            imported: Some(imports),
+            removal_made: Some(removal_made),
+        },
+    )
+    .await
+}
+
 /// A lone http(s) URL becomes a link; anything else is text.
 fn new_item(text: &str) -> Result<NewItem> {
     let trimmed = text.trim();
@@ -1202,6 +1492,49 @@ fn new_item(text: &str) -> Result<NewItem> {
             text: text.to_owned(),
         }
     })
+}
+
+/// The device `reference` names: its full node id, the one device whose id ends with it (at
+/// least 4 characters), or its exact name (case-insensitive). Ambiguous names are refused.
+pub fn resolve_device_reference(reference: &str, devices: &[DeviceView]) -> Result<DeviceView> {
+    let needle = reference.trim();
+    if needle.is_empty() {
+        return Err(CoreError::Invalid("name a device or give its id".into()));
+    }
+    let lower = needle.to_ascii_lowercase();
+    if let Some(found) = devices
+        .iter()
+        .find(|d| d.node_id.eq_ignore_ascii_case(&lower))
+    {
+        return Ok(found.clone());
+    }
+    let suffix = lower.len() >= 4 && lower.bytes().all(|b| b.is_ascii_hexdigit());
+    if suffix {
+        let matches: Vec<&DeviceView> = devices
+            .iter()
+            .filter(|d| d.node_id.to_ascii_lowercase().ends_with(&lower))
+            .collect();
+        match matches.as_slice() {
+            [only] => return Ok((*only).clone()),
+            [] => {}
+            _ => {
+                return Err(CoreError::Invalid(format!(
+                    "{needle} matches several devices; use more characters"
+                )));
+            }
+        }
+    }
+    let matches: Vec<&DeviceView> = devices
+        .iter()
+        .filter(|d| d.name.eq_ignore_ascii_case(needle))
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok((*only).clone()),
+        [] => Err(CoreError::Invalid(format!("no device matches {needle}"))),
+        _ => Err(CoreError::Invalid(format!(
+            "{needle} names several devices; use the device id"
+        ))),
+    }
 }
 
 /// The one id ending with `reference` (at least 4 characters, to keep references deliberate).
@@ -1271,6 +1604,39 @@ mod tests {
     }
 
     #[test]
+    fn device_references_resolve_by_id_name_or_suffix() -> Result<()> {
+        let laptop = format!("{}cafe", "ab".repeat(30));
+        let tablet = format!("{}cafe", "cd".repeat(30));
+        let devices = vec![
+            DeviceView {
+                node_id: laptop.clone(),
+                name: "laptop".into(),
+                this_device: true,
+            },
+            DeviceView {
+                node_id: tablet.clone(),
+                name: "beef".into(),
+                this_device: false,
+            },
+        ];
+        assert!(resolve_device_reference("laptop", &devices)?.this_device);
+        // A name wins over an id suffix that happens to read the same.
+        assert_eq!(resolve_device_reference("beef", &devices)?.node_id, tablet);
+        assert_eq!(resolve_device_reference(&tablet, &devices)?.name, "beef");
+        assert_eq!(
+            resolve_device_reference(&tablet[tablet.len() - 6..], &devices)?.node_id,
+            tablet
+        );
+        assert!(resolve_device_reference("  ", &devices).is_err());
+        assert!(resolve_device_reference("printer", &devices).is_err());
+        assert!(
+            resolve_device_reference("cafe", &devices).is_err(),
+            "ambiguous suffix"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn references_resolve_by_unique_suffix() -> Result<()> {
         let ids = vec![
             "0190a1b2-0000-7000-8000-00000000aaaa".to_owned(),
@@ -1320,6 +1686,10 @@ mod tests {
             Request::Clipboard,
             Request::SetClipboard { enabled: true },
             Request::SetClipboardNotify { enabled: false },
+            Request::RemoveDevice {
+                device: "phone".into(),
+            },
+            Request::Leave,
         ];
         for r in requests {
             let json = serde_json::to_string(&r).map_err(|e| CoreError::Invalid(e.to_string()))?;
@@ -1339,6 +1709,27 @@ mod tests {
             }
         );
         assert!(serde_json::from_str::<Request>(r#"{"op":"drop_tables"}"#).is_err());
+        // Device removal and leaving carry no secrets and round-trip like the rest.
+        let follow_up = [
+            Response::Removed {
+                node_id: "ab".repeat(32),
+                name: "phone".into(),
+                epoch: 2,
+                reached: 1,
+                unreached: vec!["cd".repeat(32)],
+            },
+            Response::Left {
+                notified: vec!["ab".repeat(32)],
+                unreached: Vec::new(),
+            },
+        ];
+        for response in follow_up {
+            let json =
+                serde_json::to_string(&response).map_err(|e| CoreError::Invalid(e.to_string()))?;
+            let back: Response =
+                serde_json::from_str(&json).map_err(|e| CoreError::Invalid(e.to_string()))?;
+            assert_eq!(back, response);
+        }
         // A scratchpad save with or without the text it started from; older clients send none.
         let based = Request::SetPad {
             text: "new".into(),

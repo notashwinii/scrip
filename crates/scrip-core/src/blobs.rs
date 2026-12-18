@@ -419,6 +419,85 @@ impl BlobStore {
     }
 }
 
+/// Overwrites every regular file under `dir` with zeros, syncs it, and only then unlinks it and
+/// removes the directories (symlinks and other special entries are only unlinked, never
+/// followed). Blocking: call it off the async runtime. Used when a device leaves: unlinking
+/// alone leaves the bytes on disk, while this gives the platform a chance to drop them
+/// (copy-on-write filesystems and flash translation layers may still retain copies; best effort,
+/// never a guarantee).
+pub fn shred_dir(dir: &Path) -> Result<()> {
+    use std::io::Write;
+
+    fn walk(dir: &Path) -> std::io::Result<bool> {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_dir() {
+                walk(&path)?;
+                let _ = std::fs::remove_dir(&path);
+            } else if !meta.file_type().is_file() {
+                // A symlink, socket or other special entry: never followed or written, only
+                // unlinked, so the directory can still be removed.
+                let _ = std::fs::remove_file(&path);
+            } else {
+                if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+                    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+                    let zeros = [0u8; 64 * 1024];
+                    let mut written = 0u64;
+                    let mut file = file;
+                    while written < len {
+                        let n = usize::try_from((len - written).min(zeros.len() as u64))
+                            .unwrap_or(zeros.len());
+                        if file.write_all(&zeros[..n]).is_err() {
+                            break;
+                        }
+                        written += n as u64;
+                    }
+                    let _ = file.flush();
+                    let _ = file.sync_all();
+                    let _ = file.set_len(0);
+                }
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        Ok(true)
+    }
+
+    walk(dir).map_err(CoreError::from)?;
+    match std::fs::remove_dir(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod shred_tests {
+    use super::*;
+
+    #[test]
+    fn shredding_removes_files_symlinks_and_directories_without_following_links() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let outside = root.path().join("outside");
+        std::fs::write(&outside, b"keep me")?;
+        let dir = root.path().join("blobs");
+        std::fs::create_dir_all(dir.join("nested"))?;
+        std::fs::write(dir.join("nested").join("blob"), b"secret bytes")?;
+        std::os::unix::fs::symlink(&outside, dir.join("link"))?;
+        shred_dir(&dir)?;
+        assert!(!dir.exists());
+        assert_eq!(std::fs::read(&outside)?, b"keep me");
+        // A missing directory is fine.
+        shred_dir(&dir)?;
+        Ok(())
+    }
+}
+
 #[cfg(unix)]
 fn free_space(dir: &Path) -> Option<u64> {
     let stat = rustix::fs::statvfs(dir).ok()?;

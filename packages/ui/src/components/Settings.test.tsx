@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { ScripApi, Status } from "../api.js";
@@ -17,17 +17,27 @@ const copyLabel = "Copy the newest clip when I open Scrip";
 const addLabel = "Add what I copied when I open Scrip";
 
 function renderSettings(api: ScripApi) {
-  render(
+  return renderSettingsWith(api);
+}
+
+interface SettingsHandlers {
+  readonly onClose?: () => void;
+  readonly onChanged?: (message: string) => void;
+}
+
+function renderSettingsWith(api: ScripApi, handlers: SettingsHandlers = {}) {
+  const result = render(
     <SettingsDialog
       api={api}
       status={status}
       nowMs={Date.now()}
-      onClose={vi.fn()}
+      onClose={handlers.onClose ?? vi.fn()}
       onCopy={vi.fn()}
-      onChanged={vi.fn()}
+      onChanged={handlers.onChanged ?? vi.fn()}
       onShowWalkthrough={vi.fn()}
     />,
   );
+  return { ...result, onClose: handlers.onClose, onChanged: handlers.onChanged };
 }
 
 describe("SettingsDialog", () => {
@@ -201,5 +211,104 @@ describe("lastRoundAge", () => {
   it("says just now for the first minute and adds ago after that", () => {
     expect(lastRoundAge(5_000)).toBe("just now");
     expect(lastRoundAge(5 * 60_000)).toBe("5m ago");
+  });
+});
+
+describe("SettingsDialog device removal", () => {
+  it("offers Remove for the other devices and Leave for this one", async () => {
+    renderSettings(createMockApi({ seed: true }));
+    expect(await screen.findByRole("button", { name: "Remove pixel-8" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Remove arch-laptop" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Leave this mesh" })).toBeInTheDocument();
+  });
+
+  it("confirms what a removed device keeps and then removes it", async () => {
+    const user = userEvent.setup();
+    const onChanged = vi.fn();
+    const api = createMockApi({ seed: true });
+    renderSettingsWith(api, { onChanged });
+
+    await user.click(await screen.findByRole("button", { name: "Remove pixel-8" }));
+    const dialog = screen.getByRole("alertdialog", { name: "Remove device?" });
+    expect(
+      // Names are shared and editable, so the id ending the person can check is shown too.
+      within(dialog).getByText(
+        "pixel-8 (b2b2b2b2) will stop syncing. It keeps the clips it already has.",
+      ),
+    ).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Remove" }));
+
+    await waitFor(() => expect(api.calls).toContain("removeDevice"));
+    await waitFor(() => expect(screen.queryByText("pixel-8")).toBeNull());
+    expect(onChanged).toHaveBeenCalledWith(
+      "pixel-8 was removed. It keeps the clips it already has.",
+    );
+  });
+
+  it("removes nothing when the confirmation is cancelled", async () => {
+    const user = userEvent.setup();
+    const api = createMockApi({ seed: true });
+    renderSettings(api);
+    await user.click(await screen.findByRole("button", { name: "Remove pixel-8" }));
+    const dialog = screen.getByRole("alertdialog", { name: "Remove device?" });
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog", { name: "Remove device?" })).toBeNull();
+    expect(api.calls).not.toContain("removeDevice");
+    expect(screen.getByText("pixel-8")).toBeInTheDocument();
+  });
+
+  it("lets a native confirmation ask instead of the window", async () => {
+    const user = userEvent.setup();
+    const api = { ...createMockApi({ seed: true }), nativeConfirm: true };
+    renderSettings(api);
+    await user.click(await screen.findByRole("button", { name: "Remove pixel-8" }));
+    expect(screen.queryByRole("alertdialog", { name: "Remove device?" })).toBeNull();
+    await waitFor(() => expect(api.calls).toContain("removeDevice"));
+  });
+
+  it("warns that leaving deletes this device's data before leaving", async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const onChanged = vi.fn();
+    const api = createMockApi({ seed: true });
+    renderSettingsWith(api, { onClose, onChanged });
+
+    await user.click(await screen.findByRole("button", { name: "Leave this mesh" }));
+    const dialog = screen.getByRole("alertdialog", { name: "Leave this mesh?" });
+    expect(
+      within(dialog).getByText(
+        "This removes this device from the mesh and deletes every clip, file and key on it (overwriting the files where the filesystem allows). Your other devices keep the clips they already have. This cannot be undone.",
+      ),
+    ).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Leave this mesh" }));
+
+    await waitFor(() => expect(api.calls).toContain("leaveMesh"));
+    expect(onChanged).toHaveBeenCalledWith("Left the mesh. This device is now unpaired.");
+    expect(onClose).toHaveBeenCalled();
+  });
+});
+
+describe("SettingsDialog removal conflicts", () => {
+  it("explains a contested removal and can dismiss it", async () => {
+    const api = createMockApi();
+    render(
+      <SettingsDialog
+        api={api}
+        status={{ ...status, removalConflict: true }}
+        nowMs={Date.now()}
+        onClose={vi.fn()}
+        onCopy={vi.fn()}
+        onChanged={vi.fn()}
+        onShowWalkthrough={vi.fn()}
+      />,
+    );
+    expect(
+      await screen.findByText(
+        "A device being removed tried to remove another at the same time. It was ignored, or both were removed if they removed each other.",
+      ),
+    ).toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Dismiss" }));
+    await waitFor(() => expect(api.calls).toContain("dismissRemovalConflict"));
+    expect(screen.queryByText(/tried to remove another/)).not.toBeInTheDocument();
   });
 });

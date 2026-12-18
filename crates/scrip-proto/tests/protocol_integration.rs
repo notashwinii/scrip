@@ -5,8 +5,8 @@ use scrip_proto::frames::{PairFrame, decode_pair_frame, encode_frame, frame_len}
 use scrip_proto::spool_auth::{RequestScope, SpoolAuth, SpoolMethod, sign_request, verify_request};
 use scrip_proto::ticket::PairingTicket;
 use scrip_proto::{
-    MailboxId, MeshSecret, ProtoError, Result, SCRIP_PAIR_ALPN, SCRIP_PAIR_ALPN_V1,
-    SCRIP_SYNC_ALPN, pow,
+    AdmissionRecord, MailboxId, MeshSecret, OLDER_PAIR_ALPNS, OLDER_SYNC_ALPNS, ProtoError, Result,
+    SCRIP_PAIR_ALPN, SCRIP_PAIR_ALPN_V1, SCRIP_SYNC_ALPN, pow,
 };
 
 const NOW: u64 = 1_800_000_000;
@@ -25,10 +25,14 @@ fn scope(method: SpoolMethod, subject: [u8; 32]) -> RequestScope<'static> {
 fn protocol_alpns_are_versioned_and_distinct() {
     assert_ne!(SCRIP_SYNC_ALPN, SCRIP_PAIR_ALPN);
     assert!(SCRIP_SYNC_ALPN.starts_with(b"/scrip/"));
-    assert_eq!(SCRIP_PAIR_ALPN, b"/scrip/pair/2");
-    // The first pairing protocol is only ever dialled to recognise an outdated peer.
+    assert_eq!(SCRIP_SYNC_ALPN, b"/scrip/sync/4");
+    assert_eq!(SCRIP_PAIR_ALPN, b"/scrip/pair/5");
+    // The older protocols are only ever dialled to recognise an outdated peer.
     assert_eq!(SCRIP_PAIR_ALPN_V1, b"/scrip/pair/1");
-    assert_ne!(SCRIP_PAIR_ALPN, SCRIP_PAIR_ALPN_V1);
+    assert!(!OLDER_PAIR_ALPNS.contains(&SCRIP_PAIR_ALPN));
+    assert!(!OLDER_SYNC_ALPNS.contains(&SCRIP_SYNC_ALPN));
+    assert!(OLDER_PAIR_ALPNS.contains(&SCRIP_PAIR_ALPN_V1));
+    assert!(OLDER_SYNC_ALPNS.contains(&b"/scrip/sync/1".as_slice()));
 }
 
 /// Device A pairs device B, then drops an item to the spool while B is asleep; the spool
@@ -37,6 +41,7 @@ fn protocol_alpns_are_versioned_and_distinct() {
 fn pair_then_async_spool_handoff() -> Result<()> {
     // Pairing: A shows a QR ticket, B scans it and receives the mesh secret over the wire.
     let mesh_a = MeshSecret::generate()?;
+    let inviter = ed25519_dalek::SigningKey::from_bytes(&[0xA1; 32]);
     let ticket = PairingTicket {
         node_id: [0xA1; 32],
         token: [0x5E; 16],
@@ -63,17 +68,35 @@ fn pair_then_async_spool_handoff() -> Result<()> {
         PairFrame::Decision { approve: true }
     );
     let accept = encode_frame(&PairFrame::Accept {
-        mesh_secret: *mesh_a.as_bytes(),
+        secrets: vec![(0, *mesh_a.as_bytes())],
+        checkpoint: scrip_proto::frames::LedgerCheckpoint {
+            epoch: 0,
+            chain_hash: [0; 32],
+            secret_hash: scrip_proto::removal::secret_hash(mesh_a.as_bytes()),
+            members: vec![inviter.verifying_key().to_bytes()],
+            revoked: Vec::new(),
+        },
+        admissions: vec![AdmissionRecord::genesis(
+            &inviter,
+            scrip_proto::removal::secret_hash(mesh_a.as_bytes()),
+            0,
+        )?],
+        removals: Vec::new(),
         inviter_name: "laptop".into(),
     })?;
     let header: [u8; 4] = accept[..4]
         .try_into()
         .map_err(|_| ProtoError::MalformedEnvelope)?;
     assert_eq!(frame_len(header)?, accept.len() - 4);
-    let PairFrame::Accept { mesh_secret, .. } = decode_pair_frame(&accept[4..])? else {
+    let PairFrame::Accept { secrets, .. } = decode_pair_frame(&accept[4..])? else {
         return Err(ProtoError::Decode("expected accept".into()));
     };
-    let mesh_b = MeshSecret::from_bytes(mesh_secret);
+    let mesh_b = MeshSecret::from_bytes(
+        secrets
+            .first()
+            .ok_or_else(|| ProtoError::Decode("no secret".into()))?
+            .1,
+    );
     assert_eq!(mesh_a.mailbox_id(), mesh_b.mailbox_id());
 
     // A seals and signs a PUT for the shared mailbox, including first-contact PoW.

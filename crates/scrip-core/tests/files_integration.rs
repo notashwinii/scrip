@@ -40,6 +40,7 @@ async fn peer_with_gc(name: &str, gc_interval: Duration) -> Result<Peer> {
         pair_retry_backoff: Duration::from_millis(1),
         approval_timeout: APPROVAL_TIMEOUT,
         imported: None,
+        removal_made: None,
         bind: "127.0.0.1:0".parse().map_err(io)?,
     };
     let node = MeshNode::spawn(engine.clone(), blobs, config).await?;
@@ -229,7 +230,7 @@ async fn only_members_can_download_and_only_retained_files() -> Result<()> {
 
     // Once listed as a member, the same endpoint may download the retained file...
     let member_id = hex::encode(stranger.id().as_bytes());
-    with_engine(&a.engine, move |e| e.add_device(&member_id, "m", now_ms())).await?;
+    with_engine(&a.engine, move |e| e.admit(&member_id, "m", now_ms())).await?;
     try_download(&stranger, &a.node, GetRequest::blob(hash))
         .await
         .map_err(io)?;
@@ -578,7 +579,7 @@ async fn serving_stops_when_the_item_expires() -> Result<()> {
     a.node.reconcile_blobs().await?;
     let member = raw_endpoint().await?;
     let member_id = hex::encode(member.id().as_bytes());
-    with_engine(&a.engine, move |e| e.add_device(&member_id, "m", now_ms())).await?;
+    with_engine(&a.engine, move |e| e.admit(&member_id, "m", now_ms())).await?;
     try_download(&member, &a.node, GetRequest::blob(hash))
         .await
         .map_err(io)?;
@@ -671,7 +672,7 @@ async fn burns_stop_serving_immediately() -> Result<()> {
         .await?;
     let member = raw_endpoint().await?;
     let member_id = hex::encode(member.id().as_bytes());
-    with_engine(&a.engine, move |e| e.add_device(&member_id, "m", now_ms())).await?;
+    with_engine(&a.engine, move |e| e.admit(&member_id, "m", now_ms())).await?;
     for item in [&mine, &theirs] {
         let hash = parse_hash(&blob_of(item)?.hash)?;
         try_download(&member, &a.node, GetRequest::blob(hash))
@@ -707,7 +708,7 @@ async fn a_restarted_node_serves_from_the_start() -> Result<()> {
     with_engine(&engine, {
         let blob = blob.clone();
         move |e| {
-            e.add_device(&member_id, "m", now_ms())?;
+            e.admit(&member_id, "m", now_ms())?;
             e.add(
                 NewItem::File {
                     name: "kept.txt".into(),
@@ -729,6 +730,7 @@ async fn a_restarted_node_serves_from_the_start() -> Result<()> {
             pair_retry_backoff: Duration::from_millis(1),
             approval_timeout: APPROVAL_TIMEOUT,
             imported: None,
+            removal_made: None,
             bind: "127.0.0.1:0".parse().map_err(io)?,
         },
     )

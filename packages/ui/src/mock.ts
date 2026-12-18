@@ -77,7 +77,7 @@ export function createMockApi(options: MockOptions = {}): MockApi {
   let autoCopyNewest = false;
   let autoAddCopied = false;
   let paired = false;
-  const devices: Device[] = [{ nodeId: "a1".repeat(32), name: "arch-laptop", thisDevice: true }];
+  let devices: Device[] = [{ nodeId: "a1".repeat(32), name: "arch-laptop", thisDevice: true }];
   /** The running pairing session (as the app's native side tracks it). */
   let pairing: { session: string; resolve: (approve: boolean) => void } | null = null;
   let cancelPairing: { session: string; run: () => void } | null = null;
@@ -211,6 +211,23 @@ export function createMockApi(options: MockOptions = {}): MockApi {
     connect: () => call("connect", status),
     status: () => call("status", status),
     devices: () => call("devices", () => [...devices]),
+    removeDevice: (nodeId) =>
+      call("removeDevice", () => {
+        const found = devices.find((d) => d.nodeId === nodeId && !d.thisDevice);
+        if (found === undefined) {
+          throw new ApiError("failed", "that device is not in this mesh");
+        }
+        devices = devices.filter((d) => d !== found);
+      }),
+    dismissRemovalConflict: () => call("dismissRemovalConflict", () => undefined),
+    leaveMesh: () =>
+      call("leaveMesh", () => {
+        devices = devices.filter((d) => d.thisDevice);
+        items = [];
+        pad = "";
+        spoolUrl = undefined;
+        paired = false;
+      }),
     feed: (query) =>
       call("feed", () => {
         const q = query?.trim().toLowerCase() ?? "";
