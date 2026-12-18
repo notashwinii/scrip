@@ -108,6 +108,9 @@ To add a third device, run `scrip invite` on any device that is already paired.
 | `scrip spool` | Show the mesh's spool and how its last round went. |
 | `scrip spool set URL` / `scrip spool off` | Use a spool for offline delivery, or stop using one. The setting applies to every device in the mesh. |
 | `scrip devices` | List the devices in your mesh. |
+| `scrip devices remove REF\|NAME` | Remove another device: it stops syncing and the mesh secret rotates. It keeps the clips it already has. The question shows the device's id ending (names can be edited by any device). `--yes` skips the question. |
+| `scrip devices dismiss` | Clear the warning about a contested removal (see **Removing a device** under [How it works](#how-it-works)). |
+| `scrip leave` | Leave the mesh: another device removes this one, then every clip, file and key here is deleted and this device starts again unpaired. `--yes` skips the strong confirmation. |
 | `scrip status` | Show this device's name, id, pairing state and spool. |
 | `scrip start` | Show what is set up (daemon, devices, clipboard, spool) and the next command to run. |
 | `scrip invite` | Invite another device, as described above. |
@@ -116,7 +119,8 @@ To add a third device, run `scrip invite` on any device that is already paired.
 | `scrip guest list` / `pull [ROOM]` / `close ROOM` | Show your guest rooms, import what guests sent as clips, or close a room. |
 
 `REF` is the 8-character reference that `scrip list` shows at the start of each line. Any unique
-ending of a clip's id of 4 characters or more works too.
+ending of a clip's id of 4 characters or more works too. `scrip devices remove` accepts a full
+device id, a unique id ending, or the device's name.
 
 Add `--json` to any command for machine-readable output.
 
@@ -280,10 +284,17 @@ made it; devices apply drops only from devices listed in the mesh.
 
 Limits to keep in mind:
 
-- Anyone who holds the mesh secret (a stolen device, a leaked secret) can list, download and
-  decrypt every drop in the mailbox, delete drops, and fill the mailbox, until key rotation
-  lands. Signatures only stop such a holder from getting its own changes applied, if it is
-  not a listed device.
+- A current member who leaks the mesh secret (or a stolen device that has not been removed yet)
+  can list, download and decrypt every drop in the mesh's current mailbox, delete drops, and
+  fill it. Signatures only stop such a holder from getting its own changes applied if it is not
+  a member. Removing the device rotates the secret and the spool key epoch (see **Removing a
+  device** under [How it works](#how-it-works)), which closes this for everything new; drops
+  the old epoch already left in the old mailbox stay readable to it until they expire.
+- The notice a removal drops into the old mailbox is best effort: the removed device holds that
+  mailbox's credentials too and can delete it. The remover keeps the notice on disk and drops
+  it again every few hours until it expires (48 hours), across restarts, but a member that is
+  offline for longer, or whose copy was deleted, learns of the removal only at its next sync
+  with a remaining device.
 - The spool's operator can delete or withhold drops (but not read them). Scrip itself never
   deletes a drop: they expire after 48 hours, so a clip burned within 48 hours of being
   dropped stays on the spool, encrypted, until then.
@@ -323,6 +334,11 @@ load its window from the development server.
   for changes every two seconds while it is visible (skipping a turn while the last request is
   still running), and not at all while hidden. A `scripd` that does not answer within 15
   seconds (3 minutes for **Sync**) counts as gone.
+- **Devices.** Settings › Devices lists the mesh. Each other device has **Remove** (confirmed in
+  a system dialog: it stops syncing and keeps the clips it already has). **Leave this mesh** on
+  this device asks the other devices, one at a time, until one removes it, then deletes this
+  device's clips, files and keys (overwriting the files where the filesystem allows) and starts
+  it again unpaired. A contested removal shows a warning here until you dismiss it.
 - **The scratchpad** saves shortly after you stop typing, one save at a time. Each save names
   the text it started from, and `scripd` refuses it if another device changed the scratchpad
   in the meantime, so nobody's edit is silently undone. The window then keeps your text and
@@ -330,9 +346,9 @@ load its window from the development server.
   unreachable, or before the window reloaded, is kept and saved once it is back.
   (`scrip pad TEXT` on the command line still replaces the scratchpad outright.)
 - **Pairing.** Both devices show the same six-digit code at the same time, and each confirms it
-  in a system dialog rather than in the window. Changing the spool also asks in a system dialog
-  first. An invite works only while its dialog is open: closing the dialog or hiding the window
-  withdraws it.
+  in a system dialog rather than in the window. Changing the spool, removing a device and
+  leaving the mesh also ask in a system dialog first. An invite works only while its dialog is
+  open: closing the dialog or hiding the window withdraws it.
 - **Closing the window** hides it to the tray when a tray is available (click the tray icon to
   bring it back, or use its menu to quit); without a tray, closing quits.
 - **Links** open in your browser only if they are `http` or `https`. **Save** asks where to put
@@ -692,7 +708,66 @@ journalctl --user -u scripd -f    # follow its log
   protocol is versioned in its ALPN, so a device from an older build is told to update instead
   of being left waiting for a handshake it cannot complete.
 - **Membership.** Each device has its own key. Devices in a mesh share a mesh secret, and every
-  sync starts with both sides proving they hold it.
+  sync starts with both sides proving they hold it. Who is a member comes only from a signed
+  ledger that every device keeps on disk: the device that pairs a new one signs an *admission*
+  for it, bound to the current key epoch. The shared device list only holds names; adding,
+  editing or deleting an entry there never makes a device a member and never undoes a removal.
+  A database from a build before signed membership takes a one-time snapshot of the devices it
+  listed when it upgrades, and signs admissions for them; anything a device wrote into that list
+  before the upgrade is trusted once, never after.
+- **Removing a device.** Removing another device (or leaving) creates a **signed removal
+  record**: the remover's own iroh key signs the target, the next key epoch, the hashes of the
+  old and new mesh secrets, the hash of the record it follows, and the full list of devices
+  that remain. After a removal, the members are exactly that list (plus devices admitted
+  later), so a device that the removed device admitted in secret is not carried forward, and a
+  removed device can never be admitted again. A device only stores a secret for an epoch whose
+  record names that secret's hash, and it checks every signature, link and list, so a forged
+  epoch, a jump, or a record from a device that is not a member changes nothing. The new secret
+  is sent over the authenticated sync connection, only to current members; a removed device can
+  still connect long enough to hand over its own signed records, but gets no secret and no data.
+  The record is also dropped (without any secret) into the *old* spool mailbox as a notice (see
+  the spool limits above). A device that is offline catches up at its next sync with any
+  remaining device; a device offline across more than 64 removals cannot verify the chain and
+  must pair again.
+  - *Concurrent removals.* If two members remove different devices in the same epoch, one record
+    wins (the one from the lowest device id) and the other member signs its removal again on
+    top, so both devices end up removed. A member whose chain lost re-bases onto the winner,
+    even if it already moved on.
+  - *Counter-removals.* A device that is the target of a removal can never win that epoch by
+    removing someone else in it, and its key is never adopted. If two devices remove *each
+    other* in the same epoch, Scrip cannot tell which one is legitimate: every other device
+    removes both, adopts neither secret, and the remaining device with the lowest id rotates
+    everyone to a fresh secret. This is the trade-off of a mesh where every device is an equal
+    peer: a device being removed can take its remover out with it. Each of the two devices
+    ignores the record that removes itself, so in a mesh of only those two each keeps its own
+    secret and they simply stop syncing. Status and Settings show a warning when this happens,
+    until you dismiss it; re-pair the device you meant to keep.
+  - *History cannot be rewritten.* A removed device cannot sign a record for an epoch before its
+    own removal to change what happened, and its counter-removal counts only while the epoch it
+    was removed in is still the latest; once the mesh has moved on, it is ignored.
+  - *Members are trusted peers.* A current member's record for an earlier epoch can still win
+    it (that is how a device on a losing branch re-bases). A device removed only on the branch
+    that lost is a member again until its remover signs that removal again, which happens as
+    soon as the remover sees the winning branch.
+  - Removals are refused for this device itself (that is leaving). The sync and pairing
+    protocols are versioned in their ALPNs, so an older build is told to update. A removed
+    device keeps every clip, file and note it already had; they cannot be recalled. It can no
+    longer sync, get new clips, or open new spool drops (the new epoch has a different key and
+    mailbox), but encrypted drops already in the old mailbox stay readable to it for up to 48
+    hours.
+  - *Leaving* asks the other devices one at a time and stops at the first that removes this
+    device, so one leave makes one record. If the app is interrupted, the next start asks again
+    before wiping. If no other device can be reached, this device is wiped anyway and stays
+    listed elsewhere: remove it from another device.
+  - *No uploads on a stale key.* A device that knows about a removal (from the spool notice or
+    the shared document) but has not received the new secret yet only reads from the spool: it
+    does not seal anything new with the old secret, which the removed device still holds.
+  - *Limits.* A device that missed a removal still trusts the removed device until it syncs with
+    a remaining device or reads the notice. If the removed device reaches such a device first,
+    that device can follow the removed device's records for a while; it converges if a removal
+    of the removed device reaches it, and otherwise has to be paired again. A device admitted
+    while a concurrent removal was being made is admitted again on top of it by the device that
+    paired it.
 - **Sync.** Clip metadata is a CRDT, so edits made offline merge cleanly when devices meet
   again. Clip content travels only between members, over encrypted QUIC connections (iroh). If
   a direct connection is impossible, the traffic passes through a public relay, which sees only
@@ -739,6 +814,13 @@ journalctl --user -u scripd -f    # follow its log
 Scrip has **not** been independently audited. What each part can and cannot see:
 
 - **Your devices** hold the mesh secret and can read everything in the mesh.
+- **A removed device** keeps every clip and file it already had, and the old mesh secret. It
+  cannot sync with a remaining device (membership comes from the signed ledger, checked before
+  every connection) or open drops sealed for the new key epoch. A device that has not
+  heard of the removal yet still treats it as a member until it syncs or reads the old spool
+  mailbox, so a removal is not instantaneous across a mesh that never meets. Copies of old
+  spool drops (up to 48 hours old) and anything the device saved locally are outside Scrip's
+  reach: removal stops new sharing, it does not erase the past.
 - **An invite** reveals your device id to anyone who sees it. While the device is online, that
   person can resolve its current addresses through the public address lookup, unless `scripd`
   runs with `--offline`.
@@ -754,6 +836,9 @@ Report problems privately as described in [SECURITY.md](SECURITY.md).
 
 - **`cannot reach scripd … is it running?`** Start `scripd` first. If you started it with a
   custom `--socket`, pass the same `--socket` to `scrip`.
+- **`not reached (… not a mesh member)` when syncing one device** That device was removed from
+  the mesh, or this device was. Run `scrip leave` on the removed device to wipe it and start it
+  with a fresh identity; a removed device cannot pair back in under its old id.
 - **`this device is already paired`, or `this device has local items or notes`** A device can
   only join a mesh while it is empty. To start this device over, stop `scripd`, move its data
   directory aside, then start it again. Moving the directory aside deletes nothing.
