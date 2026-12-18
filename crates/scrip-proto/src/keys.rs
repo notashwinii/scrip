@@ -13,7 +13,7 @@ const MAILBOX_AUTH_CONTEXT: &str = "scrip-mailbox-auth-v1 2026-12-12";
 const MAILBOX_ID_CONTEXT: &str = "scrip-mailbox-id-v1 2026-12-12";
 const SYNC_AUTH_CONTEXT: &str = "scrip-sync-auth-v1 2026-12-13";
 const SPOOL_EPOCH_CONTEXT: &str = "scrip-spool-epoch-v1 2026-12-13";
-const SYNC_PROOF_DOMAIN: &[u8] = b"scrip-sync-proof-v1";
+const SYNC_PROOF_DOMAIN: &[u8] = b"scrip-sync-proof-v2";
 
 /// Fills a fixed-size array from the operating system CSPRNG.
 pub fn random_bytes<const N: usize>() -> Result<[u8; N]> {
@@ -190,8 +190,11 @@ pub enum SyncRole {
     Responder,
 }
 
-/// Session-bound proof of holding the mesh secret:
-/// `BLAKE3_keyed(sync_auth_key, domain || role || initiator_id || responder_id || nonce_i || nonce_r)`.
+/// Session-bound proof of holding the mesh secret of `epoch`:
+/// `BLAKE3_keyed(sync_auth_key, domain || role || initiator_id || responder_id || nonce_i ||
+/// nonce_r || epoch_be64 || secret_hash)`. Binding the epoch and the secret hash stops a proof
+/// from being replayed for another epoch (or another secret the sender might claim).
+#[allow(clippy::too_many_arguments)]
 pub fn sync_proof(
     key: &[u8; 32],
     role: SyncRole,
@@ -199,6 +202,8 @@ pub fn sync_proof(
     responder: &[u8; 32],
     nonce_i: &[u8; 32],
     nonce_r: &[u8; 32],
+    epoch: u64,
+    secret_hash: &[u8; 32],
 ) -> [u8; 32] {
     let mut h = blake3::Hasher::new_keyed(key);
     h.update(SYNC_PROOF_DOMAIN);
@@ -210,6 +215,8 @@ pub fn sync_proof(
     h.update(responder);
     h.update(nonce_i);
     h.update(nonce_r);
+    h.update(&epoch.to_be_bytes());
+    h.update(secret_hash);
     *h.finalize().as_bytes()
 }
 
@@ -258,59 +265,98 @@ mod tests {
     }
 
     #[test]
-    fn sync_proofs_bind_role_ids_nonces_and_mesh() {
+    fn sync_proofs_bind_role_ids_nonces_mesh_epoch_and_hash() {
         let key = MeshSecret::from_bytes([1; 32]).sync_auth_key();
-        let p = sync_proof(
+        let hash = crate::removal::secret_hash(&[9; 32]);
+        let proof = |key: &[u8; 32], role, initiator, responder, nonce_i, nonce_r, epoch, hash| {
+            sync_proof(
+                key, role, initiator, responder, nonce_i, nonce_r, epoch, hash,
+            )
+        };
+        let p = proof(
             &key,
             SyncRole::Responder,
             &[1; 32],
             &[2; 32],
             &[3; 32],
             &[4; 32],
+            0,
+            &hash,
         );
         assert!(verify_sync_proof(
             &p,
-            &sync_proof(
+            &proof(
                 &key,
                 SyncRole::Responder,
                 &[1; 32],
                 &[2; 32],
                 &[3; 32],
-                &[4; 32]
+                &[4; 32],
+                0,
+                &hash
             )
         ));
         for other in [
-            sync_proof(
+            proof(
                 &key,
                 SyncRole::Initiator,
                 &[1; 32],
                 &[2; 32],
                 &[3; 32],
                 &[4; 32],
+                0,
+                &hash,
             ),
-            sync_proof(
+            proof(
                 &key,
                 SyncRole::Responder,
                 &[9; 32],
                 &[2; 32],
                 &[3; 32],
                 &[4; 32],
+                0,
+                &hash,
             ),
-            sync_proof(
+            proof(
                 &key,
                 SyncRole::Responder,
                 &[1; 32],
                 &[2; 32],
                 &[3; 32],
                 &[5; 32],
+                0,
+                &hash,
             ),
-            sync_proof(
+            proof(
                 &MeshSecret::from_bytes([7; 32]).sync_auth_key(),
                 SyncRole::Responder,
                 &[1; 32],
                 &[2; 32],
                 &[3; 32],
                 &[4; 32],
+                0,
+                &hash,
+            ),
+            // The epoch and the secret hash are inside the MAC, so neither can be replayed.
+            proof(
+                &key,
+                SyncRole::Responder,
+                &[1; 32],
+                &[2; 32],
+                &[3; 32],
+                &[4; 32],
+                1,
+                &hash,
+            ),
+            proof(
+                &key,
+                SyncRole::Responder,
+                &[1; 32],
+                &[2; 32],
+                &[3; 32],
+                &[4; 32],
+                0,
+                &crate::removal::secret_hash(&[8; 32]),
             ),
         ] {
             assert!(!verify_sync_proof(&p, &other));

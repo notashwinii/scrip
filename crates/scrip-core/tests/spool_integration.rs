@@ -154,6 +154,7 @@ async fn start(dir: &Path, name: &str) -> Result<Peer> {
         pair_retry_backoff: Duration::from_millis(1),
         approval_timeout: APPROVAL_TIMEOUT,
         imported: None,
+        removal_made: None,
         bind: "127.0.0.1:0".parse().map_err(err)?,
     };
     let blobs = BlobStore::open_with(&dir.join("blobs"), Duration::from_millis(200)).await?;
@@ -380,6 +381,7 @@ async fn envelopes_signed_by_non_members_are_refused() -> Result<()> {
     let intruder_key = ed25519_dalek::SigningKey::from_bytes(&intruder.node_secret()?);
     let keys = Spool::keys(&a.engine).await?;
     let body = SpoolBody {
+        removals: Vec::new(),
         updates,
         ..SpoolBody::default()
     };
@@ -554,6 +556,7 @@ async fn content_arriving_before_its_metadata_is_not_lost() -> Result<()> {
     let signer = device_key(&a).await?;
     let spool = Spool::new(SpoolUrl::parse(&url)?)?;
     let content_only = SpoolBody {
+        removals: Vec::new(),
         content: vec![content_wire(&a, &item.id).await?],
         ..SpoolBody::default()
     };
@@ -570,6 +573,7 @@ async fn content_arriving_before_its_metadata_is_not_lost() -> Result<()> {
     // The metadata arrives: the waiting content applies with it.
     let updates = with_engine(&a.engine, |e| e.updates_since(&[])).await?;
     let metadata = SpoolBody {
+        removals: Vec::new(),
         updates,
         ..SpoolBody::default()
     };
@@ -590,7 +594,7 @@ async fn content_arriving_before_its_metadata_is_not_lost() -> Result<()> {
     Ok(())
 }
 
-/// A pending envelope whose sender leaves `devices` while it waits is refused, not applied.
+/// A pending envelope whose sender is removed while it waits is refused, not applied.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pending_envelope_is_refused_once_its_sender_leaves() -> Result<()> {
     let root = tempfile::tempdir()?;
@@ -607,6 +611,7 @@ async fn a_pending_envelope_is_refused_once_its_sender_leaves() -> Result<()> {
     let signer = device_key(&a).await?;
     let spool = Spool::new(SpoolUrl::parse(&url)?)?;
     let content_only = SpoolBody {
+        removals: Vec::new(),
         content: vec![content_wire(&a, &item.id).await?],
         ..SpoolBody::default()
     };
@@ -616,14 +621,27 @@ async fn a_pending_envelope_is_refused_once_its_sender_leaves() -> Result<()> {
     let first = spool.drain(&b.engine, b.node.blobs()).await?;
     assert_eq!((first.applied, first.pending), (0, 1), "{first:?}");
 
-    // A leaves the mesh while its envelope waits; then its metadata arrives through some
-    // other path (here: applied directly), which would otherwise complete the waiting body.
-    let gone = a.node.id().to_string();
-    with_engine(&b.engine, move |e| e.poison_device_for_test(&gone)).await?;
+    // A third member removes A while A's envelope waits. B learns the signed record (without
+    // the new secret yet, so it still drains the same mailbox); then A's metadata arrives
+    // through some other path (here: applied directly), which would otherwise complete the
+    // waiting body.
+    let mut c = scrip_core::Engine::in_memory("c")?;
+    let c_id = hex::encode(c.self_id()?);
+    let b_id = b.node.id().to_string();
+    let grant = with_engine(&b.engine, {
+        let c_id = c_id.clone();
+        move |e| {
+            e.admit(&c_id, "c", now_ms())?;
+            e.pairing_grant()
+        }
+    })
+    .await?;
+    c.join_mesh(&grant, &b_id, "b", now_ms())?;
+    let (_, removal) = c.remove_device(&a.node.id().to_string(), &c_id, now_ms())?;
+    with_engine(&b.engine, move |e| e.merge_ledger(&[], &[removal])).await?;
+    assert_eq!(with_engine(&b.engine, |e| Ok(e.mesh_epoch())).await?, 0);
     let updates = with_engine(&a.engine, |e| e.updates_since(&[])).await?;
     with_engine(&b.engine, move |e| e.apply_remote(&updates, now_ms())).await?;
-    let gone = a.node.id().to_string();
-    with_engine(&b.engine, move |e| e.poison_device_for_test(&gone)).await?;
 
     let second = spool.drain(&b.engine, b.node.blobs()).await?;
     assert_eq!(second.applied, 0, "{second:?}");
@@ -711,6 +729,7 @@ async fn a_bad_entry_does_not_block_later_envelopes() -> Result<()> {
         &device_key(&a).await?,
         &keys,
         &SpoolBody {
+            removals: Vec::new(),
             updates,
             content: vec![content_wire(&a, &item.id).await?],
             ..SpoolBody::default()
@@ -789,6 +808,7 @@ async fn pending_envelopes_do_not_starve_newer_ones() -> Result<()> {
     let stuck = MAX_DRAIN_ENVELOPES + 6;
     for _ in 0..stuck {
         let body = SpoolBody {
+            removals: Vec::new(),
             content: vec![ContentWire {
                 item_id: uuid::Uuid::now_v7().to_string(),
                 salt: "ab".repeat(32),
@@ -959,5 +979,91 @@ async fn a_dropped_connection_is_retried_once() -> Result<()> {
             assert!(e.to_string().contains(": "), "{e}");
         }
     }
+    Ok(())
+}
+
+/// A removal is announced to the *old* key epoch mailbox (a persisted notice: the signed record
+/// and the admissions it rests on, no secret), so a member that has not synced since the
+/// rotation still learns to reject the removed device. A forged record from a non-member is
+/// ignored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_reaches_a_stale_member_through_the_old_mailbox() -> Result<()> {
+    use scrip_proto::RemovalRecord;
+    use scrip_proto::removal::{KIND_REMOVE, RemovalDraft, secret_hash};
+    let root = tempfile::tempdir()?;
+    let url = spool_server(&root.path().join("spool")).await?;
+    let (a, b, _) = paired(root.path(), &url, None).await?;
+    let a_hex = hex::encode(a.node.id().as_bytes());
+    let c_key = ed25519_dalek::SigningKey::from_bytes(&[0xcc; 32]);
+    let c_bytes = c_key.verifying_key().to_bytes();
+    let c_hex = hex::encode(c_bytes);
+    with_engine(&a.engine, {
+        let c = c_hex.clone();
+        move |e| e.admit(&c, "tablet", now_ms())
+    })
+    .await?;
+    // B learns the admission (as a sync's ledger exchange would deliver it).
+    let (admissions, removals) = with_engine(&a.engine, |e| Ok(e.ledger_export())).await?;
+    with_engine(&b.engine, move |e| e.merge_ledger(&admissions, &removals)).await?;
+    let a_id = a_hex;
+    with_engine(&a.engine, {
+        let c = c_hex.clone();
+        move |e| e.remove_device(&c, &a_id, now_ms())
+    })
+    .await?;
+    let spool = Spool::new(SpoolUrl::parse(&url)?)?;
+    assert_eq!(spool.announce_due(&a.engine).await, 1);
+    // Delivered notices wait before they are dropped again.
+    assert_eq!(spool.announce_due(&a.engine).await, 0);
+
+    // B is still at epoch 0 and drains the old mailbox.
+    assert_eq!(with_engine(&b.engine, |e| Ok(e.mesh_epoch())).await?, 0);
+    assert!(
+        with_engine(&b.engine, {
+            let c = c_hex.clone();
+            move |e| Ok(e.is_device(&c))
+        })
+        .await?
+    );
+    spool.drain(&b.engine, b.node.blobs()).await?;
+    assert!(
+        with_engine(&b.engine, {
+            let c = c_hex.clone();
+            move |e| Ok(e.is_revoked(&c))
+        })
+        .await?
+    );
+
+    // A signed record from a device that is not a member changes nothing, even when a member
+    // delivers it through the spool.
+    let outsider = ed25519_dalek::SigningKey::from_bytes(&[0x33; 32]);
+    let forged = RemovalRecord::sign(
+        &outsider,
+        RemovalDraft {
+            kind: KIND_REMOVE,
+            target: c_bytes,
+            epoch: 2,
+            prev_hash: secret_hash(&[4; 32]),
+            new_hash: secret_hash(&[5; 32]),
+            prev_chain_hash: [0; 32],
+            surviving: vec![outsider.verifying_key().to_bytes()],
+            at_ms: now_ms(),
+        },
+    )?;
+    let body = SpoolBody {
+        removals: vec![forged],
+        ..SpoolBody::default()
+    };
+    let for_b = url.clone();
+    with_engine(&b.engine, move |e| e.set_spool_url(Some(&for_b))).await?;
+    let keys = Spool::keys(&b.engine).await?;
+    let sealed = envelope(&device_key(&a).await?, &keys, &body)?;
+    spool
+        .put_envelope_with_ttl(&keys, Bytes::from(sealed), 0)
+        .await?;
+    let before = with_engine(&b.engine, |e| Ok(e.revoked_ids())).await?;
+    spool.drain(&b.engine, b.node.blobs()).await?;
+    let after = with_engine(&b.engine, |e| Ok(e.revoked_ids())).await?;
+    assert_eq!(before, after, "a non-member's record changed membership");
     Ok(())
 }

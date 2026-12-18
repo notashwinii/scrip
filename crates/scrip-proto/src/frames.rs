@@ -1,8 +1,9 @@
-//! Length-prefixed `postcard` frames for the `/scrip/sync/1` and `/scrip/pair/2` ALPNs.
+//! Length-prefixed `postcard` frames for the `/scrip/sync/4` and `/scrip/pair/5` ALPNs.
 
 use serde::{Deserialize, Serialize};
 
-use crate::removal::MAX_MESH_DEVICES;
+use crate::admission::{AdmissionRecord, MAX_ADMISSION_RECORDS};
+use crate::removal::{MAX_MESH_DEVICES, MAX_REMOVAL_RECORDS, RemovalRecord};
 use crate::{ProtoError, Result};
 
 /// Largest single frame accepted off the wire. Bulk bytes travel over `iroh-blobs`, so sync
@@ -23,8 +24,8 @@ pub const MAX_SECRET_EPOCHS: usize = MAX_ROTATION_STEPS + 1;
 /// one mac per secret epoch, up to [`MAX_SECRET_EPOCHS`].
 pub const MAX_HANDSHAKE_FRAME: usize = 64 * 1024;
 /// Largest `Ledger` frame, and the largest pairing acceptance a joiner reads: room for
-/// [`crate::removal::MAX_REMOVAL_RECORDS`] removal records with full surviving sets (about 2.3 KB each) plus
-/// [`crate::admission::MAX_ADMISSION_RECORDS`] admissions (about 220 bytes each), so a 64-step chain of
+/// [`MAX_REMOVAL_RECORDS`] removal records with full surviving sets (about 2.3 KB each) plus
+/// [`MAX_ADMISSION_RECORDS`] admissions (about 220 bytes each), so a 64-step chain of
 /// member-set-committed records always fits, plus a checkpoint's removed devices.
 pub const MAX_ROTATE_FRAME: usize = 640 * 1024;
 /// Total CRDT update bytes accepted in one sync, across all `Updates` chunks.
@@ -33,6 +34,33 @@ pub const MAX_SYNC_UPDATES: usize = 64 * 1024 * 1024;
 pub const MAX_SYNC_CONTENT: usize = 64 * 1024 * 1024;
 /// Payload size each `Updates` / `Content` chunk is filled to before `more` is set.
 pub const SYNC_CHUNK: usize = 1024 * 1024;
+
+/// One device's proof of holding the mesh secret of a particular epoch. The MAC covers the
+/// epoch and the hash of that epoch's secret, so a proof cannot be replayed under another epoch
+/// or claimed for another secret.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretProof {
+    pub epoch: u64,
+    pub mac: [u8; 32],
+}
+
+/// The mesh secret of one epoch of the sender's adopted chain. A receiver stores it only if its
+/// own chain has a record at `epoch` whose `new_hash` is `BLAKE3(secret)`, so a step can never
+/// introduce a secret the signed chain does not name.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RotationStep {
+    pub epoch: u64,
+    pub secret: [u8; 32],
+}
+
+impl std::fmt::Debug for RotationStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RotationStep")
+            .field("epoch", &self.epoch)
+            .field("secret", &"<redacted>")
+            .finish()
+    }
+}
 
 /// Where a device's membership ledger starts: the key epoch, its chain hash and secret hash, and
 /// the members at that point. A joiner takes its inviter's checkpoint as given (the person
@@ -52,6 +80,14 @@ pub struct LedgerCheckpoint {
 
 /// Most removed devices a checkpoint carries.
 pub const MAX_REVOKED_DEVICES: usize = 1024;
+
+impl std::fmt::Debug for SecretProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretProof")
+            .field("epoch", &self.epoch)
+            .finish()
+    }
+}
 
 /// One item's content on the wire. `body` is the canonical JSON of the content and `salt`
 /// (hex) opens the item's CRDT commitment; the receiver re-validates both.
@@ -80,10 +116,46 @@ pub enum SyncFrame {
     /// Opens a sync (initiator to responder): a fresh random nonce the responder must bind its
     /// proof of mesh membership to.
     Challenge { nonce: [u8; 32] },
-    /// Proof of holding the mesh secret, bound to both endpoint ids and both nonces (see
-    /// `scrip_proto::keys::sync_proof`). `nonce` is the sender's own fresh nonce (the initiator
-    /// echoes its challenge nonce). Nothing else is sent until the peer's proof verifies.
-    Proof { nonce: [u8; 32], mac: [u8; 32] },
+    /// Proofs of holding the mesh secret, bound to both endpoint ids, both nonces, each epoch
+    /// and the hash of that epoch's secret (see `scrip_proto::keys::sync_proof`): one per epoch
+    /// the sender still accepts, so a device that has not heard of a removal yet can still
+    /// authenticate. `nonce` is the sender's own fresh nonce (the initiator echoes its challenge
+    /// nonce). There is no unauthenticated "current epoch" field: adoption follows only the
+    /// signed, hash-linked chain in `Ledger`.
+    Proof {
+        nonce: [u8; 32],
+        #[serde(
+            deserialize_with = "bounded_vec::deserialize::<_, SecretProof, MAX_SECRET_EPOCHS>"
+        )]
+        proofs: Vec<SecretProof>,
+    },
+    /// The signed records the sender's membership rests on, sent by both sides after the
+    /// proofs: admissions, and removal records (its adopted chain first). No secrets. A receiver
+    /// keeps only records whose signature verifies and whose signer it knows as a member.
+    Ledger {
+        #[serde(
+            deserialize_with = "bounded_vec::deserialize::<_, AdmissionRecord, MAX_ADMISSION_RECORDS>"
+        )]
+        admissions: Vec<AdmissionRecord>,
+        #[serde(
+            deserialize_with = "bounded_vec::deserialize::<_, RemovalRecord, MAX_REMOVAL_RECORDS>"
+        )]
+        removals: Vec<RemovalRecord>,
+    },
+    /// The secrets of the sender's adopted chain, oldest first: the contiguous prefix it holds,
+    /// sent only to a peer that is a current member. Empty when there is nothing to offer.
+    Rotate {
+        #[serde(
+            deserialize_with = "bounded_vec::deserialize::<_, RotationStep, MAX_ROTATION_STEPS>"
+        )]
+        steps: Vec<RotationStep>,
+    },
+    /// The initiator is leaving the mesh: the responder removes it and rotates, then answers
+    /// [`SyncFrame::Left`]. Nothing else follows on this stream.
+    Leave,
+    /// A responder's answer to [`SyncFrame::Leave`]: the epoch it rotated to after removing the
+    /// leaver.
+    Left { epoch: u64 },
     /// The sender's encoded Loro `VersionVector`.
     Hello { version_vector: Vec<u8> },
     /// A chunk of Loro update bytes the receiver is missing; `more` marks further chunks.
@@ -116,7 +188,24 @@ impl std::fmt::Debug for SyncFrame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Challenge { .. } => f.write_str("Challenge"),
-            Self::Proof { .. } => f.write_str("Proof"),
+            Self::Proof { proofs, .. } => f
+                .debug_struct("Proof")
+                .field("proofs", &proofs.len())
+                .finish(),
+            Self::Ledger {
+                admissions,
+                removals,
+            } => f
+                .debug_struct("Ledger")
+                .field("admissions", &admissions.len())
+                .field("removals", &removals.len())
+                .finish(),
+            Self::Rotate { steps } => f
+                .debug_struct("Rotate")
+                .field("steps", &steps.len())
+                .finish(),
+            Self::Leave => f.write_str("Leave"),
+            Self::Left { epoch } => f.debug_struct("Left").field("epoch", epoch).finish(),
             Self::Hello { version_vector } => f
                 .debug_struct("Hello")
                 .field("vv_len", &version_vector.len())
@@ -198,7 +287,7 @@ pub const MAX_DEVICE_NAME: usize = 64;
 /// I → J  Proceed                              (the invite was accepted at the door)
 ///        both devices now show the code and ask their person
 /// J → I  Decision{approve}
-/// I → J  Accept{mesh_secret, inviter_name}    (only if both approved)
+/// I → J  Accept{secrets, ledger, inviter_name} (only if both approved)
 ///   or   Reject{reason}
 /// ```
 ///
@@ -219,9 +308,24 @@ pub enum PairFrame {
     Decision {
         approve: bool,
     },
-    /// Inviter admits the joiner and hands over the mesh root secret.
+    /// Inviter admits the joiner: the mesh secret of every epoch it holds (newest first), its
+    /// ledger checkpoint, and the signed admissions (the joiner's own included) and removal
+    /// records it knows, so the joiner starts with the same trust state and can authenticate a
+    /// member that is still behind.
     Accept {
-        mesh_secret: [u8; 32],
+        #[serde(
+            deserialize_with = "bounded_vec::deserialize::<_, (u64, [u8; 32]), MAX_SECRET_EPOCHS>"
+        )]
+        secrets: Vec<(u64, [u8; 32])>,
+        checkpoint: LedgerCheckpoint,
+        #[serde(
+            deserialize_with = "bounded_vec::deserialize::<_, AdmissionRecord, MAX_ADMISSION_RECORDS>"
+        )]
+        admissions: Vec<AdmissionRecord>,
+        #[serde(
+            deserialize_with = "bounded_vec::deserialize::<_, RemovalRecord, MAX_REMOVAL_RECORDS>"
+        )]
+        removals: Vec<RemovalRecord>,
         inviter_name: String,
     },
     Reject {
@@ -245,14 +349,29 @@ impl PartialEq for PairFrame {
             ) => bool::from(a.ct_eq(b)) && n == m,
             (
                 Self::Accept {
-                    mesh_secret: a,
+                    secrets: a,
+                    checkpoint: ac,
+                    admissions: aa,
+                    removals: ar,
                     inviter_name: n,
                 },
                 Self::Accept {
-                    mesh_secret: b,
+                    secrets: b,
+                    checkpoint: bc,
+                    admissions: ba,
+                    removals: br,
                     inviter_name: m,
                 },
-            ) => bool::from(a.ct_eq(b)) && n == m,
+            ) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b)
+                        .all(|((ae, asec), (be, bsec))| ae == be && bool::from(asec.ct_eq(bsec)))
+                    && ac == bc
+                    && aa == ba
+                    && ar == br
+                    && n == m
+            }
             (Self::Proceed, Self::Proceed) => true,
             (Self::Decision { approve: a }, Self::Decision { approve: b }) => a == b,
             (Self::Reject { reason: a }, Self::Reject { reason: b }) => a == b,
@@ -267,6 +386,45 @@ impl PairFrame {
     /// Rejects names and reasons longer than [`MAX_DEVICE_NAME`] bytes or containing control
     /// characters (which could inject terminal escapes wherever a name is printed).
     pub fn validate(&self) -> Result<()> {
+        if let Self::Accept {
+            secrets,
+            checkpoint,
+            admissions,
+            removals,
+            ..
+        } = self
+        {
+            if secrets.is_empty() {
+                return Err(ProtoError::Decode(
+                    "a pairing acceptance needs a mesh secret".into(),
+                ));
+            }
+            let mut previous: Option<u64> = None;
+            for (epoch, secret) in secrets {
+                if secret.iter().all(|b| *b == 0) {
+                    return Err(ProtoError::Decode("zero mesh secret".into()));
+                }
+                if previous.is_some_and(|p| *epoch >= p) {
+                    return Err(ProtoError::Decode(
+                        "pairing secrets must be newest first".into(),
+                    ));
+                }
+                previous = Some(*epoch);
+            }
+            if removals.iter().any(|record| !record.verify())
+                || admissions.iter().any(|record| !record.verify())
+            {
+                return Err(ProtoError::Decode(
+                    "a pairing acceptance carries an invalid signed record".into(),
+                ));
+            }
+            if checkpoint.members.is_empty() || !checkpoint.members.windows(2).all(|w| w[0] < w[1])
+            {
+                return Err(ProtoError::Decode(
+                    "a pairing checkpoint must list its members, sorted".into(),
+                ));
+            }
+        }
         let name = match self {
             Self::Request { device_name, .. } => device_name,
             Self::Accept { inviter_name, .. } => inviter_name,
@@ -303,9 +461,19 @@ impl std::fmt::Debug for PairFrame {
                 .field("token", &"<redacted>")
                 .field("device_name", device_name)
                 .finish(),
-            Self::Accept { inviter_name, .. } => f
+            Self::Accept {
+                secrets,
+                checkpoint,
+                admissions,
+                removals,
+                inviter_name,
+            } => f
                 .debug_struct("Accept")
-                .field("mesh_secret", &"<redacted>")
+                .field("secrets", &"<redacted>")
+                .field("epochs", &secrets.len())
+                .field("checkpoint_epoch", &checkpoint.epoch)
+                .field("admissions", &admissions.len())
+                .field("removals", &removals.len())
                 .field("inviter_name", inviter_name)
                 .finish(),
             Self::Proceed => f.write_str("Proceed"),
@@ -369,6 +537,51 @@ pub(crate) fn decode_exact<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T>
 mod tests {
     use super::*;
 
+    fn key(byte: u8) -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[byte; 32])
+    }
+
+    /// A signed removal record for frame round-trips.
+    fn test_removal() -> Result<RemovalRecord> {
+        RemovalRecord::sign(
+            &key(1),
+            crate::removal::RemovalDraft {
+                kind: crate::removal::KIND_REMOVE,
+                target: [2; 32],
+                epoch: 1,
+                prev_hash: [3; 32],
+                new_hash: [4; 32],
+                prev_chain_hash: [0; 32],
+                surviving: vec![key(1).verifying_key().to_bytes()],
+                at_ms: 0,
+            },
+        )
+    }
+
+    fn test_admission() -> Result<AdmissionRecord> {
+        AdmissionRecord::sign(&key(1), [2; 32], 0, [3; 32], [0; 32], 0)
+    }
+
+    fn checkpoint() -> LedgerCheckpoint {
+        LedgerCheckpoint {
+            epoch: 0,
+            chain_hash: [0; 32],
+            secret_hash: [3; 32],
+            members: vec![key(1).verifying_key().to_bytes()],
+            revoked: Vec::new(),
+        }
+    }
+
+    fn accept(secrets: Vec<(u64, [u8; 32])>) -> Result<PairFrame> {
+        Ok(PairFrame::Accept {
+            secrets,
+            checkpoint: checkpoint(),
+            admissions: vec![test_admission()?],
+            removals: vec![test_removal()?],
+            inviter_name: "laptop".into(),
+        })
+    }
+
     fn round_trip<T>(msg: &T) -> Result<T>
     where
         T: Serialize + for<'a> Deserialize<'a>,
@@ -388,8 +601,29 @@ mod tests {
             SyncFrame::Challenge { nonce: [3; 32] },
             SyncFrame::Proof {
                 nonce: [4; 32],
-                mac: [5; 32],
+                proofs: vec![
+                    SecretProof {
+                        epoch: 2,
+                        mac: [5; 32],
+                    },
+                    SecretProof {
+                        epoch: 1,
+                        mac: [7; 32],
+                    },
+                ],
             },
+            SyncFrame::Ledger {
+                admissions: vec![test_admission()?],
+                removals: vec![test_removal()?],
+            },
+            SyncFrame::Rotate {
+                steps: vec![RotationStep {
+                    epoch: 1,
+                    secret: [8; 32],
+                }],
+            },
+            SyncFrame::Leave,
+            SyncFrame::Left { epoch: 2 },
             SyncFrame::Hello {
                 version_vector: vec![1, 2, 3],
             },
@@ -466,6 +700,43 @@ mod tests {
     }
 
     #[test]
+    fn pairing_acceptance_carries_secret_history_newest_first() -> Result<()> {
+        let good = accept(vec![(2, [2; 32]), (1, [1; 32]), (0, [3; 32])])?;
+        let wire = encode_frame(&good)?;
+        assert_eq!(decode_pair_frame(&wire[4..])?, good);
+        let mut forged = test_admission()?;
+        forged.epoch = 9;
+        let mut unsorted = checkpoint();
+        unsorted.members = vec![[2; 32], [1; 32]];
+        for bad in [
+            // Newest first is the one order every producer uses.
+            accept(vec![(0, [1; 32]), (1, [2; 32])])?,
+            // A pairing with no secret cannot make a member.
+            accept(Vec::new())?,
+            accept(vec![(0, [0; 32])])?,
+            // Every signed record must verify, and the checkpoint must be well formed.
+            PairFrame::Accept {
+                secrets: vec![(0, [1; 32])],
+                checkpoint: checkpoint(),
+                admissions: vec![forged],
+                removals: Vec::new(),
+                inviter_name: "laptop".into(),
+            },
+            PairFrame::Accept {
+                secrets: vec![(0, [1; 32])],
+                checkpoint: unsorted,
+                admissions: Vec::new(),
+                removals: Vec::new(),
+                inviter_name: "laptop".into(),
+            },
+        ] {
+            let wire = encode_frame(&bad)?;
+            assert!(decode_pair_frame(&wire[4..]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn the_two_step_approval_frames_round_trip() -> Result<()> {
         for frame in [
             PairFrame::Proceed,
@@ -506,6 +777,20 @@ mod tests {
             item_ids: vec![String::new(); MAX_WANT_IDS],
         })?;
         assert!(decode_frame::<SyncFrame>(&ok[4..]).is_ok());
+
+        // A membership proof carries at most one mac per still-accepted secret.
+        let too_many = vec![
+            SecretProof {
+                epoch: 0,
+                mac: [0; 32]
+            };
+            MAX_SECRET_EPOCHS + 1
+        ];
+        let wire = encode_frame(&SyncFrame::Proof {
+            nonce: [0; 32],
+            proofs: too_many,
+        })?;
+        assert!(decode_frame::<SyncFrame>(&wire[4..]).is_err());
         Ok(())
     }
 
@@ -541,11 +826,30 @@ mod tests {
     }
 
     #[test]
-    fn debug_redacts_pairing_secrets() {
-        let accept = PairFrame::Accept {
-            mesh_secret: [0xAB; 32],
-            inviter_name: "laptop".into(),
+    fn debug_redacts_rotated_secrets_and_proofs() {
+        let rotate = SyncFrame::Rotate {
+            steps: vec![RotationStep {
+                epoch: 1,
+                secret: [0x5A; 32],
+            }],
         };
+        let text = format!("{rotate:?}");
+        assert!(text.contains("steps"), "{text}");
+        assert!(!text.contains("90"), "{text}");
+        let proof = SyncFrame::Proof {
+            nonce: [1; 32],
+            proofs: vec![SecretProof {
+                epoch: 3,
+                mac: [0xAB; 32],
+            }],
+        };
+        let text = format!("{proof:?}");
+        assert!(!text.contains("171"), "{text}");
+    }
+
+    #[test]
+    fn debug_redacts_pairing_secrets() {
+        let accept = accept(vec![(3, [0xAB; 32])]).unwrap_or_else(|_| unreachable!());
         let request = PairFrame::Request {
             token: [0xCD; 16],
             device_name: "phone".into(),

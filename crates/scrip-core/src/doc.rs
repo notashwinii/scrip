@@ -24,6 +24,16 @@ const SCRATCHPAD: &str = "scratchpad";
 const ITEMS: &str = "items";
 const BURNED: &str = "burned";
 const DEVICES: &str = "devices";
+/// Signed removal records (hex-encoded [`scrip_proto::RemovalRecord`]), append-only. Anyone may
+/// add one, but the engine accepts only records whose signature, signer and chain verify, so the
+/// list is a delivery channel, never a source of trust.
+const REMOVALS: &str = "removals";
+/// Signed admission records (hex-encoded [`scrip_proto::AdmissionRecord`]), append-only, with
+/// the same rules as [`REMOVALS`].
+const ADMISSIONS: &str = "admissions";
+/// Most ledger entries read from one list: the engine verifies each distinct entry once, and a
+/// list flooded past this point still loses nothing the ledger exchange does not also carry.
+pub const MAX_LEDGER_ENTRIES: usize = 4096;
 /// Error text of an import that needs operations this device has not seen yet (callers that
 /// can retry later, like the spool client, recognise it).
 pub(crate) const MISSING_HISTORY: &str = "update depends on history this device lacks";
@@ -352,6 +362,14 @@ impl ScripDoc {
         Ok(())
     }
 
+    /// Emulates a hostile member deleting a device entry. Test-only.
+    #[doc(hidden)]
+    pub fn delete_device_for_test(&self, node_id: &str) -> Result<()> {
+        self.doc.get_map(DEVICES).delete(node_id).map_err(crdt)?;
+        self.doc.commit();
+        Ok(())
+    }
+
     /// Emulates a hostile peer burning an item while corrupting its other fields. Test-only.
     #[doc(hidden)]
     pub fn burn_and_corrupt_for_test(&self, id: &str) -> Result<()> {
@@ -435,6 +453,69 @@ impl ScripDoc {
         ids
     }
 
+    /// Appends a signed removal record (hex) to the replicated list. The engine verifies it
+    /// before using it; a peer that appends garbage only diverges that entry, which is ignored.
+    pub fn add_removal(&self, encoded_hex: &str) -> Result<()> {
+        self.add_ledger_entry(
+            REMOVALS,
+            encoded_hex,
+            scrip_proto::removal::MAX_REMOVAL_RECORD_LEN,
+        )
+    }
+
+    /// Appends a signed admission record (hex), with the same rules as [`ScripDoc::add_removal`].
+    pub fn add_admission(&self, encoded_hex: &str) -> Result<()> {
+        self.add_ledger_entry(
+            ADMISSIONS,
+            encoded_hex,
+            scrip_proto::admission::MAX_ADMISSION_RECORD_LEN,
+        )
+    }
+
+    fn add_ledger_entry(&self, list: &str, encoded_hex: &str, max_len: usize) -> Result<()> {
+        if encoded_hex.is_empty()
+            || encoded_hex.len() > 2 * max_len
+            || !encoded_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(CoreError::Invalid("malformed ledger record".into()));
+        }
+        self.doc
+            .get_list(list)
+            .push(encoded_hex.to_ascii_lowercase().as_str())
+            .map_err(crdt)?;
+        self.doc.commit();
+        Ok(())
+    }
+
+    /// The removal list's entries as stored (lowercase hex of at most the record bound, sorted
+    /// and deduplicated, at most [`MAX_LEDGER_ENTRIES`]). Nothing is verified here: the engine
+    /// checks each distinct entry once and keeps only valid ones.
+    pub fn removal_entries(&self) -> Vec<String> {
+        self.ledger_entries(REMOVALS, scrip_proto::removal::MAX_REMOVAL_RECORD_LEN)
+    }
+
+    /// The admission list's entries as stored (see [`ScripDoc::removal_entries`]).
+    pub fn admission_entries(&self) -> Vec<String> {
+        self.ledger_entries(ADMISSIONS, scrip_proto::admission::MAX_ADMISSION_RECORD_LEN)
+    }
+
+    fn ledger_entries(&self, list: &str, max_len: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        self.doc.get_list(list).for_each(|value| {
+            if out.len() < MAX_LEDGER_ENTRIES
+                && let ValueOrContainer::Value(LoroValue::String(text)) = value
+                && !text.is_empty()
+                && text.len() <= 2 * max_len
+                && text.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                out.push(text.to_ascii_lowercase());
+            }
+        });
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// A canonical digest of the document's visible state (scratchpad, items, burns, devices,
     /// settings), independent of internal ordering. Two devices that have exchanged every
     /// operation must agree on it; a mismatch means some operation was forged (op ids are not
@@ -493,6 +574,14 @@ impl ScripDoc {
             h.update(b"device");
             h.update(device.node_id.as_bytes());
             h.update(device.name.as_bytes());
+        }
+        for entry in self.removal_entries() {
+            h.update(b"removal");
+            h.update(entry.as_bytes());
+        }
+        for entry in self.admission_entries() {
+            h.update(b"admission");
+            h.update(entry.as_bytes());
         }
         // Absent settings add nothing, so digests of meshes that never set one are unchanged.
         if let Some(value) = value(&self.doc.get_map(SETTINGS), SPOOL_URL) {
@@ -838,6 +927,28 @@ mod tests {
         assert!(honest.is_device(&id));
         assert_eq!(honest.devices().len(), 1);
         assert_eq!(honest.devices()[0].node_id, id);
+        Ok(())
+    }
+
+    #[test]
+    fn ledger_entries_are_bounded_deduplicated_and_unverified() -> Result<()> {
+        let doc = ScripDoc::new();
+        let entry = "ab".repeat(10);
+        doc.add_removal(&entry)?;
+        doc.add_removal(&entry.to_ascii_uppercase())?;
+        doc.add_admission(&"cd".repeat(4))?;
+        // The document only stores; the engine decides what a record is worth.
+        assert_eq!(doc.removal_entries(), vec![entry]);
+        assert_eq!(doc.admission_entries(), vec!["cd".repeat(4)]);
+        assert!(doc.add_removal("zz").is_err());
+        assert!(doc.add_removal("").is_err());
+        assert!(
+            doc.add_admission(&"ab".repeat(scrip_proto::admission::MAX_ADMISSION_RECORD_LEN + 1))
+                .is_err()
+        );
+        let before = doc.state_digest();
+        doc.add_admission(&"ef".repeat(4))?;
+        assert_ne!(doc.state_digest(), before);
         Ok(())
     }
 

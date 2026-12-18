@@ -20,10 +20,12 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
+use crate::admission::{AdmissionRecord, MAX_ADMISSION_RECORDS};
 use crate::envelope::MAX_ENVELOPE_PAYLOAD;
 use crate::frames::ContentWire;
 use crate::frames::bounded_vec;
 use crate::keys::MailboxId;
+use crate::removal::{MAX_REMOVAL_RECORDS, RemovalRecord};
 use crate::{ProtoError, Result};
 
 pub const PAYLOAD_VERSION: u8 = 1;
@@ -166,6 +168,18 @@ pub struct SpoolBody {
     /// Bytes of small files whose content records travel here or earlier.
     #[serde(deserialize_with = "bounded_vec::deserialize::<_, BlobWire, MAX_BODY_BLOBS>")]
     pub blobs: Vec<BlobWire>,
+    /// Signed removal records, used (without any secret) to tell a member still on the old key
+    /// epoch that a device was removed while it was offline.
+    #[serde(
+        deserialize_with = "bounded_vec::deserialize::<_, RemovalRecord, MAX_REMOVAL_RECORDS>"
+    )]
+    pub removals: Vec<RemovalRecord>,
+    /// Signed admissions that the removal records' surviving sets rest on, so the reader can
+    /// check them without a peer online.
+    #[serde(
+        deserialize_with = "bounded_vec::deserialize::<_, AdmissionRecord, MAX_ADMISSION_RECORDS>"
+    )]
+    pub admissions: Vec<AdmissionRecord>,
 }
 
 impl std::fmt::Debug for SpoolBody {
@@ -177,6 +191,8 @@ impl std::fmt::Debug for SpoolBody {
             .field("burned", &self.burned.len())
             .field("content", &self.content.len())
             .field("blobs", &self.blobs.len())
+            .field("removals", &self.removals.len())
+            .field("admissions", &self.admissions.len())
             .finish()
     }
 }
@@ -187,6 +203,8 @@ impl SpoolBody {
             && self.burned.is_empty()
             && self.content.is_empty()
             && self.blobs.is_empty()
+            && self.removals.is_empty()
+            && self.admissions.is_empty()
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -299,6 +317,8 @@ mod tests {
                 item_id: "b".into(),
                 bytes: b"secret bytes".to_vec(),
             }],
+            removals: Vec::new(),
+            admissions: Vec::new(),
         };
         assert_eq!(SpoolBody::decode(&body.encode()?)?, body);
         assert!(!format!("{body:?}").contains("secret"));

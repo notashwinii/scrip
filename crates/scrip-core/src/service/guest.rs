@@ -373,7 +373,7 @@ impl Service {
                     Ok::<_, std::io::Error>(Bytes::from(bytes))
                 });
                 return self
-                    .node
+                    .node()?
                     .add_file_as(&name, author, Some(id), data)
                     .await
                     .map(Some);

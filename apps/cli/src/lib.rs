@@ -788,6 +788,7 @@ mod tests {
             devices: 1,
             items: 0,
             spool: spool.map(str::to_owned),
+            removal_conflict: false,
             spool_last: None,
         }
     }

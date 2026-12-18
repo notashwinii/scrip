@@ -75,8 +75,20 @@ enum Command {
     Unpin { id: String },
     /// Show the shared scratchpad, or replace it with the arguments ("-" reads stdin).
     Pad { text: Vec<String> },
-    /// List the devices in this mesh.
-    Devices,
+    /// List the devices in this mesh; `remove` removes another device and rotates the mesh
+    /// secret (the other device keeps the clips it already has); `dismiss` clears the warning
+    /// about a contested removal.
+    Devices {
+        #[command(subcommand)]
+        action: Option<DevicesAction>,
+    },
+    /// Leave this mesh: the other devices remove this one, and every clip, file and key here is
+    /// deleted. This device starts again unpaired.
+    Leave {
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Sync with the other devices now (and with the mesh's spool, if it has one).
     Sync,
     /// Show the mesh's Blind Spool, or set it for every device: `set <URL>` or `off`.
@@ -106,6 +118,21 @@ enum Command {
         #[command(subcommand)]
         action: Option<ClipboardAction>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum DevicesAction {
+    /// Remove another device: it stops syncing, and its old key no longer opens new spool
+    /// drops. It keeps the clips it already has.
+    Remove {
+        /// Device name, full id, or a unique id suffix (`scrip devices` shows both).
+        device: String,
+        /// Do not ask for confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Dismiss the warning about a contested removal (a later one shows again).
+    Dismiss,
 }
 
 #[derive(Subcommand, Debug)]
@@ -271,7 +298,14 @@ fn run(cli: Cli) -> Result<()> {
                 text.join(" ")
             },
         },
-        Command::Devices => Request::Devices,
+        Command::Devices { action: None } => Request::Devices,
+        Command::Devices {
+            action: Some(DevicesAction::Remove { device, yes }),
+        } => return remove_device(&socket, device, *yes, cli.json),
+        Command::Devices {
+            action: Some(DevicesAction::Dismiss),
+        } => Request::DismissRemovalConflict,
+        Command::Leave { yes } => return leave(&socket, *yes, cli.json),
         Command::Sync => Request::Sync,
         Command::Status | Command::Spool { action: None } => Request::Status,
         Command::Spool {
@@ -460,6 +494,116 @@ fn guest_create(
     Ok(())
 }
 
+/// Removes another device: resolves the reference, asks for confirmation, and calls the daemon.
+fn remove_device(socket: &Path, reference: &str, yes: bool, json: bool) -> Result<()> {
+    let devices = match ipc::call(socket, &Request::Devices, &mut NoTerminal)? {
+        Response::Devices { devices } => devices,
+        _ => return Err(CoreError::Invalid("unexpected reply from scripd".into())),
+    };
+    let found = scrip_core::service::resolve_device_reference(reference, &devices)?;
+    if found.this_device {
+        return Err(CoreError::Invalid(
+            "use `scrip leave` to remove this device from the mesh".into(),
+        ));
+    }
+    let name = terminal_safe(&found.name, false);
+    let who = if name.is_empty() {
+        short_id(&found.node_id).to_owned()
+    } else {
+        format!("{name} ({})", short_id(&found.node_id))
+    };
+    if !yes
+        && !confirm(&format!(
+            "{who} will stop syncing. It keeps the clips it already has.\nRemove it? [y/N] "
+        ))?
+    {
+        return Err(CoreError::Invalid("not removed".into()));
+    }
+    let response = ipc::call(
+        socket,
+        &Request::RemoveDevice {
+            device: found.node_id,
+        },
+        &mut NoTerminal,
+    )?;
+    if json {
+        return print_json(&response);
+    }
+    let Response::Removed {
+        name,
+        epoch,
+        reached,
+        unreached,
+        ..
+    } = response
+    else {
+        return Err(CoreError::Invalid("unexpected reply from scripd".into()));
+    };
+    let name = terminal_safe(&name, false);
+    println!("removed {name}; the mesh secret was rotated (epoch {epoch}).");
+    if reached > 0 {
+        println!("{reached} other device(s) received the new secret now.");
+    }
+    for id in unreached {
+        eprintln!(
+            "{} is offline; it gets the new secret at its next sync with any remaining device.",
+            short_id(&id)
+        );
+    }
+    Ok(())
+}
+
+/// Leaves the mesh: asks for a strong confirmation, then lets the daemon notify the others and
+/// wipe this device.
+fn leave(socket: &Path, yes: bool, json: bool) -> Result<()> {
+    if !yes
+        && !confirm(
+            "This removes this device from the mesh and deletes every clip, file and key on it.\
+             \nThe other devices keep the clips they already have. This cannot be undone.\n\
+             Leave this mesh? [y/N] ",
+        )?
+    {
+        return Err(CoreError::Invalid("not left".into()));
+    }
+    let response = ipc::call(socket, &Request::Leave, &mut NoTerminal)?;
+    if json {
+        return print_json(&response);
+    }
+    let Response::Left {
+        notified,
+        unreached,
+    } = response
+    else {
+        return Err(CoreError::Invalid("unexpected reply from scripd".into()));
+    };
+    println!("left the mesh; this device is fresh and unpaired.");
+    match notified.first() {
+        Some(id) => println!(
+            "{} removed it; the other devices learn from it at their next sync.",
+            short_id(id)
+        ),
+        None => eprintln!(
+            "no other device was reachable, so none removed this one: remove it from another \
+             device with `scrip devices remove`."
+        ),
+    }
+    for id in unreached {
+        eprintln!("{} was offline.", short_id(&id));
+    }
+    Ok(())
+}
+
+/// Asks a yes/no question on the terminal; anything but an explicit yes is a no.
+fn confirm(question: &str) -> Result<bool> {
+    eprint!("{question}");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return Ok(false);
+    }
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes" | "YES"))
+}
+
 /// Prompts for requests that never pair.
 struct NoTerminal;
 
@@ -632,6 +776,46 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
                 writeln!(out, "{}  {name}{me}", short_id(&d.node_id))?;
             }
         }
+        (
+            _,
+            Response::Removed {
+                name,
+                epoch,
+                reached,
+                unreached,
+                ..
+            },
+        ) => {
+            writeln!(
+                out,
+                "removed {}; the mesh secret was rotated (epoch {epoch})",
+                terminal_safe(&name, false)
+            )?;
+            if reached > 0 {
+                writeln!(out, "{reached} other device(s) received the new secret now")?;
+            }
+            for id in unreached {
+                eprintln!(
+                    "{} is offline; it gets the new secret at its next sync",
+                    short_id(&id)
+                );
+            }
+        }
+        (
+            _,
+            Response::Left {
+                notified,
+                unreached,
+            },
+        ) => {
+            writeln!(out, "left the mesh; this device is fresh and unpaired")?;
+            for id in &notified {
+                writeln!(out, "  {}  removed this device", short_id(id))?;
+            }
+            for id in &unreached {
+                writeln!(out, "  {}  was offline", short_id(id))?;
+            }
+        }
         (_, Response::Synced { results, spool }) => {
             if results.is_empty() {
                 eprintln!("no other devices yet; pair one with `scrip invite`");
@@ -663,6 +847,14 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
             };
             writeln!(out, "mesh     {mesh}")?;
             writeln!(out, "clips    {}", s.items)?;
+            if s.removal_conflict {
+                writeln!(
+                    out,
+                    "warning  a device being removed tried to remove another at the same time; \
+                     it was ignored, or both were removed if they removed each other (check \
+                     `scrip devices`, then `scrip devices dismiss`)"
+                )?;
+            }
             let spool = s
                 .spool
                 .as_deref()

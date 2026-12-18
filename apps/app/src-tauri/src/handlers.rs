@@ -44,6 +44,9 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + '
         set_pad,
         sync,
         set_spool,
+        remove_device,
+        dismiss_removal_conflict,
+        leave_mesh,
         save_file,
         invite,
         join,
@@ -195,6 +198,58 @@ async fn set_spool(
         return Err(CommandError::cancelled());
     }
     scrip.set_spool(choice.map(|c| c.url)).await
+}
+
+/// Removes another device from the mesh, confirmed in a system dialog (the window cannot
+/// remove a device on its own), and says what the removed device keeps.
+#[tauri::command]
+async fn remove_device(
+    app: AppHandle,
+    scrip: State<'_, Scrip>,
+    node_id: String,
+) -> CommandResult<()> {
+    let devices = scrip.devices().await?;
+    let found = devices
+        .iter()
+        .find(|d| d.node_id == node_id)
+        .ok_or_else(|| CommandError::failed("that device is not in this mesh"))?;
+    if found.this_device {
+        return Err(CommandError::failed(
+            "use Leave this mesh to remove this device",
+        ));
+    }
+    let text = format!(
+        "{} will stop syncing. It keeps the clips it already has.",
+        if found.name.is_empty() {
+            "This device"
+        } else {
+            &found.name
+        }
+    );
+    if !ask_native(&app, "Remove device", text, "Remove", "Cancel").await {
+        return Err(CommandError::cancelled());
+    }
+    scrip.remove_device(node_id).await
+}
+
+/// Dismisses the warning about a contested removal.
+#[tauri::command]
+async fn dismiss_removal_conflict(scrip: State<'_, Scrip>) -> CommandResult<()> {
+    scrip.dismiss_removal_conflict().await
+}
+
+/// Leaves the mesh: asks in a system dialog, then another device removes this one and this
+/// device's clips, files and keys are deleted.
+#[tauri::command]
+async fn leave_mesh(app: AppHandle, scrip: State<'_, Scrip>) -> CommandResult<()> {
+    let text = "This removes this device from the mesh and deletes every clip, file and key on \
+                it.\n\nThe other devices keep the clips they already have. This cannot be \
+                undone."
+        .to_owned();
+    if !ask_native(&app, "Leave this mesh", text, "Leave", "Cancel").await {
+        return Err(CommandError::cancelled());
+    }
+    scrip.leave_mesh().await
 }
 
 /// Asks where to save file item `id` (suggesting its name) and saves it there. `None` when

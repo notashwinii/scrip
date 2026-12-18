@@ -191,6 +191,33 @@ impl Scrip {
         self.done(spool_request(url)).await
     }
 
+    /// Removes another device from the mesh and rotates the secret. The removed device keeps
+    /// what it already has; it just cannot sync or open new spool drops.
+    pub async fn remove_device(&self, node_id: String) -> CommandResult<()> {
+        match self
+            .backend
+            .call(Request::RemoveDevice { device: node_id })
+            .await?
+        {
+            Response::Removed { .. } => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// Dismisses the warning about a contested removal.
+    pub async fn dismiss_removal_conflict(&self) -> CommandResult<()> {
+        self.done(Request::DismissRemovalConflict).await
+    }
+
+    /// Leaves the mesh: another device removes this one, then this device is wiped and starts
+    /// again unpaired.
+    pub async fn leave_mesh(&self) -> CommandResult<()> {
+        match self.backend.call(Request::Leave).await? {
+            Response::Left { .. } => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     /// Saves file item `id` to `target`, downloading it from another device first if needed.
     pub async fn save_file(&self, id: &str, target: &Path) -> CommandResult<PathBuf> {
         let (_, path) = self.backend.save_file(id, target).await?;
