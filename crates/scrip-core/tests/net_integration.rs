@@ -1023,8 +1023,19 @@ async fn a_declined_replay_gets_no_secret() -> Result<()> {
     let joiner = raw_endpoint().await?;
     admit_raw(&laptop, &ticket, &joiner).await?;
 
-    // The same admitted device retries after a lost reply, and declines this time.
-    let (conn, mut send, mut recv) = start_raw_pairing(&laptop, &ticket, &joiner).await?;
+    // The same admitted device retries after a lost reply, and declines this time. The inviter
+    // holds one exchange per device until it sees the first one close, so a retry that comes
+    // too soon is refused as already in progress; the joiner simply tries again.
+    let mut attempt = 0;
+    let (conn, mut send, mut recv) = loop {
+        attempt += 1;
+        match start_raw_pairing(&laptop, &ticket, &joiner).await {
+            Err(e) if attempt < 20 && e.to_string().contains("already in progress") => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            other => break other?,
+        }
+    };
     send_pair_frame(&mut send, &PairFrame::Decision { approve: false }).await?;
     let reply = read_pair_frame(&mut recv).await;
     assert!(
