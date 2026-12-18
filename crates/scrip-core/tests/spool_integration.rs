@@ -632,7 +632,7 @@ async fn a_pending_envelope_is_refused_once_its_sender_leaves() -> Result<()> {
         let c_id = c_id.clone();
         move |e| {
             e.admit(&c_id, "c", now_ms())?;
-            e.pairing_grant()
+            e.pairing_grant(Some(&c_id))
         }
     })
     .await?;
@@ -1077,5 +1077,166 @@ async fn a_removal_reaches_a_stale_member_through_the_old_mailbox() -> Result<()
     spool.drain(&b.engine, b.node.blobs()).await?;
     let after = with_engine(&b.engine, |e| Ok(e.revoked_ids())).await?;
     assert_eq!(before, after, "a non-member's record changed membership");
+
+    // Everything the notice taught B is on disk: after a restart C is still removed, B still
+    // uploads nothing on the old key, and draining again (the envelopes are recorded as
+    // processed) changes nothing.
+    stop(b).await?;
+    let b = start(&root.path().join("b"), "phone").await?;
+    let check = c_hex.clone();
+    assert!(with_engine(&b.engine, move |e| Ok(e.is_revoked(&check))).await?);
+    assert!(!with_engine(&b.engine, |e| Ok(e.spool_upload_allowed())).await?);
+    spool.drain(&b.engine, b.node.blobs()).await?;
+    let check = c_hex.clone();
+    assert!(with_engine(&b.engine, move |e| Ok(e.is_revoked(&check))).await?);
+    assert_eq!(spool.push(&b.engine, b.node.blobs()).await?.envelopes, 0);
+    stop(a).await?;
+    stop(b).await?;
+    Ok(())
+}
+
+/// A removed device's counter-removal reaches an offline member's old mailbox before the honest
+/// removal does. The member still reads the honest one (its sender is removed by then, so only
+/// its removal record is read) and ends where everyone does: both devices out, neither secret
+/// adopted, and a fresh secret of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_counter_removal_notice_first_cannot_hide_the_honest_one() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let url = spool_server(&root.path().join("spool")).await?;
+    let (a, b, _) = paired(root.path(), &url, None).await?;
+    let t = start(&root.path().join("t"), "tablet").await?;
+    t.node.join(&a.node.invite().await?, &approve_all()).await?;
+    a.node.sync_with(b.node.addr()).await?;
+    let (a_id, b_id, t_id) = (
+        a.node.id().to_string(),
+        b.node.id().to_string(),
+        t.node.id().to_string(),
+    );
+    assert!(
+        with_engine(&b.engine, {
+            let t_id = t_id.clone();
+            move |e| Ok(e.is_device(&t_id))
+        })
+        .await?
+    );
+    stop(b).await?;
+
+    // A removes T while T removes A; T's notice is dropped first.
+    let (_, by_t) = with_engine(&t.engine, {
+        let (a_id, t_id) = (a_id.clone(), t_id.clone());
+        move |e| e.remove_device(&a_id, &t_id, now_ms())
+    })
+    .await?;
+    let (_, by_a) = with_engine(&a.engine, {
+        let (a_id, t_id) = (a_id.clone(), t_id.clone());
+        move |e| e.remove_device(&t_id, &a_id, now_ms())
+    })
+    .await?;
+    let spool = Spool::new(SpoolUrl::parse(&url)?)?;
+    assert_eq!(spool.announce_due(&t.engine).await, 1);
+    // Whole seconds order the drops: the honest one comes strictly later.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(spool.announce_due(&a.engine).await, 1);
+
+    let b = start(&root.path().join("b"), "phone").await?;
+    spool.drain(&b.engine, b.node.blobs()).await?;
+    let (revoked, epoch, secret) = with_engine(&b.engine, |e| {
+        Ok((
+            e.revoked_ids(),
+            e.mesh_epoch(),
+            *e.mesh_secret()?.as_bytes(),
+        ))
+    })
+    .await?;
+    assert!(
+        revoked.contains(&a_id) && revoked.contains(&t_id),
+        "{revoked:?}"
+    );
+    let hash = scrip_proto::removal::secret_hash(&secret);
+    assert!(hash != by_t.new_hash && hash != by_a.new_hash);
+    // B was the lowest (only) survivor, so it rotated to a fresh secret of its own.
+    assert_eq!(epoch, 2);
+    let still = b_id.clone();
+    assert!(with_engine(&b.engine, move |e| Ok(e.is_device(&still))).await?);
+    // The recovery and its secret were written with the round: a restart keeps them.
+    stop(b).await?;
+    let b = start(&root.path().join("b"), "phone").await?;
+    let (revoked_again, epoch_again, secret_again) = with_engine(&b.engine, |e| {
+        Ok((
+            e.revoked_ids(),
+            e.mesh_epoch(),
+            *e.mesh_secret()?.as_bytes(),
+        ))
+    })
+    .await?;
+    assert_eq!(
+        (revoked_again, epoch_again, secret_again),
+        (revoked, epoch, secret)
+    );
+    assert!(with_engine(&b.engine, |e| Ok(e.spool_upload_allowed())).await?);
+    stop(a).await?;
+    stop(b).await?;
+    stop(t).await?;
+    Ok(())
+}
+
+/// The honest removal's notice carries the admission its surviving set rests on (C admitted D,
+/// which the offline reader never heard of). It still counts after T's counter-removal notice
+/// arrived first and removed its sender.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_honest_notice_brings_the_admission_it_rests_on() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let url = spool_server(&root.path().join("spool")).await?;
+    let (a, b, _) = paired(root.path(), &url, None).await?;
+    let t = start(&root.path().join("t"), "tablet").await?;
+    let c = start(&root.path().join("c"), "desktop").await?;
+    t.node.join(&a.node.invite().await?, &approve_all()).await?;
+    c.node.join(&a.node.invite().await?, &approve_all()).await?;
+    a.node.sync_with(b.node.addr()).await?;
+    t.node.sync_with(a.node.addr()).await?;
+    stop(b).await?;
+    // C admits D (which B never hears of directly), and A learns it.
+    let mut d = scrip_core::Engine::in_memory("d")?;
+    let d_id = hex::encode(d.self_id()?);
+    with_engine(&c.engine, {
+        let d_id = d_id.clone();
+        move |e| e.admit(&d_id, "d", now_ms())
+    })
+    .await?;
+    a.node.sync_with(c.node.addr()).await?;
+    let (a_id, t_id) = (a.node.id().to_string(), t.node.id().to_string());
+    let (_, by_a) = with_engine(&a.engine, {
+        let (a_id, t_id) = (a_id.clone(), t_id.clone());
+        move |e| e.remove_device(&t_id, &a_id, now_ms())
+    })
+    .await?;
+    let d_bytes = {
+        let mut bytes = [0u8; 32];
+        hex::decode_to_slice(&d_id, &mut bytes).map_err(|e| CoreError::Invalid(e.to_string()))?;
+        bytes
+    };
+    assert!(by_a.keeps(&d_bytes));
+    with_engine(&t.engine, {
+        let (a_id, t_id) = (a_id.clone(), t_id.clone());
+        move |e| e.remove_device(&a_id, &t_id, now_ms())
+    })
+    .await?;
+    let spool = Spool::new(SpoolUrl::parse(&url)?)?;
+    assert_eq!(spool.announce_due(&t.engine).await, 1);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(spool.announce_due(&a.engine).await, 1);
+
+    let b = start(&root.path().join("b"), "phone").await?;
+    spool.drain(&b.engine, b.node.blobs()).await?;
+    let revoked = with_engine(&b.engine, |e| Ok(e.revoked_ids())).await?;
+    assert!(
+        revoked.contains(&a_id) && revoked.contains(&t_id),
+        "{revoked:?}"
+    );
+    let _ = &mut d;
+    stop(a).await?;
+    stop(b).await?;
+    stop(c).await?;
+    stop(t).await?;
     Ok(())
 }

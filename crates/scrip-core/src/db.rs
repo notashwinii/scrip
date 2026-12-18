@@ -192,6 +192,8 @@ pub struct SaveSet<'a> {
     pub legacy_members: &'a [String],
     /// Empties the ledger tables first (this device is joining another mesh).
     pub reset_ledger: bool,
+    /// The ledger's checkpoint epoch: records folded into it are deleted.
+    pub ledger_floor: Option<i64>,
     /// First-sight pins to record: `(item_id, kind, content_commit, created_at_ms)`.
     pub pins: &'a [(String, ItemKind, String, i64)],
     /// Local-only `meta` values written in the same transaction (e.g. a newly adopted secret).
@@ -732,6 +734,11 @@ impl Db {
                 }
             };
             tx.execute(sql, params![row.record_id, row.epoch, row.record])?;
+        }
+        // After the inserts, so a record folded in the same write is not left behind.
+        if let Some(floor) = set.ledger_floor {
+            tx.execute("DELETE FROM removals WHERE epoch <= ?1", [floor])?;
+            tx.execute("DELETE FROM admissions WHERE epoch < ?1", [floor])?;
         }
         for row in set.notices {
             tx.execute(

@@ -24,15 +24,15 @@ const SCRATCHPAD: &str = "scratchpad";
 const ITEMS: &str = "items";
 const BURNED: &str = "burned";
 const DEVICES: &str = "devices";
-/// Signed removal records (hex-encoded [`scrip_proto::RemovalRecord`]), append-only. Anyone may
-/// add one, but the engine accepts only records whose signature, signer and chain verify, so the
-/// list is a delivery channel, never a source of trust.
+/// Signed removal records (hex-encoded [`scrip_proto::RemovalRecord`]) keyed by record id. Anyone
+/// may add one, but the engine accepts only records whose signature, signer and chain verify,
+/// so the map is a delivery channel, never a source of trust.
 const REMOVALS: &str = "removals";
-/// Signed admission records (hex-encoded [`scrip_proto::AdmissionRecord`]), append-only, with
-/// the same rules as [`REMOVALS`].
+/// Signed admission records (hex-encoded [`scrip_proto::AdmissionRecord`]) keyed by record id,
+/// with the same rules as [`REMOVALS`].
 const ADMISSIONS: &str = "admissions";
-/// Most ledger entries read from one list: the engine verifies each distinct entry once, and a
-/// list flooded past this point still loses nothing the ledger exchange does not also carry.
+/// Most ledger entries read from one map: the engine verifies each distinct entry once, and a
+/// map flooded past this point still loses nothing the ledger exchange does not also carry.
 pub const MAX_LEDGER_ENTRIES: usize = 4096;
 /// Error text of an import that needs operations this device has not seen yet (callers that
 /// can retry later, like the spool client, recognise it).
@@ -453,64 +453,92 @@ impl ScripDoc {
         ids
     }
 
-    /// Appends a signed removal record (hex) to the replicated list. The engine verifies it
-    /// before using it; a peer that appends garbage only diverges that entry, which is ignored.
-    pub fn add_removal(&self, encoded_hex: &str) -> Result<()> {
+    /// Adds a signed removal record (hex) under its record id (hex). The engine verifies it
+    /// before using it; a peer that writes garbage only adds an entry that is ignored. Keyed by
+    /// id, so writing a record again (after a peer deleted it) never duplicates it.
+    pub fn add_removal(&self, id_hex: &str, encoded_hex: &str) -> Result<()> {
         self.add_ledger_entry(
             REMOVALS,
+            id_hex,
             encoded_hex,
             scrip_proto::removal::MAX_REMOVAL_RECORD_LEN,
         )
     }
 
-    /// Appends a signed admission record (hex), with the same rules as [`ScripDoc::add_removal`].
-    pub fn add_admission(&self, encoded_hex: &str) -> Result<()> {
+    /// Adds a signed admission record (hex), with the same rules as [`ScripDoc::add_removal`].
+    pub fn add_admission(&self, id_hex: &str, encoded_hex: &str) -> Result<()> {
         self.add_ledger_entry(
             ADMISSIONS,
+            id_hex,
             encoded_hex,
             scrip_proto::admission::MAX_ADMISSION_RECORD_LEN,
         )
     }
 
-    fn add_ledger_entry(&self, list: &str, encoded_hex: &str, max_len: usize) -> Result<()> {
-        if encoded_hex.is_empty()
+    fn add_ledger_entry(
+        &self,
+        map: &str,
+        id_hex: &str,
+        encoded_hex: &str,
+        max_len: usize,
+    ) -> Result<()> {
+        if !is_lower_hex_id(id_hex)
+            || encoded_hex.is_empty()
             || encoded_hex.len() > 2 * max_len
             || !encoded_hex.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err(CoreError::Invalid("malformed ledger record".into()));
         }
-        self.doc
-            .get_list(list)
-            .push(encoded_hex.to_ascii_lowercase().as_str())
-            .map_err(crdt)?;
+        let entries = self.doc.get_map(map);
+        let encoded = encoded_hex.to_ascii_lowercase();
+        if string(&entries, id_hex).as_deref() == Some(encoded.as_str()) {
+            return Ok(());
+        }
+        entries.insert(id_hex, encoded.as_str()).map_err(crdt)?;
         self.doc.commit();
         Ok(())
     }
 
-    /// The removal list's entries as stored (lowercase hex of at most the record bound, sorted
-    /// and deduplicated, at most [`MAX_LEDGER_ENTRIES`]). Nothing is verified here: the engine
-    /// checks each distinct entry once and keeps only valid ones.
+    /// Whether the removal map holds exactly `encoded_hex` under `id_hex` (a peer may have
+    /// overwritten the entry with something else, which then has to be written again).
+    pub fn has_removal(&self, id_hex: &str, encoded_hex: &str) -> bool {
+        string(&self.doc.get_map(REMOVALS), id_hex).as_deref() == Some(encoded_hex)
+    }
+
+    /// Whether the admission map holds exactly `encoded_hex` under `id_hex`.
+    pub fn has_admission(&self, id_hex: &str, encoded_hex: &str) -> bool {
+        string(&self.doc.get_map(ADMISSIONS), id_hex).as_deref() == Some(encoded_hex)
+    }
+
+    /// The removal map's values as stored (lowercase hex of at most the record bound, in key
+    /// order, at most [`MAX_LEDGER_ENTRIES`]). Nothing is verified here: the engine checks each
+    /// distinct entry once and keeps only valid ones.
     pub fn removal_entries(&self) -> Vec<String> {
         self.ledger_entries(REMOVALS, scrip_proto::removal::MAX_REMOVAL_RECORD_LEN)
     }
 
-    /// The admission list's entries as stored (see [`ScripDoc::removal_entries`]).
+    /// The admission map's values as stored (see [`ScripDoc::removal_entries`]).
     pub fn admission_entries(&self) -> Vec<String> {
         self.ledger_entries(ADMISSIONS, scrip_proto::admission::MAX_ADMISSION_RECORD_LEN)
     }
 
-    fn ledger_entries(&self, list: &str, max_len: usize) -> Vec<String> {
-        let mut out = Vec::new();
-        self.doc.get_list(list).for_each(|value| {
-            if out.len() < MAX_LEDGER_ENTRIES
-                && let ValueOrContainer::Value(LoroValue::String(text)) = value
+    fn ledger_entries(&self, map: &str, max_len: usize) -> Vec<String> {
+        let mut keyed: Vec<(String, String)> = Vec::new();
+        self.doc.get_map(map).for_each(|key, value| {
+            if let ValueOrContainer::Value(LoroValue::String(text)) = value
                 && !text.is_empty()
                 && text.len() <= 2 * max_len
                 && text.bytes().all(|b| b.is_ascii_hexdigit())
             {
-                out.push(text.to_ascii_lowercase());
+                keyed.push((key.to_owned(), text.to_ascii_lowercase()));
             }
         });
+        keyed.sort();
+        let mut out: Vec<String> = keyed
+            .into_iter()
+            .take(MAX_LEDGER_ENTRIES)
+            .map(|(_, v)| v)
+            .collect();
         out.sort();
         out.dedup();
         out
@@ -931,23 +959,36 @@ mod tests {
     }
 
     #[test]
-    fn ledger_entries_are_bounded_deduplicated_and_unverified() -> Result<()> {
+    fn ledger_entries_are_keyed_bounded_and_unverified() -> Result<()> {
         let doc = ScripDoc::new();
+        let (id, other) = ("a".repeat(64), "b".repeat(64));
         let entry = "ab".repeat(10);
-        doc.add_removal(&entry)?;
-        doc.add_removal(&entry.to_ascii_uppercase())?;
-        doc.add_admission(&"cd".repeat(4))?;
+        doc.add_removal(&id, &entry)?;
+        let before = doc.version_vector();
+        // Writing the same record again changes nothing.
+        doc.add_removal(&id, &entry.to_ascii_uppercase())?;
+        assert_eq!(doc.version_vector(), before);
+        doc.add_admission(&other, &"cd".repeat(4))?;
         // The document only stores; the engine decides what a record is worth.
-        assert_eq!(doc.removal_entries(), vec![entry]);
+        assert_eq!(doc.removal_entries(), vec![entry.clone()]);
         assert_eq!(doc.admission_entries(), vec!["cd".repeat(4)]);
-        assert!(doc.add_removal("zz").is_err());
-        assert!(doc.add_removal("").is_err());
+        assert!(doc.has_removal(&id, &entry) && !doc.has_removal(&other, &entry));
+        // An entry overwritten with something else no longer counts as held.
+        doc.add_removal(&id, &"ff".repeat(10))?;
+        assert!(!doc.has_removal(&id, &entry));
+        doc.add_removal(&id, &entry)?;
+        assert!(doc.add_removal(&id, "zz").is_err());
+        assert!(doc.add_removal(&id, "").is_err());
+        assert!(doc.add_removal("not-an-id", "ab").is_err());
         assert!(
-            doc.add_admission(&"ab".repeat(scrip_proto::admission::MAX_ADMISSION_RECORD_LEN + 1))
-                .is_err()
+            doc.add_admission(
+                &other,
+                &"ab".repeat(scrip_proto::admission::MAX_ADMISSION_RECORD_LEN + 1)
+            )
+            .is_err()
         );
         let before = doc.state_digest();
-        doc.add_admission(&"ef".repeat(4))?;
+        doc.add_admission(&"c".repeat(64), &"ef".repeat(4))?;
         assert_ne!(doc.state_digest(), before);
         Ok(())
     }

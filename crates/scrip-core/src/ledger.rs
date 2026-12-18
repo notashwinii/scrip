@@ -22,28 +22,31 @@
 //!
 //! A record is a *candidate* for epoch `e` when it extends the adopted epoch `e - 1` (chain
 //! hash and secret hash), its signer and (for a removal) its target were members at `e - 1`,
-//! every device it keeps was a member at `e - 1`, and it would keep this device a member (a
-//! device ignores records that remove it). Among candidates, a record whose signer is the target
-//! of another candidate is *contested*. If some candidates are clean, the clean record with the
-//! lowest signer id (then target, then record id) wins and the others are kept for audit. If
-//! every candidate is contested (two members removing each other), the epoch adopts **no**
-//! secret: every contested signer is removed, the chain hash becomes [`contest_hash`] of the
-//! records, and the lowest remaining member rotates the survivors to a fresh secret with a
-//! recovery record ([`Ledger::recovery_due`]). A device never adopts a secret chosen by a member
-//! that was being removed in the same epoch.
+//! every device it keeps was a member at `e - 1`, and its signer is either not removed by the
+//! adopted chain or removed exactly at `e` (a device may answer the record that removes it, but
+//! nothing it signs for any other epoch counts, so it cannot backdate history). None of this
+//! depends on which device asks: every device judges an epoch over the same candidates.
 //!
-//! The adopted chain is persisted. A record for an epoch this device already adopted is only
-//! considered (or even stored) if its signer is still a member now, or (only while that epoch is
-//! the tip) it removes the signer of the record this device adopted there (a counter-removal),
-//! and never if its signer was removed at a later epoch: a removed device cannot backdate a record to rewrite history before its own
-//! removal, nor fill storage with records for epochs it was once a member in. Once an epoch is
-//! contested, only current members can add to it. When a considered record
-//! wins an earlier epoch, the device re-bases: it drops its chain (and secrets) from that epoch
-//! and continues from the winner.
+//! A signer with two records on the same parent *equivocated*: its records never win and remove
+//! no one, and it is removed itself. Among the other candidates, a record whose signer is the
+//! target of another candidate is *contested*. If some are clean, the clean record with the
+//! lowest signer id (then target, then record id) wins and the rest are kept for audit. If none
+//! is clean (two members removing each other, or a cycle), the epoch adopts **no** secret: every
+//! contested signer is removed, the chain hash becomes [`contest_hash`] of the records, and the
+//! lowest remaining member rotates the survivors to a fresh secret with a recovery record
+//! ([`Ledger::recovery_due`]). A device never adopts a secret chosen by a member that was being
+//! removed in the same epoch.
 //!
-//! Everything here is pure and deterministic: the same checkpoint, adopted chain and records
-//! give the same members, regardless of the order records arrived in or what the replicated
-//! `devices` map says.
+//! The adopted chain is persisted, and every adopted epoch is judged again whenever a new
+//! candidate for it arrives; when the decision changes, the device re-bases (it drops its chain
+//! and secrets from that epoch, judges the epoch again without them, and continues from the new
+//! decision). If the decision takes this device out of the mesh (it is the target, a contested
+//! signer, or not in the surviving set and not admitted again), the device stops before that
+//! epoch instead: it never falls back to a record that lost ([`Ledger::is_stopped`]).
+//!
+//! Everything here is pure and deterministic: the same checkpoint and records give the same
+//! members whatever the replicated `devices` map says, and the same outcome whatever order the
+//! records arrived in, as long as no device removed at an earlier epoch signs for a later one.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -74,6 +77,8 @@ pub const MAX_STORED_REMOVALS: usize = MAX_MESH_DEVICES * (MAX_CHAIN_EPOCHS + 2)
 const MAX_PENDING: usize = 512;
 /// Most records held from devices this ledger does not know yet (memory only).
 const MAX_STRANGERS: usize = 64;
+/// Most records kept per signer and parent: two prove the signer equivocated.
+const MAX_PER_PARENT: usize = 2;
 /// Most removed devices a checkpoint hands to a joiner. Locally the set is never trimmed.
 pub const MAX_REVOKED: usize = scrip_proto::frames::MAX_REVOKED_DEVICES;
 
@@ -177,8 +182,16 @@ pub struct Ledger {
     steps: Vec<Step>,
     /// Derived: every device removed (checkpoint's and the chain's).
     revoked: BTreeSet<DeviceId>,
+    /// Derived: the epoch each removed device was removed in.
+    revoked_at: BTreeMap<DeviceId, u64>,
+    /// Stored admissions by `(device, epoch, chain hash)`, and stored removals counted by
+    /// `(signer, epoch, parent)`, for the storage rules.
+    admission_keys: BTreeSet<(DeviceId, u64, [u8; 32])>,
+    removal_keys: BTreeMap<(DeviceId, u64, [u8; 32]), u8>,
     /// Derived: epochs where a candidate was contested.
     conflicts: BTreeSet<u64>,
+    /// Derived: the next epoch's decision would take this device out of the mesh.
+    stopped: bool,
     /// Signature-valid records waiting for what they depend on (memory only, bounded).
     pending_admissions: BTreeMap<RecordId, AdmissionRecord>,
     pending_removals: BTreeMap<RecordId, RemovalRecord>,
@@ -198,7 +211,11 @@ impl Ledger {
             chain: Vec::new(),
             steps: Vec::new(),
             revoked: BTreeSet::new(),
+            revoked_at: BTreeMap::new(),
+            admission_keys: BTreeSet::new(),
+            removal_keys: BTreeMap::new(),
             conflicts: BTreeSet::new(),
+            stopped: false,
             pending_admissions: BTreeMap::new(),
             pending_removals: BTreeMap::new(),
             strange_admissions: BTreeMap::new(),
@@ -234,6 +251,7 @@ impl Ledger {
                 ledger.removals.insert(id, record);
             }
         }
+        ledger.rebuild_keys();
         ledger.chain = chain;
         ledger.derive();
         ledger.advance();
@@ -354,11 +372,15 @@ impl Ledger {
         out
     }
 
-    /// What to hand a peer: the adopted chain's records first, then other stored removals; the
-    /// admissions that the checkpoint or a surviving set refers to first, then the rest. Bounded
-    /// by the frame limits, so padding can never push a real revocation out.
+    /// What to hand a peer: every record the adopted chain rests on, then other stored removals
+    /// (newest first). Admissions are only those a replay of the retained chain needs: of
+    /// current members, of every signer, target and survivor of an adopted record, and of
+    /// their admitters, current members and newest epochs first. Bounded by the frame limits, so
+    /// padding can never push a real revocation or a current member out.
     pub fn export(&self) -> (Vec<AdmissionRecord>, Vec<RemovalRecord>) {
+        // Newest chain records first, so a truncation keeps the tip.
         let mut removals = self.chain_records();
+        removals.reverse();
         let on_chain: BTreeSet<RecordId> = removals.iter().filter_map(|r| r.id().ok()).collect();
         let mut rest: Vec<&RemovalRecord> = self
             .removals
@@ -366,24 +388,53 @@ impl Ledger {
             .filter(|(id, _)| !on_chain.contains(*id))
             .map(|(_, r)| r)
             .collect();
-        // Newest first: older losers matter least.
         rest.sort_by_key(|r| std::cmp::Reverse(r.epoch));
         removals.extend(rest.into_iter().cloned());
         removals.truncate(MAX_REMOVAL_RECORDS);
+        (self.needed_admissions(None), removals)
+    }
 
+    /// The admissions a replay of the retained chain needs (see [`Ledger::export`]), with
+    /// `first`'s own admissions ahead of everything else (a joiner being handed the ledger).
+    pub fn needed_admissions(&self, first: Option<&DeviceId>) -> Vec<AdmissionRecord> {
         let mut referenced: BTreeSet<DeviceId> = self.members().clone();
-        for step in &self.steps {
-            referenced.extend(step.active.iter().copied());
+        for record in self.chain_records() {
+            referenced.insert(record.signer);
+            if record.is_remove() {
+                referenced.insert(record.target);
+            }
+            referenced.extend(record.surviving.iter().copied());
         }
-        let (mut admissions, others): (Vec<AdmissionRecord>, Vec<AdmissionRecord>) = self
+        // Follow admitters: an admission counts only if its admitter was a member then.
+        loop {
+            let before = referenced.len();
+            for record in self.admissions.values() {
+                if referenced.contains(&record.device) {
+                    referenced.insert(record.admitted_by);
+                }
+            }
+            if referenced.len() == before {
+                break;
+            }
+        }
+        let members = self.members();
+        let mut needed: Vec<&AdmissionRecord> = self
             .admissions
             .values()
+            .filter(|a| referenced.contains(&a.device))
+            .collect();
+        needed.sort_by_key(|a| {
+            (
+                Some(&a.device) != first,
+                !members.contains(&a.device),
+                std::cmp::Reverse(a.epoch),
+            )
+        });
+        needed
+            .into_iter()
+            .take(MAX_ADMISSION_RECORDS)
             .cloned()
-            .partition(|a| referenced.contains(&a.device));
-        admissions.sort_by_key(|a| a.epoch);
-        admissions.extend(others);
-        admissions.truncate(MAX_ADMISSION_RECORDS);
-        (admissions, removals)
+            .collect()
     }
 
     /// Merges signature-checked records from anywhere (a peer's ledger, the CRDT, a spool
@@ -425,6 +476,11 @@ impl Ledger {
                 match self.admission_fate(&record) {
                     Fate::Store => {
                         self.pending_admissions.remove(&id);
+                        self.admission_keys.insert((
+                            record.device,
+                            record.epoch,
+                            record.prev_chain_hash,
+                        ));
                         self.admissions.insert(id, record.clone());
                         merged.admissions.push(record);
                         progress = true;
@@ -444,6 +500,10 @@ impl Ledger {
                 match self.removal_fate(&record) {
                     Fate::Store => {
                         self.pending_removals.remove(&id);
+                        *self
+                            .removal_keys
+                            .entry((record.signer, record.epoch, record.prev_chain_hash))
+                            .or_default() += 1;
                         self.removals.insert(id, record.clone());
                         merged.removals.push(record);
                         progress = true;
@@ -464,10 +524,26 @@ impl Ledger {
         merged
     }
 
+    /// Rebuilds the per-key counts storage rules use (after a restore or a fold).
+    fn rebuild_keys(&mut self) {
+        self.admission_keys = self
+            .admissions
+            .values()
+            .map(|a| (a.device, a.epoch, a.prev_chain_hash))
+            .collect();
+        self.removal_keys.clear();
+        for r in self.removals.values() {
+            *self
+                .removal_keys
+                .entry((r.signer, r.epoch, r.prev_chain_hash))
+                .or_default() += 1;
+        }
+    }
+
     /// Devices whose records are worth waiting for: members at some adopted epoch, and devices
-    /// admitted by one (followed through waiting admissions too).
-    /// A removed device is never known: its records go to the strangers' pool, and only a
-    /// same-epoch counter-removal of its own is still judged (see [`Ledger::may_compete`]).
+    /// admitted by one (followed through waiting admissions too). A removed device is never
+    /// known: its records go to the strangers' pool, and only a removal it signed for the epoch
+    /// it was removed in is still judged.
     fn known_signers(&self) -> BTreeSet<DeviceId> {
         let mut known: BTreeSet<DeviceId> = self
             .steps
@@ -478,22 +554,51 @@ impl Ledger {
         for revoked in &self.revoked {
             known.remove(revoked);
         }
-        loop {
-            let before = known.len();
-            for record in self.pending_admissions.values() {
-                if known.contains(&record.admitted_by) && !self.revoked.contains(&record.device) {
-                    known.insert(record.device);
-                }
-            }
-            if known.len() == before {
-                return known;
+        let mut by_admitter: BTreeMap<DeviceId, Vec<DeviceId>> = BTreeMap::new();
+        for record in self.pending_admissions.values() {
+            if !self.revoked.contains(&record.device) {
+                by_admitter
+                    .entry(record.admitted_by)
+                    .or_default()
+                    .push(record.device);
             }
         }
+        let mut frontier: Vec<DeviceId> = known.iter().copied().collect();
+        while let Some(admitter) = frontier.pop() {
+            for device in by_admitter.remove(&admitter).unwrap_or_default() {
+                if known.insert(device) {
+                    frontier.push(device);
+                }
+            }
+        }
+        known
+    }
+
+    /// Whether `record` could extend some epoch this ledger knows of: its parent is an adopted
+    /// step or a stored or waiting record one epoch earlier. Anything else can never be adopted
+    /// and is not worth waiting for.
+    fn plausibly_linked(&self, record: &RemovalRecord) -> bool {
+        let parent_epoch = record.epoch - 1;
+        if let Some(step) = self.step(parent_epoch)
+            && step.chain_hash == record.prev_chain_hash
+            && step.secret_hash == record.prev_hash
+        {
+            return true;
+        }
+        self.removals
+            .iter()
+            .chain(self.pending_removals.iter())
+            .any(|(id, parent)| {
+                parent.epoch == parent_epoch
+                    && *id == record.prev_chain_hash
+                    && parent.new_hash == record.prev_hash
+            })
     }
 
     /// Moves records whose signer became known from the strangers' pool into the waiting queue,
     /// and keeps the strangers' pool small. A stranger's flood can only push out other
-    /// strangers, never a known member's waiting record.
+    /// strangers, never a known member's waiting record; a removal is queued only if it links
+    /// to something this ledger knows, and at most two per signer and parent.
     fn promote_strangers(&mut self) {
         loop {
             let known = self.known_signers();
@@ -518,28 +623,78 @@ impl Ledger {
             }
         }
         let known = self.known_signers();
+        let eligible = |r: &RemovalRecord| {
+            known.contains(&r.signer) || self.revoked_at.get(&r.signer) == Some(&r.epoch)
+        };
         let ready: Vec<RecordId> = self
             .strange_removals
             .iter()
             .filter(|(_, r)| {
-                known.contains(&r.signer)
-                    || (self.revoked.contains(&r.signer) && self.may_compete(r))
+                eligible(r) && (r.epoch <= self.checkpoint.epoch || self.plausibly_linked(r))
             })
             .map(|(id, _)| *id)
             .collect();
         for id in ready {
-            if let Some(record) = self.strange_removals.remove(&id) {
-                if self.pending_removals.len() >= MAX_PENDING {
-                    self.pending_removals.pop_first();
-                }
-                self.pending_removals.insert(id, record);
+            let Some(record) = self.strange_removals.remove(&id) else {
+                continue;
+            };
+            if record.epoch <= self.checkpoint.epoch {
+                continue;
             }
+            let queued = self
+                .pending_removals
+                .values()
+                .filter(|r| {
+                    r.signer == record.signer
+                        && r.epoch == record.epoch
+                        && r.prev_chain_hash == record.prev_chain_hash
+                })
+                .count();
+            if queued >= MAX_PER_PARENT {
+                continue;
+            }
+            if self.pending_removals.len() >= MAX_PENDING {
+                self.pending_removals.pop_first();
+            }
+            self.pending_removals.insert(id, record);
         }
+        // What stays is a stranger's record, or a known member's whose parent has not arrived
+        // yet (a long chain arriving at once). Only strangers' records are held to the small
+        // bound; a known member's wait up to the queue's bound, the busiest signer's going first.
         while self.strange_admissions.len() > MAX_STRANGERS {
             self.strange_admissions.pop_first();
         }
-        while self.strange_removals.len() > MAX_STRANGERS {
-            self.strange_removals.pop_first();
+        loop {
+            let strangers: Vec<RecordId> = self
+                .strange_removals
+                .iter()
+                .filter(|(_, r)| !eligible(r))
+                .map(|(id, _)| *id)
+                .collect();
+            if strangers.len() <= MAX_STRANGERS {
+                break;
+            }
+            if let Some(id) = strangers.first() {
+                self.strange_removals.remove(id);
+            }
+        }
+        while self.strange_removals.len() > MAX_PENDING + MAX_STRANGERS {
+            let mut counts: BTreeMap<DeviceId, usize> = BTreeMap::new();
+            for r in self.strange_removals.values() {
+                *counts.entry(r.signer).or_default() += 1;
+            }
+            let Some(busiest) = counts.into_iter().max_by_key(|(_, n)| *n).map(|(s, _)| s) else {
+                break;
+            };
+            let Some(id) = self
+                .strange_removals
+                .iter()
+                .find(|(_, r)| r.signer == busiest)
+                .map(|(id, _)| *id)
+            else {
+                break;
+            };
+            self.strange_removals.remove(&id);
         }
     }
 
@@ -578,11 +733,9 @@ impl Ledger {
         // One admission per device and epoch is enough, and an epoch that is already full
         // admits no one new: a member cannot pad storage with admissions that change nothing.
         if (step.active.len() >= MAX_MESH_DEVICES && !step.active.contains(&record.device))
-            || self.admissions.values().any(|a| {
-                a.device == record.device
-                    && a.epoch == record.epoch
-                    && a.prev_chain_hash == record.prev_chain_hash
-            })
+            || self
+                .admission_keys
+                .contains(&(record.device, record.epoch, record.prev_chain_hash))
         {
             return Fate::Drop;
         }
@@ -610,10 +763,10 @@ impl Ledger {
         {
             return Fate::Drop;
         }
-        // A removed device's records are worthless, except a counter-removal for the epoch it
-        // was removed in while that epoch is still the tip (judged as a mutual removal).
-        if self.revoked.contains(&record.signer)
-            && !(record.epoch <= self.tip() && self.may_compete(record))
+        // A removed device's records are worthless, except one for the epoch it was removed in
+        // (judged with the record that removed it); anything later or earlier is backdated.
+        if let Some(at) = self.revoked_at.get(&record.signer)
+            && *at != record.epoch
         {
             return Fate::Drop;
         }
@@ -627,15 +780,22 @@ impl Ledger {
                 Fate::Wait
             };
         }
-        // One record per signer on each parent: an honest device signs at most one there (a
-        // removal that lost is signed again on the winner), so a flood from one member cannot
-        // fill storage and crowd out the record that removes it.
-        if self.removals.values().any(|r| {
-            r.signer == record.signer
-                && r.epoch == record.epoch
-                && r.prev_chain_hash == record.prev_chain_hash
-        }) {
+        // Two records per signer on each parent are enough to prove it equivocated (which
+        // removes it); more add nothing, so a flood cannot fill storage.
+        if self
+            .removal_keys
+            .get(&(record.signer, record.epoch, record.prev_chain_hash))
+            .is_some_and(|n| *n as usize >= MAX_PER_PARENT)
+        {
             return Fate::Drop;
+        }
+        if before.chain_hash != record.prev_chain_hash || before.secret_hash != record.prev_hash {
+            // Extends another branch: useful only if this device re-bases onto it.
+            return if self.is_member(&record.signer) {
+                Fate::Wait
+            } else {
+                Fate::Drop
+            };
         }
         if record.epoch > self.tip() {
             // The next epoch: only a record that can actually be adopted on the tip.
@@ -645,64 +805,20 @@ impl Ledger {
                 Fate::Wait
             };
         }
-        // A record for an epoch this device already adopted: it must extend the same parent,
-        // never come from a device its chain removed later (a backdated record), and otherwise
-        // count only while it may compete there.
-        if before.chain_hash != record.prev_chain_hash {
-            return if self.is_member(&record.signer) {
-                Fate::Wait
-            } else {
-                Fate::Drop
-            };
-        }
-        if self.removed_after(record.epoch).contains(&record.signer) {
-            Fate::Drop
-        } else if self.may_compete(record) {
+        if self.is_candidate(record, before, self.is_contest_at(record.epoch - 1)) {
             Fate::Store
-        } else if self.is_member(&record.signer) {
-            Fate::Wait
         } else {
-            Fate::Drop
+            Fate::Wait
         }
     }
 
-    /// Devices the adopted chain removed at epochs after `epoch`.
-    fn removed_after(&self, epoch: u64) -> BTreeSet<DeviceId> {
-        self.steps
-            .iter()
-            .filter(|s| s.epoch > epoch)
-            .flat_map(|s| s.revoked_here.iter().copied())
-            .collect()
+    fn is_contest_at(&self, epoch: u64) -> bool {
+        matches!(self.node(epoch), Some(Node::Contest(_)))
     }
 
-    /// Whether a record not adopted for its (already adopted) epoch may compete with the node
-    /// there: its signer is still a member now, or, while that epoch is still the tip, the
-    /// record removes the signer of the record adopted there (a counter-removal, judged as a
-    /// mutual removal). Once the mesh has moved past the epoch, a counter-removal from the
-    /// removed device is backdated and ignored, so it can never roll back later epochs. Once an
-    /// epoch is contested, only current members can add to it, so a removed device cannot keep
-    /// changing the contest.
-    fn may_compete(&self, record: &RemovalRecord) -> bool {
-        let Some(node) = self.node(record.epoch) else {
-            return true;
-        };
-        if self.removed_after(record.epoch).contains(&record.signer) {
-            return false;
-        }
-        if self.is_member(&record.signer) {
-            return true;
-        }
-        match node {
-            Node::Record(id) => {
-                record.epoch == self.tip()
-                    && record.is_remove()
-                    && self
-                        .removals
-                        .get(id)
-                        .is_some_and(|r| r.signer == record.target)
-            }
-            Node::Contest(_) => false,
-        }
+    /// The epoch at which the adopted chain removed `id`, if it did.
+    pub fn revoked_at(&self, id: &DeviceId) -> Option<u64> {
+        self.revoked_at.get(id).copied()
     }
 
     /// Recomputes every derived value from the checkpoint and the adopted chain, dropping the
@@ -710,6 +826,12 @@ impl Ledger {
     fn derive(&mut self) {
         let mut index = self.admission_index();
         let mut revoked = self.checkpoint.revoked.clone();
+        let mut revoked_at: BTreeMap<DeviceId, u64> = self
+            .checkpoint
+            .revoked
+            .iter()
+            .map(|id| (*id, self.checkpoint.epoch))
+            .collect();
         let first_active = self.closure(
             &mut index,
             self.checkpoint.members.clone(),
@@ -729,13 +851,13 @@ impl Ledger {
         for node in &self.chain {
             let prev = &steps[steps.len() - 1];
             let epoch = prev.epoch + 1;
+            let equivocators = self.equivocators(epoch, prev);
             let derived = match node {
                 Node::Record(id) => self.removals.get(id).map(|record| {
-                    let revoked_here: BTreeSet<DeviceId> = if record.is_remove() {
-                        BTreeSet::from([record.target])
-                    } else {
-                        BTreeSet::new()
-                    };
+                    let mut revoked_here = equivocators.clone();
+                    if record.is_remove() {
+                        revoked_here.insert(record.target);
+                    }
                     (
                         record.surviving.iter().copied().collect::<BTreeSet<_>>(),
                         *id,
@@ -744,20 +866,28 @@ impl Ledger {
                     )
                 }),
                 Node::Contest(ids) => {
-                    let signers: Option<BTreeSet<DeviceId>> = ids
-                        .iter()
-                        .map(|id| self.removals.get(id).map(|r| r.signer))
-                        .collect();
-                    signers.map(|signers| {
-                        let base: BTreeSet<DeviceId> =
-                            prev.active.difference(&signers).copied().collect();
-                        (base, contest_hash(ids), prev.secret_hash, signers)
+                    let records: Option<Vec<&RemovalRecord>> =
+                        ids.iter().map(|id| self.removals.get(id)).collect();
+                    records.map(|records| {
+                        (
+                            prev.active.clone(),
+                            contest_hash(ids),
+                            prev.secret_hash,
+                            contest_removes(&records, &equivocators),
+                        )
                     })
                 }
             };
             let Some((base, chain_hash, secret_hash, revoked_here)) = derived else {
                 break;
             };
+            let base: BTreeSet<DeviceId> = base
+                .into_iter()
+                .filter(|id| !revoked_here.contains(id))
+                .collect();
+            for id in &revoked_here {
+                revoked_at.entry(*id).or_insert(epoch);
+            }
             revoked.extend(revoked_here.iter().copied());
             let active = self.closure(&mut index, base, epoch, chain_hash, secret_hash, &revoked);
             steps.push(Step {
@@ -772,6 +902,22 @@ impl Ledger {
         self.chain.truncate(kept);
         self.steps = steps;
         self.revoked = revoked;
+        self.revoked_at = revoked_at;
+    }
+
+    /// Signers that stored two different records extending `prev` for `epoch`: an honest device
+    /// signs at most one there, so a signer that signed two equivocated and is removed.
+    fn equivocators(&self, epoch: u64, prev: &Step) -> BTreeSet<DeviceId> {
+        self.removal_keys
+            .iter()
+            .filter(|((signer, e, parent), n)| {
+                *e == epoch
+                    && *parent == prev.chain_hash
+                    && **n as usize >= MAX_PER_PARENT
+                    && prev.active.contains(signer)
+            })
+            .map(|((signer, _, _), _)| *signer)
+            .collect()
     }
 
     fn admission_index(&self) -> BTreeMap<u64, Vec<&AdmissionRecord>> {
@@ -780,6 +926,10 @@ impl Ledger {
             if !record.is_genesis() {
                 index.entry(record.epoch).or_default().push(record);
             }
+        }
+        // When an epoch fills up, the lowest device ids are admitted first, the same everywhere.
+        for records in index.values_mut() {
+            records.sort_by_key(|r| (r.device, r.admitted_by));
         }
         index
     }
@@ -820,8 +970,10 @@ impl Ledger {
     }
 
     /// Whether `record` can be adopted on top of the step for `epoch - 1` (see the module docs).
+    /// Nothing here depends on which device asks, so every device judges an epoch over the same
+    /// candidates.
     fn is_candidate(&self, record: &RemovalRecord, prev: &Step, prev_is_contest: bool) -> bool {
-        let structural = record.epoch == prev.epoch + 1
+        record.epoch == prev.epoch + 1
             && record.prev_chain_hash == prev.chain_hash
             && record.prev_hash == prev.secret_hash
             && prev.active.contains(&record.signer)
@@ -830,20 +982,7 @@ impl Ledger {
                 prev_is_contest
             } else {
                 prev.active.contains(&record.target)
-            };
-        if !structural {
-            return false;
-        }
-        // A device never adopts a record that would take it out of the mesh.
-        if prev.active.contains(&self.self_id) {
-            if record.is_remove() && record.target == self.self_id {
-                return false;
             }
-            if !record.keeps(&self.self_id) && !self.readmitted_after(record) {
-                return false;
-            }
-        }
-        true
     }
 
     /// Whether this device is admitted again in the epoch `record` opens.
@@ -863,9 +1002,37 @@ impl Ledger {
             })
     }
 
-    /// Adopts the best chain from the stored records: re-checks every adopted epoch against
-    /// competing records (re-basing when one wins), then extends the tip as far as records
-    /// allow. Folds epochs older than [`MAX_CHAIN_EPOCHS`] into the checkpoint.
+    /// The candidates for the epoch after `steps[k]`: stored records that extend it from a
+    /// signer that was a member there. A record from a signer removed at another epoch is never
+    /// stored in the first place ([`Ledger::removal_fate`]), so a removed device cannot backdate
+    /// history; a record stored before its signer was removed later stays a candidate, so a
+    /// removal never undoes the epochs before it.
+    fn candidates_at(
+        &self,
+        k: usize,
+        by_epoch: &BTreeMap<u64, Vec<(RecordId, RemovalRecord)>>,
+    ) -> Vec<(RecordId, RemovalRecord)> {
+        let Some(prev) = self.steps.get(k) else {
+            return Vec::new();
+        };
+        let epoch = prev.epoch + 1;
+        let prev_is_contest = k > 0 && matches!(self.chain.get(k - 1), Some(Node::Contest(_)));
+        by_epoch
+            .get(&epoch)
+            .map(|list| {
+                list.iter()
+                    .filter(|(_, r)| self.is_candidate(r, prev, prev_is_contest))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Adopts the best chain from the stored records: re-judges every adopted epoch over its
+    /// candidates (re-basing when the decision changes), then extends the tip as far as records
+    /// allow. Stops, without adopting anything, before an epoch whose decision would take this
+    /// device out of the mesh (it never falls back to a record that lost). Folds epochs older
+    /// than [`MAX_CHAIN_EPOCHS`] into the checkpoint.
     fn advance(&mut self) {
         let mut by_epoch: BTreeMap<u64, Vec<(RecordId, RemovalRecord)>> = BTreeMap::new();
         for (id, record) in &self.removals {
@@ -875,59 +1042,81 @@ impl Ledger {
                 .push((*id, record.clone()));
         }
         let mut conflicts = BTreeSet::new();
+        let mut stopped = false;
         let mut k = 0usize;
         while let Some(prev) = self.steps.get(k).cloned() {
             let epoch = prev.epoch + 1;
             if epoch >= MAX_REMOVAL_EPOCH {
                 break;
             }
-            let prev_is_contest = k > 0 && matches!(self.chain.get(k - 1), Some(Node::Contest(_)));
-            let candidates: Vec<&(RecordId, RemovalRecord)> = by_epoch
-                .get(&epoch)
-                .map(|list| {
-                    list.iter()
-                        .filter(|(_, r)| self.is_candidate(r, &prev, prev_is_contest))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let current = self.chain.get(k).cloned();
-            let admissible: Vec<&(RecordId, RemovalRecord)> = match &current {
-                None => candidates,
-                Some(node) => {
-                    let adopted: BTreeSet<RecordId> = match node {
-                        Node::Record(id) => BTreeSet::from([*id]),
-                        Node::Contest(ids) => ids.iter().copied().collect(),
-                    };
-                    candidates
-                        .into_iter()
-                        .filter(|(id, r)| adopted.contains(id) || self.may_compete(r))
-                        .collect()
-                }
-            };
-            if admissible.is_empty() {
-                // Nothing (any longer) extends this epoch.
+            let mut candidates = self.candidates_at(k, &by_epoch);
+            if candidates.is_empty() {
                 if self.chain.len() > k {
                     self.chain.truncate(k);
                     self.derive();
                 }
                 break;
             }
-            let (decision, contested) = decide(&admissible);
-            if contested {
-                conflicts.insert(epoch);
-            }
+            let equivocators = self.equivocators(epoch, &prev);
+            let (mut decision, mut contested) = decide(&candidates, &equivocators);
+            let current = self.chain.get(k).cloned();
             if current.as_ref() != Some(&decision) {
+                // The later epochs (and what they removed) go with the old decision: judge the
+                // epoch again with them gone, so the outcome is the same on every device.
                 self.chain.truncate(k);
-                self.chain.push(decision);
+                self.derive();
+                candidates = self.candidates_at(k, &by_epoch);
+                if candidates.is_empty() {
+                    break;
+                }
+                (decision, contested) = decide(&candidates, &equivocators);
+                self.chain.push(decision.clone());
                 self.derive();
                 if self.chain.len() <= k {
                     break;
                 }
             }
+            if self.removes_self(k, &decision) {
+                // Shown as a conflict: this device learns that the mesh moved on without it.
+                conflicts.insert(epoch);
+                self.chain.truncate(k);
+                self.derive();
+                stopped = true;
+                break;
+            }
+            if contested {
+                conflicts.insert(epoch);
+            }
             k += 1;
         }
         self.conflicts = conflicts;
+        self.stopped = stopped;
         self.fold();
+    }
+
+    /// Whether the mesh has decided an epoch that takes this device out: it stays at the epoch
+    /// before and must not sign anything more (it is no longer a member anywhere else).
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    /// Whether adopting `decision` (already derived as `steps[k + 1]`) takes this device out of
+    /// the mesh it was a member of, with no re-admission waiting.
+    fn removes_self(&self, k: usize, decision: &Node) -> bool {
+        let (Some(prev), Some(next)) = (self.steps.get(k), self.steps.get(k + 1)) else {
+            return false;
+        };
+        if !prev.active.contains(&self.self_id) || next.active.contains(&self.self_id) {
+            return false;
+        }
+        match decision {
+            Node::Record(id) => self.removals.get(id).is_none_or(|record| {
+                record.target == self.self_id
+                    || next.revoked_here.contains(&self.self_id)
+                    || !self.readmitted_after(record)
+            }),
+            Node::Contest(_) => true,
+        }
     }
 
     /// Folds adopted epochs beyond [`MAX_CHAIN_EPOCHS`] into the checkpoint.
@@ -955,6 +1144,7 @@ impl Ledger {
         self.removals.retain(|_, r| r.epoch > floor);
         self.admissions
             .retain(|_, a| a.epoch >= floor && !a.is_genesis());
+        self.rebuild_keys();
         self.derive();
         self.conflicts.retain(|e| *e > floor);
     }
@@ -972,14 +1162,62 @@ enum Fate {
     Drop,
 }
 
-/// The decision for one epoch among admissible candidates, and whether any was contested.
-fn decide(candidates: &[&(RecordId, RemovalRecord)]) -> (Node, bool) {
-    let targets: BTreeSet<DeviceId> = candidates
+/// Who a contested epoch removes: equivocators (signers with two records), honest signers that
+/// another honest record removes, and the targets of honest records nobody contested (a winner
+/// that only lost its secret because it kept an equivocator still removes its target).
+fn contest_removes(
+    records: &[&RemovalRecord],
+    equivocators: &BTreeSet<DeviceId>,
+) -> BTreeSet<DeviceId> {
+    let mut seen = BTreeSet::new();
+    let mut equivocated: BTreeSet<DeviceId> = equivocators.clone();
+    for r in records {
+        if !seen.insert(r.signer) {
+            equivocated.insert(r.signer);
+        }
+    }
+    let honest: Vec<&&RemovalRecord> = records
+        .iter()
+        .filter(|r| !equivocated.contains(&r.signer))
+        .collect();
+    let targets: BTreeSet<DeviceId> = honest
+        .iter()
+        .filter(|r| r.is_remove())
+        .map(|r| r.target)
+        .collect();
+    let mut removed = equivocated;
+    for r in &honest {
+        if targets.contains(&r.signer) {
+            removed.insert(r.signer);
+        } else if r.is_remove() {
+            removed.insert(r.target);
+        }
+    }
+    if removed.is_empty() {
+        removed.extend(records.iter().map(|r| r.signer));
+    }
+    removed
+}
+
+/// The decision for one epoch among its candidates, and whether any was contested.
+/// `equivocators` signed two records for this epoch: their records never win and remove no
+/// one, and they are removed themselves. Of the rest, a record whose signer another candidate
+/// removes is contested. The clean record with the lowest signer id (then target, then record
+/// id) wins; if none is clean, the epoch is contested and adopts no secret.
+fn decide(
+    candidates: &[(RecordId, RemovalRecord)],
+    equivocators: &BTreeSet<DeviceId>,
+) -> (Node, bool) {
+    let honest: Vec<&(RecordId, RemovalRecord)> = candidates
+        .iter()
+        .filter(|(_, r)| !equivocators.contains(&r.signer))
+        .collect();
+    let targets: BTreeSet<DeviceId> = honest
         .iter()
         .filter(|(_, r)| r.is_remove())
         .map(|(_, r)| r.target)
         .collect();
-    let clean: Vec<&&(RecordId, RemovalRecord)> = candidates
+    let clean: Vec<&&(RecordId, RemovalRecord)> = honest
         .iter()
         .filter(|(_, r)| !targets.contains(&r.signer))
         .collect();
@@ -988,9 +1226,26 @@ fn decide(candidates: &[&(RecordId, RemovalRecord)]) -> (Node, bool) {
         .into_iter()
         .min_by(|(aid, a), (bid, b)| (a.signer, a.target, aid).cmp(&(b.signer, b.target, bid)))
     {
+        // The winner keeps an equivocator, which may already hold its secret: the epoch adopts
+        // no secret after all, carrying the winner and the proof of equivocation, and the lowest
+        // survivor rotates again without the equivocator.
+        Some((id, winner)) if equivocators.iter().any(|eq| winner.keeps(eq)) => {
+            let mut ids: Vec<RecordId> = candidates
+                .iter()
+                .filter(|(rid, r)| rid == id || equivocators.contains(&r.signer))
+                .map(|(rid, _)| *rid)
+                .collect();
+            ids.sort_unstable();
+            (Node::Contest(ids), true)
+        }
         Some((id, _)) => (Node::Record(*id), contested),
         None => {
-            let mut ids: Vec<RecordId> = candidates.iter().map(|(id, _)| *id).collect();
+            let pool: Vec<&(RecordId, RemovalRecord)> = if honest.is_empty() {
+                candidates.iter().collect()
+            } else {
+                honest
+            };
+            let mut ids: Vec<RecordId> = pool.iter().map(|(id, _)| *id).collect();
             ids.sort_unstable();
             (Node::Contest(ids), true)
         }
@@ -1013,6 +1268,15 @@ mod tests {
         fn new(byte: u8) -> Self {
             Self {
                 key: SigningKey::from_bytes(&[byte; 32]),
+            }
+        }
+
+        /// One of many distinct devices (beyond the 256 a single byte gives).
+        fn numbered(n: u16) -> Self {
+            let mut seed = [0x5a; 32];
+            seed[..2].copy_from_slice(&n.to_be_bytes());
+            Self {
+                key: SigningKey::from_bytes(&seed),
             }
         }
 
@@ -1271,10 +1535,11 @@ mod tests {
             );
             assert!(!l.recovery_due());
         }
-        // A ignores the record that removes it, keeps its own secret, and refuses the recovery.
+        // A judges the epoch over the same records and sees that it is out: it stops before the
+        // epoch instead of adopting its own record (it never falls back to a losing one).
         on_a.merge(&[], &[by_t, by_a, recover]);
-        assert_eq!(on_a.tip(), 1);
-        assert_eq!(on_a.new_secret_hash(1), Some(secret_hash(&[7; 32])));
+        assert_eq!(on_a.tip(), 0);
+        assert_eq!(on_a.new_secret_hash(1), None);
         // A recovery cannot follow an ordinary epoch.
         let mut plain = ledger(&b, &all);
         let bogus = b.record(
@@ -1321,84 +1586,6 @@ mod tests {
             on_b.record_at(1).map(|r| r.id().ok()),
             Some(first.id().ok())
         );
-    }
-
-    #[test]
-    fn a_removed_device_cannot_pad_storage_or_churn_a_contest() {
-        let mut devs = sorted(vec![Dev::new(1), Dev::new(2), Dev::new(3), Dev::new(4)]);
-        let t = devs.remove(0);
-        let (a, c) = (devs.remove(0), devs.remove(0));
-        let all = [&a, &c, &t];
-        let mut on_c = ledger(&c, &all);
-        let base = on_c.clone();
-        let by_a = a.remove(&base, t.id(), 7);
-        let by_t = t.remove(&base, a.id(), 8);
-        on_c.merge(&[], &[by_a, by_t]);
-        assert!(on_c.tip_is_contest());
-        let chain = on_c.chain().to_vec();
-        let stored = on_c.removals().count();
-        // T keeps sending fresh counter-removals for the contested epoch: none is stored and
-        // the contest (and its chain hash) stays as it was.
-        let more: Vec<RemovalRecord> = (20..40).map(|i| t.remove(&base, a.id(), i)).collect();
-        let merged = on_c.merge(&[], &more);
-        assert!(merged.removals.is_empty());
-        assert_eq!(on_c.chain(), chain.as_slice());
-        assert_eq!(on_c.removals().count(), stored);
-        // Nor can it fill storage with admissions into the epoch it was still a member in.
-        let sybils: Vec<AdmissionRecord> =
-            (50..60).map(|i| t.admit(&base, Dev::new(i).id())).collect();
-        assert!(on_c.merge(&sybils, &[]).admissions.is_empty());
-        assert_eq!(on_c.admissions().count(), 0);
-    }
-
-    #[test]
-    fn a_counter_removal_after_the_mesh_moved_on_rolls_nothing_back() {
-        let mut devs = sorted(vec![Dev::new(1), Dev::new(2), Dev::new(3), Dev::new(4)]);
-        let t = devs.remove(0);
-        let (a, b, m) = (devs.remove(0), devs.remove(0), devs.remove(0));
-        let mut on_b = ledger(&b, &[&a, &b, &m, &t]);
-        let base = on_b.clone();
-        let by_a = a.remove(&on_b, t.id(), 5);
-        on_b.merge(&[], &[by_a]);
-        let next = a.remove(&on_b, m.id(), 6);
-        on_b.merge(&[], std::slice::from_ref(&next));
-        assert_eq!(on_b.tip(), 2);
-        // T's counter-removal of A for epoch 1 arrives only now: it is backdated.
-        let counter = t.remove(&base, a.id(), 9);
-        let merged = on_b.merge(&[], &[counter]);
-        assert!(merged.removals.is_empty() && !merged.chain_changed);
-        assert_eq!(on_b.tip(), 2);
-        assert!(on_b.is_member(&a.id()) && !on_b.tip_is_contest());
-        assert!(on_b.conflicts().is_empty());
-    }
-
-    #[test]
-    fn a_member_cannot_fill_storage_with_records_or_admissions() {
-        let (a, b, t) = (Dev::new(1), Dev::new(2), Dev::new(3));
-        let mut on_b = ledger(&b, &[&a, &b, &t]);
-        // T signs many competing records for the next epoch: one is kept.
-        let flood: Vec<RemovalRecord> = (10..60).map(|i| t.remove(&on_b, a.id(), i)).collect();
-        on_b.merge(&[], &flood);
-        assert_eq!(on_b.removals().filter(|r| r.signer == t.id()).count(), 1);
-        // And admissions that change nothing (the same device again) are not stored.
-        let mut on_a = ledger(&a, &[&a, &b, &t]);
-        let new = Dev::new(70).id();
-        let again: Vec<AdmissionRecord> = (0..20)
-            .map(|i| {
-                AdmissionRecord::sign(
-                    &a.key,
-                    new,
-                    0,
-                    on_a.tip_secret_hash(),
-                    on_a.tip_chain_hash(),
-                    i,
-                )
-                .unwrap_or_else(|_| unreachable!())
-            })
-            .collect();
-        on_a.merge(&again, &[]);
-        assert_eq!(on_a.admissions().count(), 1);
-        assert!(on_a.is_member(&new));
     }
 
     #[test]
@@ -1514,13 +1701,16 @@ mod tests {
     }
 
     #[test]
-    fn a_record_that_would_remove_this_device_is_ignored_here() {
+    fn a_record_that_would_remove_this_device_is_never_adopted_here() {
         let (a, b, c) = (Dev::new(1), Dev::new(2), Dev::new(3));
         let mut on_b = ledger(&b, &[&a, &b, &c]);
         let targets_b = a.remove(&on_b, b.id(), 4);
+        on_b.merge(&[], &[targets_b]);
+        assert_eq!(on_b.tip(), 0);
         // Omitting B without naming it is the same as removing it, from B's point of view.
+        let mut on_b = ledger(&b, &[&a, &b, &c]);
         let omits_b = a.record(&on_b, KIND_REMOVE, c.id(), vec![a.id()], 5);
-        on_b.merge(&[], &[targets_b, omits_b.clone()]);
+        on_b.merge(&[], std::slice::from_ref(&omits_b));
         assert_eq!(on_b.tip(), 0);
         // But a record that left B out, followed by B's re-admission, is fine.
         let mut on_a = ledger(&a, &[&a, &b, &c]);
@@ -1529,5 +1719,423 @@ mod tests {
         on_b.merge(&[readmit], &[]);
         assert_eq!(on_b.tip(), 1);
         assert!(on_b.is_member(&b.id()) && !on_b.is_member(&c.id()));
+    }
+
+    #[test]
+    fn a_flood_on_one_parent_proves_equivocation_and_never_wins() {
+        let (a, b, t) = (Dev::new(1), Dev::new(2), Dev::new(3));
+        let mut on_b = ledger(&b, &[&a, &b, &t]);
+        // T signs many competing records for the next epoch: two are kept, which is proof
+        // enough that it equivocated; it is removed and its records remove no one.
+        let flood: Vec<RemovalRecord> = (10..60).map(|i| t.remove(&on_b, a.id(), i)).collect();
+        on_b.merge(&[], &flood);
+        assert_eq!(on_b.removals().filter(|r| r.signer == t.id()).count(), 2);
+        assert!(on_b.is_revoked(&t.id()));
+        assert!(on_b.is_member(&a.id()) && on_b.is_member(&b.id()));
+        // And admissions that change nothing (the same device again) are not stored.
+        let mut on_a = ledger(&a, &[&a, &b, &t]);
+        let new = Dev::new(70).id();
+        let again: Vec<AdmissionRecord> = (0..20)
+            .map(|i| {
+                AdmissionRecord::sign(
+                    &a.key,
+                    new,
+                    0,
+                    on_a.tip_secret_hash(),
+                    on_a.tip_chain_hash(),
+                    i,
+                )
+                .unwrap_or_else(|_| unreachable!())
+            })
+            .collect();
+        on_a.merge(&again, &[]);
+        assert_eq!(on_a.admissions().count(), 1);
+        assert!(on_a.is_member(&new));
+    }
+
+    #[test]
+    fn equivocation_is_judged_the_same_whatever_the_arrival_order() {
+        let (x, a, c, d1, d2) = (
+            Dev::new(1),
+            Dev::new(2),
+            Dev::new(3),
+            Dev::new(4),
+            Dev::new(5),
+        );
+        let all = [&x, &a, &c, &d1, &d2];
+        let base = ledger(&d1, &all);
+        let x_a = x.remove(&base, a.id(), 6);
+        let x_c = x.remove(&base, c.id(), 7);
+        let a_x = a.remove(&base, x.id(), 8);
+        for honest in [false, true] {
+            let mut on_d1 = ledger(&d1, &all);
+            let mut on_d2 = ledger(&d2, &all);
+            on_d1.merge(&[], std::slice::from_ref(&x_a));
+            on_d2.merge(&[], std::slice::from_ref(&x_c));
+            if honest {
+                on_d1.merge(&[], std::slice::from_ref(&a_x));
+            }
+            on_d1.merge(&[], std::slice::from_ref(&x_c));
+            on_d2.merge(&[], std::slice::from_ref(&x_a));
+            if honest {
+                on_d2.merge(&[], std::slice::from_ref(&a_x));
+            }
+            for l in [&on_d1, &on_d2] {
+                assert!(l.is_revoked(&x.id()), "honest={honest}");
+                assert!(
+                    l.is_member(&a.id()) && l.is_member(&c.id()),
+                    "honest={honest}"
+                );
+                assert_eq!(l.tip(), 1);
+            }
+            assert_eq!(on_d1.chain(), on_d2.chain());
+            if honest {
+                // The honest removal of the equivocator wins outright.
+                assert_eq!(on_d1.record_at(1).map(|r| r.signer), Some(a.id()));
+            } else {
+                assert!(on_d1.tip_is_contest());
+            }
+        }
+    }
+
+    #[test]
+    fn every_device_judges_the_same_candidates_when_an_admission_was_missed() {
+        // B admits C; A, offline, removes T without knowing C; T answers by removing A (keeping
+        // C), or by removing B.
+        let mut devs = sorted(vec![Dev::new(1), Dev::new(2), Dev::new(3), Dev::new(4)]);
+        let (a, b, c, t) = (
+            devs.remove(0),
+            devs.remove(0),
+            devs.remove(0),
+            devs.remove(0),
+        );
+        let start = [&a, &b, &t];
+        let unaware = ledger(&a, &start);
+        let mut aware = ledger(&b, &start);
+        let admit_c = b.admit(&aware, c.id());
+        aware.merge(std::slice::from_ref(&admit_c), &[]);
+        let r_a = a.remove(&unaware, t.id(), 5);
+        for t_removes_a in [true, false] {
+            let r_t = if t_removes_a {
+                t.remove(&aware, a.id(), 6)
+            } else {
+                t.remove(&aware, b.id(), 6)
+            };
+            let mut on_b = ledger(&b, &start);
+            let mut on_c = ledger(&c, &start);
+            for l in [&mut on_b, &mut on_c] {
+                l.merge(std::slice::from_ref(&admit_c), &[r_t.clone(), r_a.clone()]);
+            }
+            if t_removes_a {
+                // A mutual removal: both devices agree on the contest and keep C.
+                for l in [&on_b, &on_c] {
+                    assert!(l.tip_is_contest());
+                    assert_eq!(l.members(), &set(&[&b, &c]));
+                }
+            } else {
+                // A's record wins everywhere. It leaves C out, so C stops before the epoch: it
+                // never adopts T's losing record instead.
+                assert_eq!(on_b.record_at(1).map(|r| r.signer), Some(a.id()));
+                assert_eq!(on_c.tip(), 0);
+                // Once B admits C again on top, C follows.
+                let readmit = b.admit(&on_b, c.id());
+                on_c.merge(&[readmit], &[]);
+                assert_eq!(on_c.record_at(1).map(|r| r.signer), Some(a.id()));
+                assert!(on_c.is_member(&c.id()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_removed_honest_survivor_stops_instead_of_splitting() {
+        // C sorts below A. A removes B, C removes T, B removes C, all at once.
+        let mut devs = sorted(vec![
+            Dev::new(1),
+            Dev::new(2),
+            Dev::new(3),
+            Dev::new(4),
+            Dev::new(5),
+        ]);
+        let (c, a, b, d, t) = (
+            devs.remove(0),
+            devs.remove(0),
+            devs.remove(0),
+            devs.remove(0),
+            devs.remove(0),
+        );
+        let all = [&a, &b, &c, &d, &t];
+        let base = ledger(&d, &all);
+        let r_a = a.remove(&base, b.id(), 1);
+        let r_c = c.remove(&base, t.id(), 2);
+        let r_b = b.remove(&base, c.id(), 3);
+        let records = [r_b.clone(), r_c, r_a];
+        for me in [&a, &c, &d, &t] {
+            let mut l = ledger(me, &all);
+            l.merge(&[], &records);
+            assert_eq!(l.record_at(1).map(|r| r.signer), Some(a.id()));
+        }
+        // On B the same decision removes B: it stops, and never adopts its own record.
+        let mut on_b = ledger(&b, &all);
+        on_b.merge(&[], &records);
+        assert_eq!(on_b.tip(), 0);
+        assert_ne!(on_b.record_at(1).map(|r| r.id().ok()), Some(r_b.id().ok()));
+    }
+
+    #[test]
+    fn a_removal_cycle_settles_on_one_contest_in_any_order() {
+        let (a, b, c, d) = (Dev::new(1), Dev::new(2), Dev::new(3), Dev::new(4));
+        let all = [&a, &b, &c, &d];
+        let base = ledger(&d, &all);
+        let records = [
+            a.remove(&base, b.id(), 5),
+            b.remove(&base, c.id(), 6),
+            c.remove(&base, a.id(), 7),
+        ];
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        let mut chains = Vec::new();
+        for order in orders {
+            let mut on_d = ledger(&d, &all);
+            for i in order {
+                on_d.merge(&[], std::slice::from_ref(&records[i]));
+            }
+            assert!(on_d.tip_is_contest());
+            assert_eq!(on_d.members(), &set(&[&d]));
+            chains.push(on_d.chain().to_vec());
+        }
+        assert!(chains.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    #[test]
+    fn a_late_counter_removal_rejudges_its_epoch_past_a_stale_tip() {
+        // X removes A, then B on top, and reaches stale S first. A's removal of X for the same
+        // epoch arrives later: the epoch is judged again (a mutual removal) and X's later epoch
+        // goes with it.
+        let (x, a, b, s) = (Dev::new(1), Dev::new(2), Dev::new(3), Dev::new(4));
+        let all = [&x, &a, &b, &s];
+        let base = ledger(&s, &all);
+        let x_a = x.remove(&base, a.id(), 5);
+        let mut x_view = ledger(&x, &all);
+        x_view.merge(&[], std::slice::from_ref(&x_a));
+        let x_b = x.remove(&x_view, b.id(), 6);
+        let a_x = a.remove(&base, x.id(), 7);
+        let mut on_s = ledger(&s, &all);
+        on_s.merge(&[], &[x_a, x_b]);
+        assert_eq!(on_s.tip(), 2);
+        on_s.merge(&[], &[a_x]);
+        assert_eq!(on_s.tip(), 1);
+        assert!(on_s.tip_is_contest());
+        assert!(on_s.is_revoked(&x.id()) && on_s.is_revoked(&a.id()));
+        assert!(on_s.is_member(&b.id()));
+        assert!(on_s.conflicts().contains(&1));
+    }
+
+    #[test]
+    fn a_joiner_gets_its_admission_even_after_hundreds_of_others() {
+        let (a, b) = (Dev::new(1), Dev::new(2));
+        let mut l = ledger(&a, &[&a, &b]);
+        let mut n: u16 = 0;
+        for epoch in 0..60u8 {
+            let mut dummies = Vec::new();
+            for _ in 0..5 {
+                dummies.push(Dev::numbered(n));
+                n += 1;
+            }
+            let admits: Vec<AdmissionRecord> =
+                dummies.iter().map(|d| a.admit(&l, d.id())).collect();
+            l.merge(&admits, &[]);
+            // Each epoch removes one and leaves the others out of the surviving set.
+            let removal = a.record(
+                &l,
+                KIND_REMOVE,
+                dummies[0].id(),
+                vec![a.id(), b.id()],
+                epoch,
+            );
+            l.merge(&[], &[removal]);
+        }
+        assert!(l.admissions().count() > MAX_ADMISSION_RECORDS);
+        let j = Dev::numbered(9999);
+        let admit_j = a.admit(&l, j.id());
+        l.merge(&[admit_j], &[]);
+        let needed = l.needed_admissions(Some(&j.id()));
+        assert_eq!(needed.first().map(|r| r.device), Some(j.id()));
+        let (admissions, removals) = l.export();
+        assert!(admissions.iter().any(|r| r.device == j.id()));
+        let mut on_b = ledger(&b, &[&a, &b]);
+        on_b.merge(&admissions, &removals);
+        assert_eq!(on_b.tip(), l.tip());
+        assert!(on_b.is_member(&j.id()));
+    }
+
+    /// Merges nothing, then rebuilds from what would be stored: the state must not move.
+    fn settled(l: &mut Ledger, me: &Dev) -> Ledger {
+        for _ in 0..3 {
+            l.merge(&[], &[]);
+        }
+        Ledger::restore(
+            me.id(),
+            l.checkpoint().clone(),
+            l.chain().to_vec(),
+            l.admissions().cloned().collect(),
+            l.removals().cloned().collect(),
+        )
+    }
+
+    #[test]
+    fn a_removal_by_a_device_removed_later_stays_adopted() {
+        // A removes B at epoch 1; C removes A at epoch 2.
+        let (a, b, c, d) = (Dev::new(1), Dev::new(2), Dev::new(3), Dev::new(4));
+        let all = [&a, &b, &c, &d];
+        let mut on_d = ledger(&d, &all);
+        let a_b = a.remove(&on_d, b.id(), 5);
+        on_d.merge(&[], &[a_b]);
+        let c_a = c.remove(&on_d, a.id(), 6);
+        on_d.merge(&[], &[c_a]);
+        assert_eq!(on_d.tip(), 2);
+        let restored = settled(&mut on_d, &d);
+        for l in [&on_d, &restored] {
+            assert_eq!(l.tip(), 2);
+            assert!(l.is_revoked(&a.id()) && l.is_revoked(&b.id()));
+            assert_eq!(l.new_secret_hash(1), Some(secret_hash(&[5; 32])));
+            assert_eq!(l.new_secret_hash(2), Some(secret_hash(&[6; 32])));
+        }
+    }
+
+    #[test]
+    fn a_recovery_by_a_device_removed_later_stays_adopted() {
+        let mut devs = sorted(vec![Dev::new(1), Dev::new(2), Dev::new(3), Dev::new(4)]);
+        let (r, c, a, t) = (
+            devs.remove(0),
+            devs.remove(0),
+            devs.remove(0),
+            devs.remove(0),
+        );
+        let all = [&r, &c, &a, &t];
+        let mut on_c = ledger(&c, &all);
+        let base = on_c.clone();
+        let a_t = a.remove(&base, t.id(), 5);
+        let t_a = t.remove(&base, a.id(), 6);
+        on_c.merge(&[], &[a_t, t_a]);
+        assert!(on_c.tip_is_contest());
+        // R, the lowest survivor, recovers; then C removes R.
+        let recover = r.record(
+            &on_c,
+            KIND_RECOVER,
+            [0; 32],
+            on_c.members().iter().copied().collect(),
+            7,
+        );
+        on_c.merge(&[], &[recover]);
+        let c_r = c.remove(&on_c, r.id(), 8);
+        on_c.merge(&[], &[c_r]);
+        assert_eq!(on_c.tip(), 3);
+        let restored = settled(&mut on_c, &c);
+        for l in [&on_c, &restored] {
+            assert_eq!(l.tip(), 3);
+            assert_eq!(l.new_secret_hash(2), Some(secret_hash(&[7; 32])));
+            assert!(l.is_revoked(&r.id()) && l.is_revoked(&a.id()) && l.is_revoked(&t.id()));
+        }
+    }
+
+    #[test]
+    fn a_long_chain_with_contests_arrives_in_one_merge() {
+        let mut devs = sorted(vec![Dev::new(1), Dev::new(2)]);
+        let (a, b) = (devs.remove(0), devs.remove(0));
+        let mut l = ledger(&a, &[&a, &b]);
+        let mut n: u16 = 0;
+        let mut next = || {
+            n += 1;
+            Dev::numbered(n)
+        };
+        let mut contests = 0;
+        while l.chain().len() < MAX_CHAIN_EPOCHS {
+            let epoch = l.chain().len();
+            if contests < 3 && epoch % 20 == 5 && l.chain().len() + 2 <= MAX_CHAIN_EPOCHS {
+                // Two newcomers remove each other; A, the lowest member, recovers.
+                let (x, y) = (next(), next());
+                let admits = [a.admit(&l, x.id()), a.admit(&l, y.id())];
+                l.merge(&admits, &[]);
+                let (x_y, y_x) = (x.remove(&l, y.id(), 1), y.remove(&l, x.id(), 2));
+                l.merge(&[], &[x_y, y_x]);
+                assert!(l.tip_is_contest());
+                let recover = a.record(
+                    &l,
+                    KIND_RECOVER,
+                    [0; 32],
+                    l.members().iter().copied().collect(),
+                    3,
+                );
+                l.merge(&[], &[recover]);
+                contests += 1;
+            } else {
+                let d = next();
+                let admit = a.admit(&l, d.id());
+                l.merge(&[admit], &[]);
+                let removal = a.remove(&l, d.id(), 4);
+                l.merge(&[], &[removal]);
+            }
+        }
+        assert_eq!(contests, 3);
+        assert_eq!(l.chain().len(), MAX_CHAIN_EPOCHS);
+        let records = l.chain_records();
+        assert!(records.len() >= MAX_CHAIN_EPOCHS + 3, "{}", records.len());
+        // An epoch-0 member catches up in one merge, every chain record kept.
+        let (admissions, removals) = l.export();
+        let mut on_b = ledger(&b, &[&a, &b]);
+        on_b.merge(&admissions, &removals);
+        assert_eq!(on_b.tip(), l.tip());
+        assert_eq!(on_b.chain(), l.chain());
+        // So does a joiner, from the inviter's checkpoint and grant.
+        let j = Dev::numbered(9000);
+        let admit_j = a.admit(&l, j.id());
+        l.merge(&[admit_j], &[]);
+        let mut on_j = Ledger::new(j.id(), l.checkpoint().clone());
+        on_j.merge(&l.needed_admissions(Some(&j.id())), &l.chain_records());
+        assert_eq!(on_j.tip(), l.tip());
+        assert!(on_j.is_member(&j.id()));
+    }
+
+    #[test]
+    fn a_winner_that_keeps_an_equivocator_adopts_no_secret() {
+        let mut devs = sorted(vec![Dev::new(1), Dev::new(2), Dev::new(3), Dev::new(4)]);
+        let (a, c, b, x) = (
+            devs.remove(0),
+            devs.remove(0),
+            devs.remove(0),
+            devs.remove(0),
+        );
+        let all = [&a, &b, &c, &x];
+        let base = ledger(&c, &all);
+        // A removes B keeping X; X (which got A's secret) signs two records for the epoch.
+        let a_b = a.remove(&base, b.id(), 5);
+        assert!(a_b.keeps(&x.id()));
+        let x1 = x.remove(&base, c.id(), 6);
+        let x2 = x.remove(&base, a.id(), 7);
+        let mut on_c = ledger(&c, &all);
+        on_c.merge(&[], std::slice::from_ref(&a_b));
+        assert_eq!(on_c.new_secret_hash(1), Some(a_b.new_hash));
+        on_c.merge(&[], &[x1.clone(), x2.clone()]);
+        assert!(on_c.tip_is_contest());
+        assert_eq!(on_c.new_secret_hash(1), None, "A's secret is dropped");
+        // B (A's target) and X (the equivocator) are out; A and C stay.
+        assert!(on_c.is_revoked(&b.id()) && on_c.is_revoked(&x.id()));
+        assert_eq!(on_c.members(), &set(&[&a, &c]));
+        // The proof travels with the chain, and A (the lowest) owes the recovery.
+        let carried = on_c.chain_records();
+        assert!(carried.contains(&x1) && carried.contains(&x2) && carried.contains(&a_b));
+        let on_a = {
+            let mut l = ledger(&a, &all);
+            l.merge(&[], &[a_b, x1, x2]);
+            l
+        };
+        assert!(on_a.recovery_due());
+        assert!(!on_c.recovery_due());
     }
 }

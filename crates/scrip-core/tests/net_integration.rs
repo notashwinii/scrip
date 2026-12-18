@@ -1611,8 +1611,8 @@ async fn a_counter_removal_never_hands_over_the_secret_and_the_survivor_recovers
         assert!(!is_member(&b, &a_id).await?);
         assert!(!is_member(&b, &t_id).await?);
         assert!(with_engine(&b.engine, |e| Ok(e.has_removal_conflict())).await?);
-        // A ignored T's record (it removes A): A kept its own secret, and in this two-device view
-        // T is out.
+        // A never saw T's record (B tells a removed device nothing), so it still holds its own
+        // secret and, in its view, T is out.
         assert_eq!(mesh_secret(&a).await?, s_a);
         assert!(!is_member(&a, &t_id).await?);
         assert!(t.node.sync_with(b.node.addr()).await.is_err());
@@ -1651,5 +1651,80 @@ async fn a_hello_larger_than_the_handshake_limit_still_syncs() -> Result<()> {
         with_engine(&b.engine, |e| Ok(e.scratchpad())).await?,
         "edit 6999"
     );
+    Ok(())
+}
+
+/// A and T remove each other in a mesh of two. Each ends out of the mesh it judged: A stops,
+/// warns, uploads nothing, and T gets nothing A added afterwards, however often it connects.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_two_device_mutual_removal_leaks_nothing_new() -> Result<()> {
+    let a = peer("a").await?;
+    let t = peer("t").await?;
+    t.node.join(&a.node.invite().await?, &approve_all()).await?;
+    let t_id = node_id(&t).await;
+    let (a_id, t_hex) = (node_id(&a).await, t_id.clone());
+    let (_, by_a) =
+        with_engine(&a.engine, move |e| e.remove_device(&t_hex, &a_id, now_ms())).await?;
+    let (a_id, t_hex) = (node_id(&a).await, t_id.clone());
+    let (_, by_t) =
+        with_engine(&t.engine, move |e| e.remove_device(&a_id, &t_hex, now_ms())).await?;
+    // Each learns the other's record (T presents its own to A): both judge a mutual removal,
+    // stop before it, and so see each other as members of the epoch before again.
+    with_engine(&a.engine, move |e| e.merge_ledger(&[], &[by_t])).await?;
+    with_engine(&t.engine, move |e| e.merge_ledger(&[], &[by_a])).await?;
+    let after = add(&a, "after the removal").await?;
+    for _ in 0..2 {
+        assert!(t.node.sync_with(a.node.addr()).await.is_err());
+    }
+    assert_eq!(text(&t, &after.id).await.ok().flatten(), None);
+    let (stopped, conflict, upload, serves) = with_engine(&a.engine, move |e| {
+        Ok((
+            e.is_stopped(),
+            e.has_removal_conflict(),
+            e.spool_upload_allowed(),
+            // What the file gate checks before serving a byte.
+            e.is_device(&t_id) && !e.is_stopped(),
+        ))
+    })
+    .await?;
+    assert!(
+        stopped && conflict && !upload && !serves,
+        "{stopped} {conflict} {upload} {serves}"
+    );
+    // A's own outbound syncs share nothing either.
+    assert!(a.node.sync_with(t.node.addr()).await.is_err());
+    assert_eq!(text(&t, &after.id).await.ok().flatten(), None);
+    Ok(())
+}
+
+/// B admits C while A, not knowing C, removes T and leaves C out. C stops on A's record alone,
+/// and resumes once B's re-admission reaches it through an ordinary sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joiner_left_out_by_a_concurrent_removal_resumes_once_admitted_again() -> Result<()> {
+    let a = peer("a").await?;
+    let b = peer("b").await?;
+    let t = peer("t").await?;
+    b.node.join(&a.node.invite().await?, &approve_all()).await?;
+    t.node.join(&a.node.invite().await?, &approve_all()).await?;
+    a.node.sync_with(b.node.addr()).await?;
+    let c = peer("c").await?;
+    c.node.join(&b.node.invite().await?, &approve_all()).await?;
+    let c_id = node_id(&c).await;
+    // A has not heard of C.
+    assert!(!is_member(&a, &c_id).await?);
+    let a_id = node_id(&a).await;
+    let t_id = node_id(&t).await;
+    let (_, removal) =
+        with_engine(&a.engine, move |e| e.remove_device(&t_id, &a_id, now_ms())).await?;
+    with_engine(&c.engine, move |e| e.merge_ledger(&[], &[removal])).await?;
+    assert!(with_engine(&c.engine, |e| Ok(e.is_stopped())).await?);
+    // B learns the removal (and admits C again on top of it); C hears that from B.
+    a.node.sync_with(b.node.addr()).await?;
+    let report = c.node.sync_with(b.node.addr()).await?;
+    assert!(report.state_matches || report.crdt_changed);
+    assert!(!with_engine(&c.engine, |e| Ok(e.is_stopped())).await?);
+    assert!(is_member(&c, &c_id).await?);
+    assert_eq!(mesh_epoch(&c).await?, 1);
+    assert_eq!(mesh_secret(&c).await?, mesh_secret(&b).await?);
     Ok(())
 }

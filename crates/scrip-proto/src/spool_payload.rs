@@ -3,7 +3,9 @@
 //! Sealing an envelope only needs the mesh secret, which an ex-member or a stolen device may
 //! still hold. So every payload is also signed with the sending device's own Ed25519 identity
 //! key (its iroh secret key, the key behind its `EndpointId`), and receivers check both the
-//! signature and that the signer is listed in the mesh's `devices` before applying anything.
+//! signature and that the signer is a current member of their signed membership ledger before
+//! applying anything (a removed signer's removal records are the one thing still read, for the
+//! epoch it was removed in).
 //!
 //! Layout (inside the envelope's padded plaintext):
 //!

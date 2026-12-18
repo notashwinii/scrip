@@ -173,7 +173,7 @@ async fn an_interrupted_leave_is_finished_on_start() -> Result<()> {
         let mut engine = Engine::open(dir.path(), "phone")?;
         let phone_id = hex::encode(engine.self_id()?);
         laptop.admit(&phone_id, "phone", now_ms())?;
-        let grant = laptop.pairing_grant()?;
+        let grant = laptop.pairing_grant(Some(&phone_id))?;
         engine.join_mesh(&grant, &laptop_id, "laptop", now_ms())?;
         assert!(engine.is_paired());
         engine.add(

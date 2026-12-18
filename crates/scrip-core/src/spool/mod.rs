@@ -334,14 +334,14 @@ struct Identity {
 }
 
 async fn identity(engine: &SharedEngine) -> Result<Identity> {
-    let (mesh, epoch, node) = with_engine(engine, |e| {
-        Ok((
-            e.mesh_secret()?,
-            e.mesh_epoch(),
-            zeroize::Zeroizing::new(e.node_secret()?),
-        ))
-    })
-    .await?;
+    with_engine(engine, identity_of).await
+}
+
+/// This device's spool identity, read from the engine in the caller's own engine call.
+fn identity_of(e: &mut crate::engine::Engine) -> Result<Identity> {
+    let mesh = e.mesh_secret()?;
+    let epoch = e.mesh_epoch();
+    let node = zeroize::Zeroizing::new(e.node_secret()?);
     let device = iroh::SecretKey::from_bytes(&node);
     Ok(Identity {
         keys: MeshSecret::spool_keys(&mesh, epoch),
@@ -741,19 +741,24 @@ impl Spool {
     /// ledger is ahead of the secret this device holds.
     pub async fn push(&self, engine: &SharedEngine, blobs: &BlobStore) -> Result<PushReport> {
         self.check_backoff()?;
-        if !with_engine(engine, |e| Ok(e.spool_upload_allowed())).await? {
-            // The ledger moved past the secret this device holds: nothing new is sealed with a
-            // secret a removed device may still hold.
-            return Ok(PushReport::default());
-        }
-        let id = identity(engine).await?;
-        let target = self.url().target(id.keys.epoch);
+        let url = self.url().clone();
         let budget = MAX_ENVELOPES_PER_PUSH * (MAX_BODY_LEN - BODY_MARGIN);
-        let outbox = with_engine(engine, {
-            let target = target.clone();
-            move |e| e.spool_outbox(&target, now_ms(), true, budget)
+        // One engine call: the check, the key and the outbox all see the same epoch.
+        let ready = with_engine(engine, move |e| {
+            if !e.spool_upload_allowed() {
+                return Ok(None);
+            }
+            let id = identity_of(e)?;
+            let target = url.target(id.keys.epoch);
+            let outbox = e.spool_outbox(&target, now_ms(), true, budget)?;
+            Ok(Some((id, target, outbox)))
         })
         .await?;
+        // The ledger moved past the secret this device holds: nothing new is sealed with a
+        // secret a removed device may still hold.
+        let Some((id, target, outbox)) = ready else {
+            return Ok(PushReport::default());
+        };
         self.push_outbox(engine, blobs, id, target, outbox).await
     }
 
@@ -767,19 +772,21 @@ impl Spool {
         pending: crate::engine::Outbox,
     ) -> Result<PushReport> {
         self.check_backoff()?;
-        if !with_engine(engine, |e| Ok(e.spool_upload_allowed())).await? {
-            // The ledger moved past the secret this device holds: nothing new is sealed with a
-            // secret a removed device may still hold.
-            return Ok(PushReport::default());
-        }
-        let id = identity(engine).await?;
-        let target = self.url().target(id.keys.epoch);
+        let url = self.url().clone();
         let budget = MAX_ENVELOPES_PER_PUSH * (MAX_BODY_LEN - BODY_MARGIN);
-        let outbox = with_engine(engine, {
-            let target = target.clone();
-            move |e| e.spool_upgrade_refresh(pending, &target, now_ms(), budget)
+        let ready = with_engine(engine, move |e| {
+            if !e.spool_upload_allowed() {
+                return Ok(None);
+            }
+            let id = identity_of(e)?;
+            let target = url.target(id.keys.epoch);
+            let outbox = e.spool_upgrade_refresh(pending, &target, now_ms(), budget)?;
+            Ok(Some((id, target, outbox)))
         })
         .await?;
+        let Some((id, target, outbox)) = ready else {
+            return Ok(PushReport::default());
+        };
         self.push_outbox(engine, blobs, id, target, outbox).await
     }
 
@@ -1254,9 +1261,27 @@ impl Spool {
         }
         let sender_hex = hex::encode(sender);
         let check = sender_hex.clone();
-        let member = with_engine(engine, move |e| Ok(e.is_device(&check)))
-            .await
-            .map_err(|e| Outcome::Failed(e.to_string()))?;
+        // A removed sender's notice may still carry the removal it made in the epoch it was
+        // removed in (a counter-removal judged with the one that removed it), exactly as a
+        // ledger-only sync would deliver it: only its removal records are read, nothing else.
+        // Admissions it carries are read too (an honest notice's surviving set may rest on one
+        // by a member that is still in); one signed by a removed device is still refused.
+        let (admissions, removals) = if body.removals.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            (body.admissions.clone(), body.removals.clone())
+        };
+        let member = with_engine(engine, move |e| {
+            if e.is_device(&check) {
+                return Ok(true);
+            }
+            if e.is_revoked(&check) && !removals.is_empty() {
+                e.merge_ledger(&admissions, &removals)?;
+            }
+            Ok(false)
+        })
+        .await
+        .map_err(|e| Outcome::Failed(e.to_string()))?;
         if !member {
             self.state().not_member.insert(entry.id, members);
             return Err(Outcome::NotMember);

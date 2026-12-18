@@ -1242,6 +1242,8 @@ impl Service {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or_else(|| CoreError::Invalid("this device is already leaving".into()))?;
+        // No one may pair in through this device while it leaves.
+        node.revoke_invites();
         // One member removes this device; the rest learn from it. If none answers, this device
         // is wiped anyway and another device has to remove it.
         let asking = async {
@@ -1265,7 +1267,10 @@ impl Service {
         let outcome = async {
             node.stop().await?;
             // Shred first: a failure leaves the persisted flag for the next start.
-            crate::blobs::shred_dir(&self.data_dir.join(BLOB_DIR))?;
+            let blob_dir = self.data_dir.join(BLOB_DIR);
+            tokio::task::spawn_blocking(move || crate::blobs::shred_dir(&blob_dir))
+                .await
+                .map_err(|e| CoreError::Invalid(e.to_string()))??;
             with_engine(&self.engine, |e| e.reset_to_unpaired()).await?;
             let blobs = BlobStore::open(&self.data_dir.join(BLOB_DIR)).await?;
             let fresh = self.spawn_fresh_node(blobs).await?;
