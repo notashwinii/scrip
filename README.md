@@ -733,22 +733,46 @@ journalctl --user -u scripd -f    # follow its log
     wins (the one from the lowest device id) and the other member signs its removal again on
     top, so both devices end up removed. A member whose chain lost re-bases onto the winner,
     even if it already moved on.
+  - *Every device decides the same way.* Each device judges an epoch over the same records,
+    whatever reached it first. A device whose own removal wins does not fall back to some other
+    record: it stops at the epoch before, signs nothing more, and from then on shares nothing:
+    no clips, files or secrets over a sync, and no spool uploads. It still reads the ledger a
+    member sends, so a device that was only left out (admitted while a concurrent removal was
+    being made) resumes as soon as the member that paired it admits it again. Status and
+    Settings show the warning.
   - *Counter-removals.* A device that is the target of a removal can never win that epoch by
     removing someone else in it, and its key is never adopted. If two devices remove *each
-    other* in the same epoch, Scrip cannot tell which one is legitimate: every other device
-    removes both, adopts neither secret, and the remaining device with the lowest id rotates
-    everyone to a fresh secret. This is the trade-off of a mesh where every device is an equal
-    peer: a device being removed can take its remover out with it. Each of the two devices
-    ignores the record that removes itself, so in a mesh of only those two each keeps its own
-    secret and they simply stop syncing. Status and Settings show a warning when this happens,
-    until you dismiss it; re-pair the device you meant to keep.
-  - *History cannot be rewritten.* A removed device cannot sign a record for an epoch before its
-    own removal to change what happened, and its counter-removal counts only while the epoch it
-    was removed in is still the latest; once the mesh has moved on, it is ignored.
+    other* in the same epoch (or three remove each other in a cycle), Scrip cannot tell which
+    one is legitimate: every device removes all of them, adopts no secret for that epoch, and
+    the remaining device with the lowest id rotates everyone to a fresh secret. This holds even
+    if the counter-removal arrives after the mesh moved on: the epoch is judged again, and
+    whatever was built on it goes with it. This is the trade-off of a mesh where every device
+    is an equal peer: a device being removed can take its remover out with it. In a mesh of only
+    those two devices, both stop: syncing and spool uploads end at once (nothing added after the
+    removal reaches the other on the old key), and Status and Settings show the warning. Leave
+    the mesh on the device you keep and start a fresh one.
+  - *Equivocation.* A device that signs two different removals for the same epoch is removed
+    itself, and neither of its records counts, so it cannot show different devices different
+    versions of the mesh. If the record that wins the epoch kept the equivocator (which may
+    already hold its secret), that secret is dropped too and the lowest remaining device
+    rotates everyone to a fresh one.
+  - *History cannot be rewritten.* A removed device cannot sign a record for an epoch before or
+    after the one it was removed in: only its answer to its own removal still counts.
   - *Members are trusted peers.* A current member's record for an earlier epoch can still win
     it (that is how a device on a losing branch re-bases). A device removed only on the branch
-    that lost is a member again until its remover signs that removal again, which happens as
-    soon as the remover sees the winning branch.
+    that lost is a member again until its remover signs that removal again, which it does as
+    soon as it sees the winning branch. No device ever signs a removal on another's behalf, so a
+    removed device cannot launder its removals through an honest one: if the remover is offline
+    or gone, the conflict warning is the prompt to check the device list and remove that device
+    again by hand.
+  - *Accomplices.* A device admitted by a member that is removed later stays a member: the
+    removal record lists who remains, and its signer chose to keep it. A removed device can only
+    smuggle in a device the remover did not see; such a device is left out of the remaining list
+    and is not a member afterwards. If you do not recognise a device in the list, remove it too.
+  - *Recovery needs one device.* After a mutual removal, only the remaining device with the
+    lowest id rotates the others to a fresh secret. Until it is online, the others keep using
+    the previous secret (which the removed devices also hold) for reading, and upload nothing
+    new to the spool.
   - Removals are refused for this device itself (that is leaving). The sync and pairing
     protocols are versioned in their ALPNs, so an older build is told to update. A removed
     device keeps every clip, file and note it already had; they cannot be recalled. It can no
@@ -764,10 +788,11 @@ journalctl --user -u scripd -f    # follow its log
     does not seal anything new with the old secret, which the removed device still holds.
   - *Limits.* A device that missed a removal still trusts the removed device until it syncs with
     a remaining device or reads the notice. If the removed device reaches such a device first,
-    that device can follow the removed device's records for a while; it converges if a removal
-    of the removed device reaches it, and otherwise has to be paired again. A device admitted
-    while a concurrent removal was being made is admitted again on top of it by the device that
-    paired it.
+    that device can follow the removed device's records for a while; it converges when the
+    removal of the removed device reaches it. A device admitted while a concurrent removal was
+    being made is admitted again on top of it by the device that paired it. A new device is
+    told about at most 1024 devices removed before its checkpoint (64 removals ago); its
+    inviter still refuses any of them.
 - **Sync.** Clip metadata is a CRDT, so edits made offline merge cleanly when devices meet
   again. Clip content travels only between members, over encrypted QUIC connections (iroh). If
   a direct connection is impossible, the traffic passes through a public relay, which sees only
