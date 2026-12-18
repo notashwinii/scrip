@@ -54,6 +54,11 @@ export interface Status {
   readonly items: number;
   readonly spoolUrl?: string;
   readonly spoolLast?: SpoolInfo;
+  /**
+   * A device being removed tried to remove another in the same step (it never wins; two devices
+   * that removed each other are both out). Shown until dismissed.
+   */
+  readonly removalConflict?: boolean;
 }
 
 export interface Device {
@@ -113,10 +118,27 @@ export interface ScripApi {
    * must not tell the person to start a daemon.
    */
   readonly embedded?: boolean;
+  /**
+   * The implementation asks for a remove or leave in a system dialog (the app does this on the
+   * desktop), so the window must not show its own confirmation.
+   */
+  readonly nativeConfirm?: boolean;
   /** Makes sure the service answers (the desktop app may start `scripd`), then its status. */
   connect(): Promise<Status>;
   status(): Promise<Status>;
   devices(): Promise<Device[]>;
+  /**
+   * Removes another device: it stops syncing and the mesh secret rotates. It keeps the clips it
+   * already has.
+   */
+  removeDevice(nodeId: string): Promise<void>;
+  /** Dismisses the removal conflict warning (a later conflict shows again). */
+  dismissRemovalConflict(): Promise<void>;
+  /**
+   * Leaves the mesh: another device removes this one, and every clip, file and key here is
+   * deleted. The other devices keep the clips they already have.
+   */
+  leaveMesh(): Promise<void>;
   /** The feed, newest first, optionally searched. */
   feed(query?: string): Promise<Item[]>;
   /** A lone http(s) URL becomes a link, anything else text. */
