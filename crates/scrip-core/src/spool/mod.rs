@@ -1266,19 +1266,22 @@ impl Spool {
         // ledger-only sync would deliver it: only its removal records are read, nothing else.
         // Admissions it carries are read too (an honest notice's surviving set may rest on one
         // by a member that is still in); one signed by a removed device is still refused.
-        let (admissions, removals) = if body.removals.is_empty() {
+        let (admissions, removals) = if body.removals.is_empty() && body.admissions.is_empty() {
             (Vec::new(), Vec::new())
         } else {
             (body.admissions.clone(), body.removals.clone())
         };
         let member = with_engine(engine, move |e| {
-            if e.is_device(&check) {
+            if !e.is_stopped() && e.is_device(&check) {
                 return Ok(true);
             }
-            if e.is_revoked(&check) && !removals.is_empty() {
+            // A removed sender's notice may still carry the removal it made in the epoch it was
+            // removed in, and a stopped device reads the ledger records even though nothing
+            // else of the body may be applied: merge them either way.
+            if !admissions.is_empty() || !removals.is_empty() {
                 e.merge_ledger(&admissions, &removals)?;
             }
-            Ok(false)
+            Ok(!e.is_stopped() && e.is_device(&check))
         })
         .await
         .map_err(|e| Outcome::Failed(e.to_string()))?;

@@ -1240,3 +1240,86 @@ async fn a_late_honest_notice_brings_the_admission_it_rests_on() -> Result<()> {
     stop(t).await?;
     Ok(())
 }
+
+/// A device the mesh removed reads the ledger and nothing else. An epoch-0 envelope from a
+/// device that is still a member in its stale view must not burn its clips or rewrite its
+/// scratchpad, whether it is already stopped or stops while the same round is being applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_device_applies_no_peer_envelope() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let url = spool_server(&root.path().join("spool")).await?;
+    let (a, b, _) = paired(root.path(), &url, None).await?;
+    let t = start(&root.path().join("t"), "tablet").await?;
+    t.node.join(&a.node.invite().await?, &approve_all()).await?;
+    a.node.sync_with(b.node.addr()).await?;
+    let first = add(
+        &a,
+        NewItem::Text {
+            text: "keep me".into(),
+        },
+    )
+    .await?;
+    let second = add(
+        &a,
+        NewItem::Text {
+            text: "keep me too".into(),
+        },
+    )
+    .await?;
+    with_engine(&a.engine, |e| e.set_scratchpad("a's pad")).await?;
+    // T sees everything, then burns the first clip and rewrites the scratchpad in one envelope.
+    t.node.sync_with(a.node.addr()).await?;
+    with_engine(&t.engine, |e| e.set_scratchpad("tampered")).await?;
+    let updates = with_engine(&t.engine, |e| e.updates_since(&[])).await?;
+    let spool = Spool::new(SpoolUrl::parse(&url)?)?;
+
+    // B removes A while it sleeps: the notice lands in A's old mailbox first, and T's envelope
+    // (created later, so applied after it) is still in the same drain round.
+    let (a_id, b_id) = (a.node.id().to_string(), b.node.id().to_string());
+    with_engine(&b.engine, {
+        let (a_id, b_id) = (a_id.clone(), b_id.clone());
+        move |e| e.remove_device(&a_id, &b_id, now_ms())
+    })
+    .await?;
+    assert_eq!(spool.announce_due(&b.engine).await, 1);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let keys = Spool::keys(&t.engine).await?;
+    let body = SpoolBody {
+        updates,
+        burned: vec![first.id.clone()],
+        ..SpoolBody::default()
+    };
+    let sealed = envelope(&device_key(&t).await?, &keys, &body)?;
+    spool.put_envelope(&keys, Bytes::from(sealed)).await?;
+
+    let drained = spool.drain(&a.engine, a.node.blobs()).await?;
+    assert!(with_engine(&a.engine, |e| Ok(e.is_stopped())).await?);
+    assert_eq!(drained.burns_received, 0, "{drained:?}");
+    assert_eq!(
+        with_engine(&a.engine, |e| Ok(e.scratchpad())).await?,
+        "a's pad"
+    );
+    let id = first.id.clone();
+    let kept = with_engine(&a.engine, move |e| e.item(&id)).await?;
+    assert_eq!(kept.status, ItemStatus::Active);
+    assert!(kept.content.is_some(), "a stopped device lost a clip");
+
+    // A second envelope from T, now that A is stopped, is refused before it is even applied.
+    let body = SpoolBody {
+        burned: vec![second.id.clone()],
+        ..SpoolBody::default()
+    };
+    let sealed = envelope(&device_key(&t).await?, &keys, &body)?;
+    spool.put_envelope(&keys, Bytes::from(sealed)).await?;
+    let drained = spool.drain(&a.engine, a.node.blobs()).await?;
+    assert_eq!(drained.applied, 0, "{drained:?}");
+    assert_eq!(drained.burns_received, 0, "{drained:?}");
+    assert!(drained.not_member >= 1, "{drained:?}");
+    let id = second.id.clone();
+    let kept = with_engine(&a.engine, move |e| e.item(&id)).await?;
+    assert_eq!(kept.status, ItemStatus::Active);
+    stop(a).await?;
+    stop(b).await?;
+    stop(t).await?;
+    Ok(())
+}

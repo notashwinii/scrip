@@ -2686,7 +2686,8 @@ impl Engine {
             if let Some(why) = &refused[index] {
                 // A member's burns are values, not document edits, so they still apply even
                 // though the rest of the body was refused: the sender will not send them again.
-                if self.is_device(&envelope.sender) {
+                // A stopped device applies nothing at all: it is no longer a member anywhere.
+                if !self.is_stopped() && self.is_device(&envelope.sender) {
                     self.peer_burns_inner(&envelope.burned, &mut have, &mut acc)?;
                 }
                 outcomes.push(SpoolEnvelopeOutcome::Rejected(why.clone()));
@@ -2787,6 +2788,12 @@ impl Engine {
         }
         if !envelope.removals.is_empty() || !envelope.admissions.is_empty() {
             self.merge_ledger_into(&envelope.admissions, &envelope.removals, &mut acc.ledger)?;
+        }
+        if self.is_stopped() || !self.is_device(&envelope.sender) {
+            // The ledger may just have taken this device (or the sender) out: a stopped device
+            // reads the records and nothing else, so no burn, update or content of a peer's
+            // envelope is ever applied here after it stopped.
+            return Ok(SpoolEnvelopeOutcome::NotMember);
         }
         // Earlier envelopes in this round count as uploaded already: the version they left clean
         // is not on disk until the round's single write.
