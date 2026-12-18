@@ -24,3 +24,12 @@ export function trackFocusMode(doc: Document = document): () => void {
     doc.removeEventListener("keydown", keyboard, true);
   };
 }
+
+/**
+ * Quiets the focus ring after focus was moved by code rather than by the person (the first-run
+ * tour focuses its Next button so screen readers announce it). The ring comes back on the next
+ * Tab, or on a press.
+ */
+export function suppressFocusRing(doc: Document = document): void {
+  doc.documentElement.dataset.focusMode = "script";
+}

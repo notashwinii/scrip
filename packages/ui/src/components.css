@@ -386,6 +386,44 @@
     color: var(--on-burn);
   }
 
+  /* Two equal choices, like a sync screen: the selected segment is a canvas pill on a tint. */
+  .segmented {
+    display: flex;
+    gap: 0.125rem;
+    min-width: 0;
+    margin: 0;
+    padding: 0.125rem;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: var(--surface-subtle);
+  }
+
+  .segment {
+    min-height: 2rem;
+    flex: 1 1 0;
+    padding: 0 var(--space-3);
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: var(--text-13);
+    font-weight: 500;
+    cursor: pointer;
+    user-select: none;
+    transition: background-color var(--duration-fast) ease, color var(--duration-fast) ease,
+      transform var(--duration-fast) var(--ease-out);
+  }
+
+  .segment:active {
+    transform: scale(0.97);
+  }
+
+  .segment[aria-pressed="true"] {
+    background: var(--canvas);
+    color: var(--ink);
+  }
+
   /* Neutral filled pill for a card's main action (Open, Save, Copy): ink on canvas. */
   .btn-pill {
     display: inline-flex;
@@ -585,17 +623,65 @@
     }
   }
 
-  /* The first-run tour: a small card that floats near a control, never a modal backdrop. */
+  /* The first-run tour: a coach-mark scrim with a spotlight around the current control. */
   .walkthrough-card {
+    width: min(20rem, calc(100vw - 2 * var(--space-5) - var(--safe-left) - var(--safe-right)));
+    min-height: 11.25rem;
+    border-radius: var(--radius-xl);
     opacity: 1;
     transform: translateY(0);
-    transition: opacity var(--duration-base) var(--ease-out), transform var(--duration-base)
-      var(--ease-out);
+    transition: top var(--duration-base) var(--ease-out), left var(--duration-base) var(--ease-out),
+      opacity var(--duration-base) var(--ease-out), transform var(--duration-base) var(--ease-out);
 
     @starting-style {
       opacity: 0;
       transform: translateY(6px);
     }
+  }
+
+  /* The card is only a focus target for assistive tech, never something that draws a ring. */
+  .walkthrough-card:focus,
+  .walkthrough-card:focus-visible {
+    outline: none;
+  }
+
+  .walkthrough-scrim {
+    position: fixed;
+    pointer-events: auto;
+    background: var(--scrim);
+    backdrop-filter: blur(3px);
+    transition: top var(--duration-base) var(--ease-out), left var(--duration-base) var(--ease-out),
+      width var(--duration-base) var(--ease-out), height var(--duration-base) var(--ease-out);
+  }
+
+  .walkthrough-scrim-full {
+    inset: 0;
+  }
+
+  .walkthrough-spotlight {
+    position: fixed;
+    pointer-events: none;
+    outline: 1.5px solid var(--on-scrim);
+    outline-offset: 0;
+    transition: top var(--duration-base) var(--ease-out), left var(--duration-base) var(--ease-out),
+      width var(--duration-base) var(--ease-out), height var(--duration-base) var(--ease-out);
+  }
+
+  .walkthrough-arrow {
+    position: absolute;
+    width: 0.75rem;
+    height: 0.75rem;
+    border-radius: 1px;
+    background: var(--surface-elevated);
+    transform: rotate(45deg);
+  }
+
+  .walkthrough-arrow[data-side="below"] {
+    top: -0.3125rem;
+  }
+
+  .walkthrough-arrow[data-side="above"] {
+    bottom: -0.3125rem;
   }
 
   /*
@@ -766,6 +852,11 @@
       background: var(--control-hover);
     }
 
+    .segment[aria-pressed="false"]:hover {
+      color: var(--ink);
+      background: var(--control-hover);
+    }
+
     .field-search:hover {
       background: var(--control-hover);
     }
@@ -801,6 +892,10 @@
 
     .field,
     .field-search {
+      min-height: 2.75rem;
+    }
+
+    .segment {
       min-height: 2.75rem;
     }
 
@@ -860,6 +955,7 @@
     .btn-action,
     .filter-chip,
     .field,
+    .segment,
     .composer-surface {
       transition: none;
     }
@@ -868,7 +964,8 @@
     .device-avatar:active:not(:disabled),
     .menu-item:active:not(:disabled),
     .btn-pill:active:not(:disabled),
-    .btn-action:active:not(:disabled) {
+    .btn-action:active:not(:disabled),
+    .segment:active {
       transform: none;
     }
 
@@ -902,6 +999,12 @@
       }
     }
 
+    .walkthrough-scrim,
+    .walkthrough-spotlight,
+    .walkthrough-arrow {
+      transition: none;
+    }
+
     .toast {
       transition: opacity 200ms ease;
       transform: none;
@@ -925,6 +1028,10 @@
     }
 
     .dialog-backdrop {
+      backdrop-filter: none;
+    }
+
+    .walkthrough-scrim {
       backdrop-filter: none;
     }
   }

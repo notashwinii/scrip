@@ -406,4 +406,91 @@ describe("ScripApp", () => {
     expect(await screen.findByRole("dialog", { name: "Your clips" })).toBeInTheDocument();
     expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull();
   });
+
+  it("ends the tour and puts the cursor in the composer when its spotlight is tapped", async () => {
+    const user = userEvent.setup();
+    render(<ScripApp api={createMockApi()} pollMs={NO_POLL} />);
+    const tour = await screen.findByRole("dialog", { name: "Your clips" });
+    const composer = document.querySelector<HTMLElement>('[data-walkthrough="composer"]');
+    if (composer === null) throw new Error("no composer");
+
+    const area = composer.getBoundingClientRect();
+    vi.spyOn(composer, "getBoundingClientRect").mockReturnValue({
+      ...area,
+      top: 80,
+      left: 20,
+      width: 320,
+      height: 56,
+      right: 340,
+      bottom: 136,
+      x: 20,
+      y: 80,
+      toJSON: () => ({}),
+    });
+
+    await user.click(within(tour).getByRole("button", { name: "Next" }));
+    expect(await screen.findByRole("dialog", { name: "Add a clip" })).toBeInTheDocument();
+
+    await user.click(composer);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add a clip" })).toBeNull());
+    await waitFor(() => expect(screen.getByLabelText("New clip")).toHaveFocus());
+  });
+
+  it("opens the pairing dialog from the tour's Add a device step", async () => {
+    const user = userEvent.setup();
+    markWalkthroughSeen();
+    render(<ScripApp api={createMockApi({ seed: true })} pollMs={NO_POLL} />);
+    await clips();
+
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    await user.click(within(settings).getByRole("button", { name: "Show walkthrough" }));
+    const tour = await screen.findByRole("dialog", { name: "Your clips" });
+
+    await user.click(within(tour).getByRole("button", { name: "Next" }));
+    await user.click(within(tour).getByRole("button", { name: "Next" }));
+    await user.click(within(tour).getByRole("button", { name: "Next" }));
+    expect(screen.getByRole("dialog", { name: "Add a device" })).toBeInTheDocument();
+
+    await user.click(within(tour).getByRole("button", { name: "Add a device" }));
+    expect(await screen.findByRole("dialog", { name: "Add device" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Add a device" })).toBeNull();
+  });
+
+  it("opens Settings on the phone clipboard toggles from the tour's spotlight", async () => {
+    const user = userEvent.setup();
+    render(<ScripApp api={{ ...createMockApi(), embedded: true }} pollMs={NO_POLL} />);
+    const tour = await screen.findByRole("dialog", { name: "Your clips" });
+
+    await user.click(within(tour).getByRole("button", { name: "Next" }));
+    await user.click(within(tour).getByRole("button", { name: "Next" }));
+    expect(screen.getByRole("dialog", { name: "Clipboard on open" })).toBeInTheDocument();
+
+    const target = [
+      ...document.querySelectorAll<HTMLElement>('[data-walkthrough="settings"]'),
+    ].find((element) => element.querySelector(".device-avatar") !== null);
+    if (target === undefined) throw new Error("no settings target");
+    const area = target.getBoundingClientRect();
+    vi.spyOn(target, "getBoundingClientRect").mockReturnValue({
+      ...area,
+      top: 8,
+      left: 320,
+      width: 32,
+      height: 32,
+      right: 352,
+      bottom: 40,
+      x: 320,
+      y: 8,
+      toJSON: () => ({}),
+    });
+
+    await user.click(within(target).getByRole("button", { name: /^Device menu:/ }));
+    const settings = await screen.findByRole("dialog", { name: "Settings" });
+    expect(within(settings).getByRole("heading", { name: "On this phone" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        within(settings).getByLabelText("Copy the newest clip when I open Scrip"),
+      ).toHaveFocus(),
+    );
+  });
 });

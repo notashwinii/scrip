@@ -67,6 +67,9 @@
   --toast-bg: #0b0b0d;
   --toast-ink: #ffffff;
   --backdrop: rgba(11, 11, 13, 0.32);
+  /* The first-run tour's scrim: a dark canvas tint that leaves the highlighted control visible. */
+  --scrim: rgba(9, 9, 12, 0.6);
+  --on-scrim: rgba(255, 255, 255, 0.45);
 
   /* Radii */
   --radius-xs: 8px;
@@ -168,6 +171,8 @@
     --toast-bg: #f5f5f7;
     --toast-ink: #0b0b0d;
     --backdrop: rgba(0, 0, 0, 0.68);
+    --scrim: rgba(0, 0, 0, 0.68);
+    --on-scrim: rgba(255, 255, 255, 0.4);
     color-scheme: dark;
   }
 }

@@ -130,6 +130,23 @@ describe("SettingsDialog", () => {
     expect(box).not.toBeChecked();
   });
 
+  it("opens focused on the phone clipboard toggles when the tour asks for them", async () => {
+    render(
+      <SettingsDialog
+        api={{ ...createMockApi(), embedded: true }}
+        status={status}
+        nowMs={Date.now()}
+        focusPhone
+        onClose={vi.fn()}
+        onCopy={vi.fn()}
+        onChanged={vi.fn()}
+        onShowWalkthrough={vi.fn()}
+      />,
+    );
+    const copy = await screen.findByLabelText(copyLabel);
+    await waitFor(() => expect(copy).toHaveFocus());
+  });
+
   it("re-opens the walkthrough from settings", async () => {
     const user = userEvent.setup();
     const onShowWalkthrough = vi.fn();

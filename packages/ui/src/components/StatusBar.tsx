@@ -245,11 +245,12 @@ export function StatusBar({
             </svg>
           </button>
 
-          <div className="relative shrink-0">
+          <div className="relative shrink-0" data-walkthrough="settings">
             <button
               ref={trigger}
               type="button"
               className="device-avatar"
+              data-walkthrough="add-device"
               onClick={() => {
                 if (open) {
                   closeMenu(false);

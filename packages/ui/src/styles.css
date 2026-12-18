@@ -54,6 +54,11 @@
     outline-offset: var(--focus-ring-offset);
   }
 
+  /* Focus moved by code (the tour's first step) stays quiet until the person uses Tab. */
+  html[data-focus-mode="script"] :focus-visible {
+    outline: none;
+  }
+
   ::selection {
     background: var(--selection);
   }

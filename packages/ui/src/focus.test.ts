@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { trackFocusMode } from "./focus.js";
+import { suppressFocusRing, trackFocusMode } from "./focus.js";
 
 afterEach(() => {
   delete document.documentElement.dataset.focusMode;
@@ -25,5 +25,19 @@ describe("trackFocusMode", () => {
     stop();
     document.dispatchEvent(new Event("pointerdown", { bubbles: true }));
     expect(document.documentElement.dataset.focusMode).toBeUndefined();
+  });
+
+  it("quiets the ring for focus moved by code until Tab or a press", () => {
+    const stop = trackFocusMode(document);
+    suppressFocusRing(document);
+    expect(document.documentElement.dataset.focusMode).toBe("script");
+
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+    expect(document.documentElement.dataset.focusMode).toBe("keyboard");
+
+    suppressFocusRing(document);
+    document.dispatchEvent(new Event("pointerdown", { bubbles: true }));
+    expect(document.documentElement.dataset.focusMode).toBe("pointer");
+    stop();
   });
 });

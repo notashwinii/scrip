@@ -51,6 +51,8 @@ export function ScripApp({
   const [query, setQuery] = useState("");
   const [pad, setPad] = useState<string | null>(null);
   const [dialog, setDialog] = useState<"pair" | "settings" | null>(null);
+  /** Settings opens scrolled to the phone toggles when the tour asks for it. */
+  const [settingsPhone, setSettingsPhone] = useState(false);
   const [linkInvite, setLinkInvite] = useState<string | null>(null);
   const [burning, setBurning] = useState<Item | null>(null);
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
@@ -357,7 +359,10 @@ export function ScripApp({
         onQuery={setQuery}
         onSync={() => void sync()}
         onPair={() => setDialog("pair")}
-        onSettings={() => setDialog("settings")}
+        onSettings={() => {
+          setSettingsPhone(false);
+          setDialog("settings");
+        }}
         onOpenDevices={openDevices}
       />
       <main className="mx-auto flex max-w-[640px] flex-col gap-3 px-4 pt-4 pb-16">
@@ -440,7 +445,11 @@ export function ScripApp({
           api={api}
           status={status}
           nowMs={nowMs}
-          onClose={() => setDialog(null)}
+          focusPhone={settingsPhone}
+          onClose={() => {
+            setDialog(null);
+            setSettingsPhone(false);
+          }}
           onCopy={(text, what) => void copy(text, what)}
           onChanged={(message) => {
             push(message);
@@ -448,6 +457,7 @@ export function ScripApp({
           }}
           onShowWalkthrough={() => {
             setDialog(null);
+            setSettingsPhone(false);
             setWalkthrough(true);
           }}
         />
@@ -457,6 +467,12 @@ export function ScripApp({
         <Walkthrough
           platform={api.embedded === true ? "phone" : "desktop"}
           onClose={() => setWalkthrough(false)}
+          onFocusComposer={() => composerInput.current?.focus()}
+          onOpenPairing={() => setDialog("pair")}
+          onOpenSettings={() => {
+            setSettingsPhone(true);
+            setDialog("settings");
+          }}
         />
       )}
 

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { type Device, type ScripApi, type Status, toApiError } from "../api.js";
 import { age } from "../format.js";
 import { Dialog } from "./Dialog.js";
@@ -12,6 +12,8 @@ export interface SettingsDialogProps {
   readonly onChanged: (message: string) => void;
   /** Re-opens the short first-run tour. */
   readonly onShowWalkthrough: () => void;
+  /** The tour asked for the phone clipboard toggles: scroll to them and focus the first. */
+  readonly focusPhone?: boolean | undefined;
 }
 
 /** This device, the mesh's devices, and the mesh-wide spool. */
@@ -23,8 +25,12 @@ export function SettingsDialog({
   onCopy,
   onChanged,
   onShowWalkthrough,
+  focusPhone = false,
 }: SettingsDialogProps) {
   const id = useId();
+  const phone = useRef<HTMLElement>(null);
+  const phoneToggle = useRef<HTMLInputElement>(null);
+  const phoneFocused = useRef(false);
   const [url, setUrl] = useState(status.spoolUrl ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -69,6 +75,24 @@ export function SettingsDialog({
       live = false;
     };
   }, [api, mobile]);
+
+  useEffect(() => {
+    if (!mobile || !focusPhone) {
+      return;
+    }
+    const section = phone.current;
+    if (section !== null && typeof section.scrollIntoView === "function") {
+      section.scrollIntoView({ block: "center" });
+    }
+  }, [mobile, focusPhone]);
+
+  useEffect(() => {
+    if (!mobile || !focusPhone || phoneFocused.current || autoCopy === null) {
+      return;
+    }
+    phoneFocused.current = true;
+    phoneToggle.current?.focus({ preventScroll: true });
+  }, [mobile, focusPhone, autoCopy]);
 
   async function setCopyOnOpen(on: boolean) {
     if (api.setAutoCopyNewest === undefined) {
@@ -173,7 +197,7 @@ export function SettingsDialog({
       </section>
 
       {mobile && (
-        <section aria-labelledby={`${id}-phone`} className="mb-5">
+        <section ref={phone} aria-labelledby={`${id}-phone`} className="mb-5">
           <h3 id={`${id}-phone`} className="mb-2 text-[13px] font-semibold text-ink">
             On this phone
           </h3>
@@ -184,6 +208,7 @@ export function SettingsDialog({
             <span>Copy the newest clip when I open Scrip</span>
             <input
               id={`${id}-auto-copy`}
+              ref={phoneToggle}
               type="checkbox"
               className="size-4 shrink-0 accent-[var(--accent)]"
               checked={autoCopy === true}
