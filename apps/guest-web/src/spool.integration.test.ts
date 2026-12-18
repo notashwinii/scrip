@@ -51,7 +51,7 @@ async function startSpool(): Promise<void> {
     const child = spawn(binary, [], {
       env: {
         ...process.env,
-        SCRIP_SPOOL_AUDIENCE: "127.0.0.1",
+        SCRIP_SPOOL_AUDIENCE: `127.0.0.1:${port}`,
         SCRIP_SPOOL_ADDR: `127.0.0.1:${port}`,
         SCRIP_SPOOL_DIR: dir,
         SCRIP_SPOOL_POW_BITS: "8",
@@ -114,8 +114,13 @@ describe.skipIf(!built)("guest room against a real spool", () => {
       crypto: inlineCrypto,
       storage: new MapStore(),
       autoLoadBudget: 1_000_000,
+      pageHostname: "127.0.0.1",
     });
-    const bob = new Room(link, { crypto: inlineCrypto, storage: new MapStore() });
+    const bob = new Room(link, {
+      crypto: inlineCrypto,
+      storage: new MapStore(),
+      pageHostname: "127.0.0.1",
+    });
 
     // The room is new to the spool: the first upload pays the proof of work.
     await alice.send({ createdMs: 1, body: { kind: "text", text: "hello <b>bob</b>" } });
@@ -137,7 +142,9 @@ describe.skipIf(!built)("guest room against a real spool", () => {
     expect(alice.list().every((i) => i.mine)).toBe(true);
 
     // Someone with the mailbox key but not the envelope key: listed, never shown as content.
-    const client = new SpoolClient(parseSpoolUrl(spool), alice.keys, { crypto: inlineCrypto });
+    const client = new SpoolClient(parseSpoolUrl(spool, "127.0.0.1"), alice.keys, {
+      crypto: inlineCrypto,
+    });
     const foreign = sealCardSync(
       { createdMs: 4, body: { kind: "text", text: "forged" } },
       { envelopeKey: new Uint8Array(32), mailboxId: alice.keys.mailboxId },
@@ -184,12 +191,22 @@ describe.skipIf(!built)("guest room against a real spool", () => {
       expiresAt: Math.floor(Date.now() / 1000) + 600,
       spool,
     };
-    const owner = new Room(link, { crypto: inlineCrypto, storage: null });
+    const owner = new Room(link, {
+      crypto: inlineCrypto,
+      storage: null,
+      pageHostname: "127.0.0.1",
+    });
     await owner.send({ createdMs: 1, body: { kind: "text", text: "before closing" } });
-    const client = new SpoolClient(parseSpoolUrl(spool), owner.keys, { crypto: inlineCrypto });
+    const client = new SpoolClient(parseSpoolUrl(spool, "127.0.0.1"), owner.keys, {
+      crypto: inlineCrypto,
+    });
     const marker = sealCardSync({ createdMs: 2, body: { kind: "closed" } }, owner.keys);
     await client.upload(marker.sealed, marker.id, 600);
-    const guest = new Room(link, { crypto: inlineCrypto, storage: null });
+    const guest = new Room(link, {
+      crypto: inlineCrypto,
+      storage: null,
+      pageHostname: "127.0.0.1",
+    });
     await guest.refresh();
     expect(guest.isClosed()).toBe(true);
     await expect(
@@ -200,7 +217,7 @@ describe.skipIf(!built)("guest room against a real spool", () => {
   it("refuses to send into an expired room", async () => {
     const room = new Room(
       { key: new Uint8Array(32).fill(1), expiresAt: Math.floor(Date.now() / 1000) - 1, spool },
-      { crypto: inlineCrypto, storage: null },
+      { crypto: inlineCrypto, storage: null, pageHostname: "127.0.0.1" },
     );
     expect(room.isExpired()).toBe(true);
     await expect(room.send({ createdMs: 1, body: { kind: "text", text: "late" } })).rejects.toThrow(
