@@ -38,11 +38,12 @@ targets:
     platform: iOS
     sources:
       - path: Sources
-      # Scrip's own Swift sources (the clipboard plugin and the "Send to Scrip" App Intent).
-      # They live in src-tauri/ios/Swift so `tauri ios init` can regenerate gen/apple without
-      # losing them; `../../` reaches them from gen/apple.
-      - path: ../../ios/Swift
-        name: ScripSwift
+      # Scrip's own Swift sources, apart from the clipboard plugin above: the "Send to Scrip"
+      # App Intent must be in the app target itself (an extension could not open the app). It
+      # only imports App Intents and Foundation; the plugin's Swift (which imports Tauri) is
+      # built and linked by `build.rs` instead. `../../` reaches them from gen/apple.
+      - path: ../../ios/AppIntents
+        name: ScripAppIntents
       - path: Assets.xcassets
       # Exclude built static libs: regenerating with xcodegen after a build
       # otherwise turns the per-configuration libapp.a copies into colliding

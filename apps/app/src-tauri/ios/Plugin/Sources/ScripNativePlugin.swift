@@ -122,12 +122,14 @@ enum ClipboardImage {
     }
   }
 
-  /// Puts text on the clipboard as local-only, so it stays on this phone.
+  /// Puts text on the clipboard as local-only, so it stays on this phone. The type is the plain
+  /// text UTI as a string: `UTType` needs iOS 14, and this plugin also builds for iOS 13 (the
+  /// app itself runs on iOS 15 and later).
   @objc public func writeClipboardText(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(WriteTextArgs.self)
     DispatchQueue.main.async {
       UIPasteboard.general.setItems(
-        [[UTType.utf8PlainText.identifier: args.text]],
+        [["public.utf8-plain-text": args.text]],
         options: [.localOnly: true]
       )
       invoke.resolve()
@@ -160,6 +162,11 @@ enum ClipboardImage {
     }
     guard size > 0, size <= ClipboardImage.maxBytes else {
       invoke.reject("the image is empty or larger than 50 MiB")
+      return
+    }
+    // `UTType` needs iOS 14; the plugin itself also builds for iOS 13.
+    guard #available(iOS 14.0, *) else {
+      invoke.reject("copying an image needs iOS 14 or later")
       return
     }
     guard let type = UTType(mimeType: args.mime.split(separator: ";").first.map(String.init)?

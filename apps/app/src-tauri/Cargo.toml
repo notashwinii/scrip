@@ -21,6 +21,9 @@ path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2.8", features = [] }
+# Only for `link_apple_library`: it builds the iOS Swift plugin (`ios/Plugin`) the way Tauri
+# builds its own Swift packages, including the SDK environment SwiftPM cannot take as-is.
+tauri-utils = { version = "~2.11.1", features = ["build-2"] }
 
 [dependencies]
 bytes.workspace = true
