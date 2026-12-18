@@ -22,17 +22,20 @@
 //!
 //! A record is a *candidate* for epoch `e` when it extends the adopted epoch `e - 1` (chain
 //! hash and secret hash), its signer and (for a removal) its target were members at `e - 1`,
-//! every device it keeps was a member at `e - 1`, and its signer is either not removed by the
-//! adopted chain or removed exactly at `e` (a device may answer the record that removes it, but
-//! nothing it signs for any other epoch counts, so it cannot backdate history). None of this
+//! and every device it keeps was a member at `e - 1`. A device removed at another epoch has its
+//! records dropped on arrival, so it can answer the record that removes it (same epoch) but
+//! nothing it signs for any other epoch counts, and it cannot backdate history. None of this
 //! depends on which device asks: every device judges an epoch over the same candidates.
 //!
 //! A signer with two records on the same parent *equivocated*: its records never win and remove
-//! no one, and it is removed itself. Among the other candidates, a record whose signer is the
-//! target of another candidate is *contested*. If some are clean, the clean record with the
-//! lowest signer id (then target, then record id) wins and the rest are kept for audit. If none
-//! is clean (two members removing each other, or a cycle), the epoch adopts **no** secret: every
-//! contested signer is removed, the chain hash becomes [`contest_hash`] of the records, and the
+//! no one, and it is removed itself. An epoch with an equivocating signer always adopts **no**
+//! secret: it is kept as a contest carrying the winning record (when one is clean) and every
+//! equivocator's records, so the proof travels with the chain and every device removes the same
+//! signers, whatever order the records arrived in. Among the other candidates, a record whose
+//! signer is the target of another candidate is *contested*. If some are clean, the clean record
+//! with the lowest signer id (then target, then record id) wins. If none is clean (two members
+//! removing each other, or a cycle), every candidate is carried and every contested signer is
+//! removed; either way the chain hash becomes [`contest_hash`] of the carried records, and the
 //! lowest remaining member rotates the survivors to a fresh secret with a recovery record
 //! ([`Ledger::recovery_due`]). A device never adopts a secret chosen by a member that was being
 //! removed in the same epoch.
@@ -881,14 +884,17 @@ impl Ledger {
             let Some((base, chain_hash, secret_hash, revoked_here)) = derived else {
                 break;
             };
-            let base: BTreeSet<DeviceId> = base
-                .into_iter()
-                .filter(|id| !revoked_here.contains(id))
-                .collect();
             for id in &revoked_here {
                 revoked_at.entry(*id).or_insert(epoch);
             }
+            // Revocation is a fixed point: everything removed so far, this epoch included,
+            // decides which of a surviving set are still members, so a device an earlier epoch
+            // removed never comes back through a later record that still names it.
             revoked.extend(revoked_here.iter().copied());
+            let base: BTreeSet<DeviceId> = base
+                .into_iter()
+                .filter(|id| !revoked.contains(id))
+                .collect();
             let active = self.closure(&mut index, base, epoch, chain_hash, secret_hash, &revoked);
             steps.push(Step {
                 epoch,
@@ -1203,7 +1209,11 @@ fn contest_removes(
 /// `equivocators` signed two records for this epoch: their records never win and remove no
 /// one, and they are removed themselves. Of the rest, a record whose signer another candidate
 /// removes is contested. The clean record with the lowest signer id (then target, then record
-/// id) wins; if none is clean, the epoch is contested and adopts no secret.
+/// id) wins; if none is clean, the epoch is contested and adopts no secret. An equivocator may
+/// already hold the secret the winner would adopt, and may be left out of (or re-admitted by)
+/// the winner's set, so *any* epoch with an equivocating signer is a contest: it carries the
+/// winner and the equivocators' records, so the proof travels with the chain and the outcome
+/// never flips back to a record later.
 fn decide(
     candidates: &[(RecordId, RemovalRecord)],
     equivocators: &BTreeSet<DeviceId>,
@@ -1226,10 +1236,9 @@ fn decide(
         .into_iter()
         .min_by(|(aid, a), (bid, b)| (a.signer, a.target, aid).cmp(&(b.signer, b.target, bid)))
     {
-        // The winner keeps an equivocator, which may already hold its secret: the epoch adopts
-        // no secret after all, carrying the winner and the proof of equivocation, and the lowest
-        // survivor rotates again without the equivocator.
-        Some((id, winner)) if equivocators.iter().any(|eq| winner.keeps(eq)) => {
+        // The winner and the proof of equivocation: the epoch adopts no secret after all, and
+        // the lowest survivor rotates again without the equivocators.
+        Some((id, _)) if !equivocators.is_empty() => {
             let mut ids: Vec<RecordId> = candidates
                 .iter()
                 .filter(|(rid, r)| rid == id || equivocators.contains(&r.signer))
@@ -1240,12 +1249,10 @@ fn decide(
         }
         Some((id, _)) => (Node::Record(*id), contested),
         None => {
-            let pool: Vec<&(RecordId, RemovalRecord)> = if honest.is_empty() {
-                candidates.iter().collect()
-            } else {
-                honest
-            };
-            let mut ids: Vec<RecordId> = pool.iter().map(|(id, _)| *id).collect();
+            // No clean record: every candidate is carried, equivocators' records included, so
+            // a device that holds only some of them still judges the epoch the same way and a
+            // recovery proof never rests on a subset of the evidence.
+            let mut ids: Vec<RecordId> = candidates.iter().map(|(id, _)| *id).collect();
             ids.sort_unstable();
             (Node::Contest(ids), true)
         }
@@ -1789,13 +1796,248 @@ mod tests {
                 assert_eq!(l.tip(), 1);
             }
             assert_eq!(on_d1.chain(), on_d2.chain());
+            // X signed two records for the epoch, so it is an equivocator whether or not A's
+            // own removal of it arrived: the epoch is a contest that keeps A and C, removes X,
+            // and carries every record as proof.
+            assert!(on_d1.tip_is_contest(), "honest={honest}");
+            assert_eq!(on_d1.record_at(1).map(|r| r.signer), None);
+            let carried = on_d1.chain_records();
+            assert!(
+                carried.contains(&x_a) && carried.contains(&x_c),
+                "honest={honest}"
+            );
             if honest {
-                // The honest removal of the equivocator wins outright.
-                assert_eq!(on_d1.record_at(1).map(|r| r.signer), Some(a.id()));
-            } else {
-                assert!(on_d1.tip_is_contest());
+                assert!(carried.contains(&a_x));
             }
         }
+    }
+
+    #[test]
+    fn a_contest_carries_every_candidate_so_a_late_equivocation_still_converges() {
+        // A and B remove each other (a contest); C, the lowest survivor, recovers on it; then
+        // X's two epoch-1 records arrive. X equivocated, so the epoch has to be judged again
+        // over all four records: the proof must travel with the chain and remove X everywhere.
+        let mut devs = sorted(vec![
+            Dev::new(1),
+            Dev::new(2),
+            Dev::new(3),
+            Dev::new(4),
+            Dev::new(5),
+        ]);
+        let (c, a, b, d, x) = (
+            devs.remove(0),
+            devs.remove(0),
+            devs.remove(0),
+            devs.remove(0),
+            devs.remove(0),
+        );
+        let all = [&a, &b, &c, &d, &x];
+        let base = ledger(&d, &all);
+        let a_b = a.remove(&base, b.id(), 5);
+        let b_a = b.remove(&base, a.id(), 6);
+        let x1 = x.remove(&base, c.id(), 7);
+        let x2 = x.remove(&base, d.id(), 8);
+        let mut on_c = ledger(&c, &all);
+        on_c.merge(&[], &[a_b.clone(), b_a.clone()]);
+        assert!(on_c.tip_is_contest());
+        assert!(!on_c.is_revoked(&x.id()));
+        let stale = c.record(
+            &on_c,
+            KIND_RECOVER,
+            [0; 32],
+            on_c.members().iter().copied().collect(),
+            9,
+        );
+        on_c.merge(&[], std::slice::from_ref(&stale));
+        assert_eq!(on_c.tip(), 2);
+        on_c.merge(&[], &[x1.clone(), x2.clone()]);
+        // Epoch 1 is judged again over every candidate: it carries all four records, removes
+        // X as well as A and B, and drops the recovery signed on the old contest hash.
+        assert_eq!(on_c.tip(), 1);
+        assert!(on_c.tip_is_contest());
+        assert!(on_c.is_revoked(&x.id()));
+        assert_eq!(on_c.members(), &set(&[&c, &d]));
+        let carried = on_c.chain_records();
+        assert!(
+            carried.contains(&a_b)
+                && carried.contains(&b_a)
+                && carried.contains(&x1)
+                && carried.contains(&x2),
+            "the contest must carry every record"
+        );
+        assert!(on_c.recovery_due());
+        let recover = c.record(
+            &on_c,
+            KIND_RECOVER,
+            [0; 32],
+            on_c.members().iter().copied().collect(),
+            10,
+        );
+        on_c.merge(&[], std::slice::from_ref(&recover));
+        assert_eq!(on_c.tip(), 2);
+        assert_eq!(on_c.new_secret_hash(2), Some(secret_hash(&[10; 32])));
+        assert!(!on_c.recovery_due());
+        // A device that got X's records first, and A's and B's later, ends with the same chain.
+        let mut on_d = ledger(&d, &all);
+        on_d.merge(&[], &[x1, x2]);
+        on_d.merge(&[], &[b_a, a_b]);
+        on_d.merge(&[], std::slice::from_ref(&recover));
+        assert_eq!(on_d.chain(), on_c.chain());
+        assert_eq!(on_d.members(), on_c.members());
+        assert_eq!(on_d.revoked(), on_c.revoked());
+    }
+
+    #[test]
+    fn an_equivocator_that_removes_nobody_never_flips_a_contest_back_to_a_record() {
+        // A and T remove each other (a contest). T, already out of it, signs a second record
+        // for the same epoch that removes B: it is an equivocator now, and its records remove
+        // no one. The epoch must stay a contest instead of flipping back to A's record, which
+        // would adopt a secret T still holds.
+        let mut devs = sorted(vec![Dev::new(1), Dev::new(2), Dev::new(3), Dev::new(4)]);
+        let (s, a, b, t) = (
+            devs.remove(0),
+            devs.remove(0),
+            devs.remove(0),
+            devs.remove(0),
+        );
+        let all = [&a, &b, &s, &t];
+        let base = ledger(&s, &all);
+        let a_t = a.remove(&base, t.id(), 5);
+        let t_a = t.remove(&base, a.id(), 6);
+        let mut on_s = ledger(&s, &all);
+        on_s.merge(&[], &[a_t.clone(), t_a.clone()]);
+        assert!(on_s.tip_is_contest());
+        assert!(on_s.is_revoked(&a.id()) && on_s.is_revoked(&t.id()));
+        let t_2 = t.remove(&base, b.id(), 7);
+        on_s.merge(&[], std::slice::from_ref(&t_2));
+        assert_eq!(on_s.tip(), 1);
+        assert!(on_s.tip_is_contest());
+        assert_eq!(on_s.new_secret_hash(1), None);
+        assert!(on_s.record_at(1).is_none());
+        assert!(on_s.is_revoked(&t.id()));
+        let carried = on_s.chain_records();
+        assert!(carried.contains(&a_t) && carried.contains(&t_2));
+        // The lowest survivor recovers on that contest, and it is adopted: the epoch never
+        // became a record.
+        assert!(on_s.recovery_due());
+        let recover = s.record(
+            &on_s,
+            KIND_RECOVER,
+            [0; 32],
+            on_s.members().iter().copied().collect(),
+            8,
+        );
+        on_s.merge(&[], std::slice::from_ref(&recover));
+        assert_eq!(on_s.tip(), 2);
+        assert_eq!(on_s.new_secret_hash(2), Some(secret_hash(&[8; 32])));
+        assert!(matches!(on_s.chain().first(), Some(Node::Contest(_))));
+    }
+
+    #[test]
+    fn an_equivocator_omitted_or_readmitted_by_the_winner_is_still_removed() {
+        let (a, b, c, d, x) = (
+            Dev::new(1),
+            Dev::new(2),
+            Dev::new(3),
+            Dev::new(4),
+            Dev::new(5),
+        );
+        let all = [&a, &b, &c, &d, &x];
+        let base = ledger(&c, &all);
+        // A removes B and leaves X out of its surviving set, then X signs two records.
+        let a_b = a.record(&base, KIND_REMOVE, b.id(), vec![a.id(), c.id()], 5);
+        assert!(!a_b.keeps(&x.id()));
+        let x1 = x.remove(&base, c.id(), 6);
+        let x2 = x.remove(&base, d.id(), 7);
+        let a_b_id = a_b.id().unwrap_or_else(|_| unreachable!());
+        let readmit = AdmissionRecord::sign(&a.key, x.id(), 1, a_b.new_hash, a_b_id, 0)
+            .unwrap_or_else(|_| unreachable!());
+        // Omitting X from the survivors is not enough to keep it: the epoch is a contest.
+        let mut on_c = ledger(&c, &all);
+        on_c.merge(&[], &[a_b.clone(), x1.clone(), x2.clone()]);
+        assert!(on_c.tip_is_contest());
+        assert!(on_c.is_revoked(&x.id()));
+        assert!(!on_c.is_member(&x.id()));
+        assert_eq!(on_c.members(), &set(&[&a, &c, &d]));
+        on_c.merge(std::slice::from_ref(&readmit), &[]);
+        assert!(!on_c.is_member(&x.id()));
+        // Even a re-admission stored while A's record stood alone (and did bring X back) can
+        // never revive it once the epoch is re-judged.
+        let mut on_d = ledger(&d, &all);
+        on_d.merge(&[readmit], &[]);
+        on_d.merge(&[], std::slice::from_ref(&a_b));
+        assert!(
+            on_d.is_member(&x.id()),
+            "stored while A's record stood alone"
+        );
+        on_d.merge(&[], &[x1, x2]);
+        assert!(on_d.tip_is_contest());
+        assert!(on_d.is_revoked(&x.id()));
+        assert!(!on_d.is_member(&x.id()));
+    }
+
+    #[test]
+    fn a_revoked_devices_admission_never_takes_effect() {
+        // X equivocates at epoch 1 and also admits Y in it: revocation is transitive over what
+        // the device admitted, so Y never joins.
+        let (a, b, c, x) = (Dev::new(1), Dev::new(2), Dev::new(3), Dev::new(4));
+        let y = Dev::new(5);
+        let all = [&a, &b, &c, &x];
+        let base = ledger(&c, &all);
+        // X admits Y into epoch 1 (the epoch in which X equivocates).
+        let admit_y = AdmissionRecord::sign(
+            &x.key,
+            y.id(),
+            1,
+            base.tip_secret_hash(),
+            base.tip_chain_hash(),
+            0,
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let x1 = x.remove(&base, c.id(), 6);
+        let x2 = x.remove(&base, a.id(), 7);
+        let mut on_c = ledger(&c, &all);
+        on_c.merge(&[admit_y], &[]);
+        assert!(!on_c.is_member(&y.id()), "nothing to admit into yet");
+        on_c.merge(&[], &[x1.clone(), x2.clone()]);
+        assert!(on_c.is_revoked(&x.id()));
+        assert!(!on_c.is_member(&y.id()));
+        assert!(!on_c.is_revoked(&y.id()));
+        // The same admission delivered once the contest is known changes nothing either.
+        let mut on_b = ledger(&b, &all);
+        on_b.merge(&[], &[x1, x2]);
+        assert!(!on_b.is_member(&y.id()));
+    }
+
+    #[test]
+    fn a_later_record_cannot_revive_a_device_an_earlier_epoch_removed() {
+        // X is removed for equivocating; a recovery that names X among the survivors (its
+        // signer had not heard of the proof) is never adopted, and X stays out.
+        let (a, b, c, d, x) = (
+            Dev::new(1),
+            Dev::new(2),
+            Dev::new(3),
+            Dev::new(4),
+            Dev::new(5),
+        );
+        let all = [&a, &b, &c, &d, &x];
+        let base = ledger(&d, &all);
+        let x1 = x.remove(&base, c.id(), 5);
+        let x2 = x.remove(&base, a.id(), 6);
+        let mut on_d = ledger(&d, &all);
+        on_d.merge(&[], &[x1, x2]);
+        assert!(on_d.tip_is_contest());
+        assert!(on_d.is_revoked(&x.id()));
+        let survivors: Vec<DeviceId> = on_d
+            .members()
+            .iter()
+            .copied()
+            .chain(std::iter::once(x.id()))
+            .collect();
+        let recover = d.record(&on_d, KIND_RECOVER, [0; 32], survivors, 7);
+        on_d.merge(&[], std::slice::from_ref(&recover));
+        assert_eq!(on_d.tip(), 1, "the record waits, it is not adopted");
+        assert!(on_d.is_revoked(&x.id()) && !on_d.is_member(&x.id()));
     }
 
     #[test]
