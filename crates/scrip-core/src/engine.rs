@@ -1691,11 +1691,21 @@ impl Engine {
                 break;
             }
         }
-        let admissions: Vec<AdmissionRecord> = self
+        let mut admissions: Vec<&AdmissionRecord> = self
             .ledger
-            .needed_admissions(None)
-            .into_iter()
+            .admissions()
             .filter(|a| referenced.contains(&a.device))
+            .collect();
+        admissions.sort_by_key(|a| {
+            (
+                !self.ledger.is_member(&a.device),
+                std::cmp::Reverse(a.epoch),
+            )
+        });
+        let admissions: Vec<AdmissionRecord> = admissions
+            .into_iter()
+            .take(scrip_proto::admission::MAX_ADMISSION_RECORDS)
+            .cloned()
             .collect();
         (removals, admissions)
     }
@@ -4334,6 +4344,157 @@ mod tests {
         assert_eq!(reader.tip(), 1);
         assert_eq!(reader.members(), e[0].ledger.members());
         assert!(reader.is_member(&d_bytes));
+        Ok(())
+    }
+
+    #[test]
+    fn a_notice_filters_referenced_admissions_before_truncating() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b"])?;
+        let (a_key, b_key) = (e[0].signing_key()?, e[1].signing_key()?);
+        let (a_id, b_id) = (e[0].self_id()?, device_bytes(&ids[1])?);
+        let fillers: Vec<DeviceId> = (0u8..55)
+            .map(|i| {
+                ed25519_dalek::SigningKey::from_bytes(&[10 + i; 32])
+                    .verifying_key()
+                    .to_bytes()
+            })
+            .collect();
+        let epoch0_fillers: Vec<AdmissionRecord> = fillers
+            .iter()
+            .map(|id| {
+                Ok(AdmissionRecord::sign(
+                    &a_key,
+                    *id,
+                    0,
+                    e[0].ledger.tip_secret_hash(),
+                    e[0].ledger.tip_chain_hash(),
+                    TEST_NOW,
+                )?)
+            })
+            .collect::<Result<_>>()?;
+        e[0].merge_ledger(&epoch0_fillers, &[])?;
+
+        for epoch in 1u64..=5 {
+            let tag = epoch.to_le_bytes()[0];
+            let z_id = ed25519_dalek::SigningKey::from_bytes(&[100 + tag; 32])
+                .verifying_key()
+                .to_bytes();
+            let admit_z = AdmissionRecord::sign(
+                &a_key,
+                z_id,
+                epoch - 1,
+                e[0].ledger.tip_secret_hash(),
+                e[0].ledger.tip_chain_hash(),
+                TEST_NOW,
+            )?;
+            e[0].merge_ledger(&[admit_z], &[])?;
+            let mut surviving = vec![a_id, b_id];
+            surviving.extend_from_slice(&fillers);
+            let remove_z = RemovalRecord::sign(
+                &a_key,
+                RemovalDraft {
+                    kind: KIND_REMOVE,
+                    target: z_id,
+                    epoch,
+                    prev_hash: e[0].ledger.tip_secret_hash(),
+                    new_hash: secret_hash(&[tag; 32]),
+                    prev_chain_hash: e[0].ledger.tip_chain_hash(),
+                    surviving,
+                    at_ms: TEST_NOW,
+                },
+            )?;
+            e[0].merge_ledger(&[], std::slice::from_ref(&remove_z))?;
+            assert_eq!(e[0].ledger_epoch(), epoch);
+
+            let extra: Vec<AdmissionRecord> = fillers
+                .iter()
+                .map(|id| {
+                    Ok(AdmissionRecord::sign(
+                        &a_key,
+                        *id,
+                        epoch,
+                        e[0].ledger.tip_secret_hash(),
+                        e[0].ledger.tip_chain_hash(),
+                        TEST_NOW,
+                    )?)
+                })
+                .collect::<Result<_>>()?;
+            e[0].merge_ledger(&extra, &[])?;
+        }
+
+        // Snapshot before C and D exist: the reader has caught up to epoch 5 without them.
+        let mut reader = e[0].ledger.clone();
+        let c_key = ed25519_dalek::SigningKey::from_bytes(&[200; 32]);
+        let d_key = ed25519_dalek::SigningKey::from_bytes(&[201; 32]);
+        let c_bytes = c_key.verifying_key().to_bytes();
+        let d_bytes = d_key.verifying_key().to_bytes();
+        let admit_c = AdmissionRecord::sign(
+            &b_key,
+            c_bytes,
+            5,
+            e[0].ledger.tip_secret_hash(),
+            e[0].ledger.tip_chain_hash(),
+            TEST_NOW,
+        )?;
+        let admit_d = AdmissionRecord::sign(
+            &c_key,
+            d_bytes,
+            5,
+            e[0].ledger.tip_secret_hash(),
+            e[0].ledger.tip_chain_hash(),
+            TEST_NOW,
+        )?;
+        e[0].merge_ledger(&[admit_c, admit_d], &[])?;
+        assert!(e[0].ledger.is_member(&c_bytes) && e[0].ledger.is_member(&d_bytes));
+
+        // A removes B at epoch 6 keeping only itself and D (leaving C out), then A's filler
+        // members retain 7 * 55 = 385 > MAX_ADMISSION_RECORDS stored admissions so an unfiltered
+        // ledger export drops non-member C under the frame cap.
+        let record = RemovalRecord::sign(
+            &a_key,
+            RemovalDraft {
+                kind: KIND_REMOVE,
+                target: b_id,
+                epoch: 6,
+                prev_hash: e[0].ledger.tip_secret_hash(),
+                new_hash: secret_hash(&[7; 32]),
+                prev_chain_hash: e[0].ledger.tip_chain_hash(),
+                surviving: vec![a_id, d_bytes],
+                at_ms: TEST_NOW,
+            },
+        )?;
+        e[0].merge_ledger(&[], std::slice::from_ref(&record))?;
+        assert_eq!(e[0].ledger_epoch(), 6);
+        let epoch6_fillers: Vec<AdmissionRecord> = fillers
+            .iter()
+            .map(|id| {
+                Ok(AdmissionRecord::sign(
+                    &a_key,
+                    *id,
+                    6,
+                    e[0].ledger.tip_secret_hash(),
+                    e[0].ledger.tip_chain_hash(),
+                    TEST_NOW,
+                )?)
+            })
+            .collect::<Result<_>>()?;
+        e[0].merge_ledger(&epoch6_fillers, &[])?;
+        assert!(
+            e[0].ledger
+                .needed_admissions(None)
+                .iter()
+                .all(|a| a.device != c_bytes)
+        );
+
+        let (removals, admissions) = e[0].notice_contents(record, 5);
+        assert!(admissions.len() <= scrip_proto::admission::MAX_ADMISSION_RECORDS);
+        let devices: BTreeSet<DeviceId> = admissions.iter().map(|a| a.device).collect();
+        assert!(devices.contains(&c_bytes) && devices.contains(&d_bytes));
+
+        reader.merge(&admissions, &removals);
+        assert_eq!(reader.tip(), 6);
+        assert!(reader.is_member(&d_bytes));
+        assert!(!reader.is_member(&b_id));
         Ok(())
     }
 
