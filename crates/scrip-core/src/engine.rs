@@ -1677,11 +1677,25 @@ impl Engine {
             referenced.insert(r.target);
             referenced.extend(r.surviving.iter().copied());
         }
+        // Follow admitters transitively: an admission only counts if its admitter's own
+        // admission travels with it, so a multi-hop chain (D admitted by C, C by B, B by A)
+        // has to carry every link or the reader cannot validate the survivor at all.
+        loop {
+            let before = referenced.len();
+            for record in self.ledger.admissions() {
+                if referenced.contains(&record.device) {
+                    referenced.insert(record.admitted_by);
+                }
+            }
+            if referenced.len() == before {
+                break;
+            }
+        }
         let admissions: Vec<AdmissionRecord> = self
             .ledger
             .needed_admissions(None)
             .into_iter()
-            .filter(|a| referenced.contains(&a.device) || referenced.contains(&a.admitted_by))
+            .filter(|a| referenced.contains(&a.device))
             .collect();
         (removals, admissions)
     }
@@ -1793,7 +1807,7 @@ impl Engine {
         let joiner = joiner.map(device_bytes).transpose()?;
         // The joiner's own admission comes first, so no truncation can ever drop it.
         let admissions = self.ledger.needed_admissions(joiner.as_ref());
-        // Newest first when the chain is too long for one frame: the tip matters most.
+        // Keep the newest when the chain is too long for one frame: the tip matters most.
         let mut removals = self.ledger.chain_records();
         let len = removals.len();
         removals.drain(..len.saturating_sub(scrip_proto::removal::MAX_REMOVAL_RECORDS));
@@ -1955,8 +1969,9 @@ impl Engine {
         device_bytes(node_id).is_ok_and(|id| self.ledger.is_member(&id))
     }
 
-    /// Reads the CRDT's record lists: every entry not seen before goes to the ledger once, and
-    /// stored records missing from the lists (a peer deleted them) are appended again.
+    /// Reads the CRDT's record lists: every entry not seen before is offered to the ledger once
+    /// (which keeps only what verifies), and stored records a peer deleted from the lists are
+    /// appended again.
     fn merge_crdt_ledger(&mut self, acc: &mut Accumulated) -> Result<()> {
         let admission_entries = self.doc.admission_entries();
         let removal_entries = self.doc.removal_entries();
@@ -2060,8 +2075,8 @@ impl Engine {
         {
             self.doc.add_device(&id, &name, now_ms)?;
         }
-        // The record lists may contain anything: only what the ledger verifies counts, and
-        // deleting an entry cannot undo a stored record (it is appended again).
+        // The record lists may contain anything: only what the ledger verifies counts, and a
+        // record this device stored is appended again if a peer deletes it from the lists.
         self.merge_crdt_ledger(acc)?;
         // A burn counts if any imported op made it, or if the merged state shows it, however
         // malformed the rest of the item is.
@@ -4252,6 +4267,73 @@ mod tests {
             a.due_spool_notices(now + SPOOL_NOTICE_TTL_SECS + 1)?
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_notice_carries_a_multi_hop_admission_chain() -> Result<()> {
+        // B admits C and C admits D, so D's admission rests on C's, which rests on B's. A
+        // removal that keeps only D must carry every link, or a reader that never saw them
+        // cannot validate the surviving set at all.
+        let (mut e, mut ids) = mesh(&["a", "b"])?;
+        let mut c = Engine::in_memory("c")?;
+        let c_id = hex_id(&mut c)?;
+        e[1].admit(&c_id, "c", TEST_NOW)?;
+        let grant = e[1].pairing_grant(Some(&c_id))?;
+        c.join_mesh(&grant, &ids[1], "b", TEST_NOW)?;
+        let mut d = Engine::in_memory("d")?;
+        let d_id = hex_id(&mut d)?;
+        c.admit(&d_id, "d", TEST_NOW)?;
+        let grant = c.pairing_grant(Some(&d_id))?;
+        d.join_mesh(&grant, &c_id, "c", TEST_NOW)?;
+        e.push(c);
+        e.push(d);
+        ids.push(c_id.clone());
+        ids.push(d_id.clone());
+        exchange(&mut e, 0, 2)?;
+        exchange(&mut e, 0, 3)?;
+        exchange(&mut e, 0, 1)?;
+        let (a_id, b_id, c_bytes, d_bytes) = (
+            e[0].self_id()?,
+            device_bytes(&ids[1])?,
+            device_bytes(&c_id)?,
+            device_bytes(&d_id)?,
+        );
+        assert!(e[0].ledger.is_member(&d_bytes) && e[0].ledger.is_member(&c_bytes));
+        // A removes B and keeps only itself and D (C is left out without being named).
+        let record = RemovalRecord::sign(
+            &e[0].signing_key()?,
+            RemovalDraft {
+                kind: KIND_REMOVE,
+                target: b_id,
+                epoch: e[0].ledger.tip() + 1,
+                prev_hash: e[0].ledger.tip_secret_hash(),
+                new_hash: secret_hash(&[7; 32]),
+                prev_chain_hash: e[0].ledger.tip_chain_hash(),
+                surviving: vec![a_id, d_bytes],
+                at_ms: TEST_NOW,
+            },
+        )?;
+        e[0].merge_ledger(&[], std::slice::from_ref(&record))?;
+        assert_eq!(e[0].ledger_epoch(), 1);
+        let (removals, admissions) = e[0].notice_contents(record, 0);
+        let devices: BTreeSet<DeviceId> = admissions.iter().map(|a| a.device).collect();
+        assert!(
+            devices.contains(&d_bytes) && devices.contains(&c_bytes),
+            "the notice must carry D's admission and C's, which D's rests on"
+        );
+        // A reader at the same checkpoint replays the notice alone and reaches the same members.
+        let mut reader = Ledger::restore(
+            a_id,
+            e[0].ledger.checkpoint().clone(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        reader.merge(&admissions, &removals);
+        assert_eq!(reader.tip(), 1);
+        assert_eq!(reader.members(), e[0].ledger.members());
+        assert!(reader.is_member(&d_bytes));
         Ok(())
     }
 

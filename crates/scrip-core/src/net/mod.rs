@@ -1135,8 +1135,8 @@ fn proves_a_shared_secret(
 /// After the proofs, both sides hand over their signed ledger records (no secrets) and merge
 /// the peer's, then send the secrets of their adopted chain, but only to a peer that is still a
 /// current member once the merge is done. A removed peer (which may connect only to deliver a
-/// counter-removal for the current epoch) gets an empty ledger, no secret, and the sync stops. Only a device that proved a shared secret gets this far, and secrets travel inside
-/// QUIC.
+/// counter-removal for the current epoch) gets an empty ledger, no secret, and the sync stops.
+/// Only a device that proved a shared secret gets this far, and secrets travel inside QUIC.
 async fn exchange_ledger(
     engine: &SharedEngine,
     ids: Pair,
