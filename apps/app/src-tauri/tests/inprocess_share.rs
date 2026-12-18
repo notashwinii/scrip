@@ -16,7 +16,7 @@ use scrip_app::share::{self, OpenFuture, SharedEntry, StreamOpener};
 use scrip_app::view::PairingEvent;
 use scrip_core::ItemKind;
 use scrip_core::model::MAX_INLINE_TEXT;
-use scrip_core::service::{Service, ServiceConfig};
+use scrip_core::service::{NoPrompts, Request, Response, Service, ServiceConfig};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -594,5 +594,291 @@ async fn framed_socket_streams_import_and_reject_truncation() -> TestResult {
     let out_path = dir.path().join("roundtrip.bin");
     let saved_path = scrip.save_file(&saved_item.id, &out_path).await?;
     assert_eq!(std::fs::read(saved_path)?, payload);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outbox_entries_confirm_and_route_keep_manifest_name_and_clean_up() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let app_data = dir.path().join("app");
+    let outbox = app_data.join("outbox");
+    std::fs::create_dir_all(&outbox)?;
+
+    let (handle, starter) = ServiceHandle::starting();
+    let scrip = Arc::new(
+        Scrip::new(Backend::InProcess(handle))
+            .with_own_data_dirs([app_data.clone()])
+            .with_handed_in_dirs([outbox.clone()]),
+    );
+    let _service = inprocess::start(phone_config(&app_data, "iPhone")?, starter)
+        .await
+        .ok_or("the service did not start")?;
+    scrip.connect().await?;
+
+    let id1 = "0123456789abcdef0123456789abcdef";
+    let photo_bytes: Vec<u8> = (0..16_384u32).map(|i| (i * 11 % 251) as u8).collect();
+    std::fs::write(outbox.join(format!("{id1}.bin")), &photo_bytes)?;
+    std::fs::write(
+        outbox.join(format!("{id1}.json")),
+        format!(
+            r#"{{"kind":"file","name":"vacation-photo.jpg","mime":"image/jpeg","file":"{id1}.bin"}}"#
+        ),
+    )?;
+
+    let id2 = "11111111111111111111111111111111";
+    let pdf_bytes = b"%PDF-1.4\n%scrip\n".to_vec();
+    std::fs::write(outbox.join(format!("{id2}.bin")), &pdf_bytes)?;
+    std::fs::write(
+        outbox.join(format!("{id2}.json")),
+        format!(r#"{{"kind":"file","name":"scan","mime":"application/pdf","file":"{id2}.bin"}}"#),
+    )?;
+
+    let id3 = "22222222222222222222222222222222";
+    std::fs::write(
+        outbox.join(format!("{id3}.json")),
+        r#"{"kind":"text","text":"copied in shortcuts"}"#,
+    )?;
+
+    let id4 = "33333333333333333333333333333333";
+    let long_text = "x".repeat(100 * 1024);
+    std::fs::write(
+        outbox.join(format!("{id4}.json")),
+        format!(r#"{{"kind":"text","text":"{long_text}"}}"#),
+    )?;
+
+    let id5 = "44444444444444444444444444444444";
+    std::fs::write(outbox.join(format!("{id5}.bin")), b"oversized payload")?;
+    std::fs::write(
+        outbox.join(format!("{id5}.json")),
+        vec![b' '; (scrip_app::outbox::MAX_MANIFEST_BYTES + 1) as usize],
+    )?;
+
+    // Scrip's own data remains unreadable directly or via a symlink placed in the outbox.
+    let secret = app_data.join(inprocess::DATA_SUBDIR).join("own-keys.db");
+    std::fs::write(&secret, b"device keys")?;
+    assert!(scrip.add_file(&secret).await.is_err());
+    #[cfg(unix)]
+    {
+        let link = outbox.join("smuggled.txt");
+        std::os::unix::fs::symlink(&secret, &link)?;
+        assert!(scrip.add_file(&link).await.is_err());
+        std::fs::remove_file(&link)?;
+    }
+
+    let entries = scrip_app::outbox::load(&outbox);
+    assert_eq!(entries.len(), 4);
+    assert!(!outbox.join(format!("{id5}.json")).exists());
+    assert!(!outbox.join(format!("{id5}.bin")).exists());
+
+    let asked = Arc::new(std::sync::Mutex::new(None::<String>));
+    let actions = share::plan(
+        entries
+            .iter()
+            .map(scrip_app::outbox::Entry::shared)
+            .collect(),
+        OWN,
+    );
+    let report =
+        share::confirm_and_route(&scrip, actions, Arc::new(share::NoStreams), |question| {
+            let asked = asked.clone();
+            async move {
+                *asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(question);
+                true
+            }
+        })
+        .await
+        .ok_or("cancelled")?;
+    assert_eq!(report.saved.len(), 4, "{:?}", report.failed);
+    for entry in &entries {
+        scrip_app::outbox::remove(entry);
+    }
+    assert_eq!(std::fs::read_dir(&outbox)?.count(), 0);
+
+    let asked = asked
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .ok_or("the person was not asked")?;
+    assert!(asked.contains("vacation-photo.jpg"), "{asked}");
+    assert!(asked.contains("scan.pdf"), "{asked}");
+    assert!(!asked.contains(".bin"), "{asked}");
+
+    let feed = scrip.feed(None, None).await?;
+    assert_eq!(feed.len(), 4);
+    let photo_item = feed
+        .iter()
+        .find(|i| {
+            i.file
+                .as_ref()
+                .is_some_and(|f| f.name == "vacation-photo.jpg")
+        })
+        .ok_or("missing vacation-photo.jpg")?;
+    let saved_photo = scrip
+        .save_file(&photo_item.id, &dir.path().join("out-photo.jpg"))
+        .await?;
+    assert_eq!(std::fs::read(saved_photo)?, photo_bytes);
+
+    let pdf_item = feed
+        .iter()
+        .find(|i| i.file.as_ref().is_some_and(|f| f.name == "scan.pdf"))
+        .ok_or("missing scan.pdf")?;
+    let saved_pdf = scrip
+        .save_file(&pdf_item.id, &dir.path().join("out-scan.pdf"))
+        .await?;
+    assert_eq!(std::fs::read(saved_pdf)?, pdf_bytes);
+
+    let text_file_item = feed
+        .iter()
+        .find(|i| {
+            i.file
+                .as_ref()
+                .is_some_and(|f| f.name == share::LONG_TEXT_NAME)
+        })
+        .ok_or("missing shared.txt")?;
+    let saved_text = scrip
+        .save_file(&text_file_item.id, &dir.path().join("out-shared.txt"))
+        .await?;
+    assert_eq!(std::fs::read(saved_text)?, long_text.as_bytes());
+
+    assert!(
+        feed.iter()
+            .any(|i| i.text.as_deref() == Some("copied in shortcuts"))
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phone_clipboard_images_sync_and_skip_echo() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (phone_a, service_a) = phone(&dir.path().join("phone_a"), "Phone A").await?;
+    let (phone_b, service_b) = phone(&dir.path().join("phone_b"), "Phone B").await?;
+
+    let (ticket_tx, ticket_rx) = std::sync::mpsc::channel();
+    let inviting = tokio::spawn({
+        let app = phone_a.clone();
+        let approver = phone_a.clone();
+        let sink: Arc<dyn PairingSink> = Arc::new(move |event| match event {
+            PairingEvent::Ticket { ticket } => {
+                let _ = ticket_tx.send(ticket);
+            }
+            PairingEvent::Confirm { .. } => {
+                approver.answer_pairing("a-invite", true);
+            }
+            PairingEvent::Started { .. }
+            | PairingEvent::Waiting { .. }
+            | PairingEvent::Cancelled => {}
+        });
+        async move { app.invite("a-invite", sink).await }
+    });
+    let ticket =
+        tokio::task::spawn_blocking(move || ticket_rx.recv_timeout(Duration::from_secs(30)))
+            .await??;
+    let approver = phone_b.clone();
+    let sink: Arc<dyn PairingSink> = Arc::new(move |event| {
+        if let PairingEvent::Confirm { .. } = event {
+            approver.answer_pairing("b-join", true);
+        }
+    });
+    phone_b.join(&ticket, "b-join", sink).await?;
+    inviting.await??;
+    assert_eq!(phone_b.devices().await?.len(), 2);
+
+    let jpeg_bytes: Vec<u8> = (0..8_192u32).map(|i| ((i * 19 + 3) % 251) as u8).collect();
+    let read_dir = dir.path().join("cache_a").join("clipboard").join("in");
+    std::fs::create_dir_all(&read_dir)?;
+    let id = scrip_app::clipboard_image::new_id().map_err(std::io::Error::other)?;
+    let staged = read_dir.join(scrip_app::clipboard_image::name_for(&id, "image/jpeg"));
+    std::fs::write(&staged, &jpeg_bytes)?;
+    let bytes =
+        scrip_app::clipboard_image::read(&read_dir, "image/jpeg", &staged, jpeg_bytes.len() as u64)
+            .map_err(std::io::Error::other)?;
+    assert!(!staged.exists());
+
+    let captured = scrip_app::autopaste::Captured::Image {
+        mime: "image/jpeg".into(),
+        bytes: bytes.clone(),
+    };
+    let Some(scrip_app::autopaste::AddChoice::Image { name, hash }) = scrip_app::autopaste::decide(
+        true,
+        Some(&captured),
+        &[],
+        None,
+        None,
+        &[],
+        1_700_000_000_000,
+    ) else {
+        return Err("expected autopaste to accept staged image".into());
+    };
+    let item = service_a.add_file_from_bytes(&name, bytes).await?;
+
+    service_b.sync_now().await?;
+    let mut prompts = NoPrompts;
+    let Response::Items { items, not_here } = service_b
+        .handle(
+            Request::List {
+                limit: 10,
+                query: None,
+                kinds: None,
+            },
+            &mut prompts,
+        )
+        .await?
+    else {
+        return Err("expected list items".into());
+    };
+    assert!(not_here.contains(&item.id));
+    assert!(scrip_app::autocopy::choose(true, "Phone B", None, &items, &not_here).is_none());
+
+    service_b.save_file(&item.id, dir.path(), true).await?;
+    let Response::Items { items, not_here } = service_b
+        .handle(
+            Request::List {
+                limit: 10,
+                query: None,
+                kinds: None,
+            },
+            &mut prompts,
+        )
+        .await?
+    else {
+        return Err("expected list items".into());
+    };
+    assert!(!not_here.contains(&item.id));
+    assert_eq!(
+        scrip_app::autocopy::choose(true, "Phone B", None, &items, &not_here),
+        Some(scrip_app::autocopy::CopyChoice::Image {
+            id: item.id.clone(),
+            mime: "image/jpeg".into(),
+        })
+    );
+
+    let read_back = phone_b.read_image_bytes(&item.id).await?;
+    assert_eq!(read_back, jpeg_bytes);
+    let write_dir = dir.path().join("cache_b").join("clipboard");
+    let written_path = scrip_app::clipboard_image::write(&write_dir, "image/jpeg", &read_back)
+        .map_err(std::io::Error::other)?;
+    assert_eq!(std::fs::read(&written_path)?, jpeg_bytes);
+
+    let written = scrip_app::autopaste::Written::default();
+    let written_hash = written.note_bytes(&read_back);
+    assert_eq!(written_hash, hash);
+    assert!(
+        scrip_app::autopaste::decide(
+            true,
+            Some(&scrip_app::autopaste::Captured::Image {
+                mime: "image/jpeg".into(),
+                bytes: read_back,
+            }),
+            &written.hashes(),
+            Some(&written_hash),
+            None,
+            &items,
+            1_700_000_005_000,
+        )
+        .is_none()
+    );
+
+    drop(service_a);
+    drop(service_b);
     Ok(())
 }
