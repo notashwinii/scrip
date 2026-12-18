@@ -237,16 +237,19 @@ export function SettingsDialog({
           {devices !== null && (
             <ul className="m-0 list-none rounded-xl bg-surface-subtle px-3.5 py-1">
               {devices.map((d) => (
-                <li key={d.nodeId} className="flex items-baseline gap-2 py-2 text-[13px]">
+                <li key={d.nodeId} className="flex items-center gap-2 py-2 text-[13px]">
                   <span className="min-w-0 truncate text-ink">{d.name || "Unnamed device"}</span>
                   {d.thisDevice && (
                     <span className="shrink-0 text-[12px] text-muted">this device</span>
                   )}
-                  <span className="ml-auto flex shrink-0 items-baseline gap-2">
+                  <span className="ml-auto flex shrink-0 items-center gap-2">
+                    <span className="font-mono text-[12px] tabular-nums text-muted">
+                      {d.nodeId.slice(-8)}
+                    </span>
                     {!d.thisDevice && (
                       <button
                         type="button"
-                        className="btn-action"
+                        className="btn min-h-7 px-2.5 text-[12px]"
                         disabled={deviceBusy}
                         aria-label={`Remove ${d.name || "device"}`}
                         onClick={() => askRemove(d)}
@@ -254,9 +257,6 @@ export function SettingsDialog({
                         Remove
                       </button>
                     )}
-                    <span className="font-mono text-[12px] tabular-nums text-muted">
-                      {d.nodeId.slice(-8)}
-                    </span>
                   </span>
                 </li>
               ))}
@@ -264,12 +264,7 @@ export function SettingsDialog({
           )}
           {devices?.some((d) => d.thisDevice) === true && status.paired && (
             <div className="mt-3 flex items-center gap-2">
-              <button
-                type="button"
-                className="btn btn-danger"
-                disabled={deviceBusy}
-                onClick={askLeave}
-              >
+              <button type="button" className="btn" disabled={deviceBusy} onClick={askLeave}>
                 Leave this mesh
               </button>
               <span className="text-[12px] text-muted">
