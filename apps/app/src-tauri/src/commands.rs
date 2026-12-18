@@ -28,6 +28,10 @@ pub struct Scrip {
     /// The app's own data directories (its keys and database): a file under one of them is
     /// never added, so nothing in the window's power can put them on other devices.
     own_data_dirs: Vec<PathBuf>,
+    /// Directories inside an own data directory that other software fills: the outbox an App
+    /// Intent leaves a payload in. A file there was written from outside the app, so it is the
+    /// person's to add; the rest of the data directory stays refused.
+    handed_in_dirs: Vec<PathBuf>,
     /// The pairing in progress, if any (one at a time).
     pairing: Mutex<Option<Arc<PairingSession>>>,
     /// Sessions cancelled before their request registered them (the window may cancel while
@@ -42,6 +46,7 @@ impl Scrip {
         Self {
             backend,
             own_data_dirs: Vec::new(),
+            handed_in_dirs: Vec::new(),
             pairing: Mutex::new(None),
             early_cancels: Mutex::new(VecDeque::new()),
             native_confirm: None,
@@ -53,6 +58,15 @@ impl Scrip {
     #[must_use]
     pub fn with_own_data_dirs(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
         self.own_data_dirs = dirs.into_iter().collect();
+        self
+    }
+
+    /// Allows files under these directories even though they sit inside an own data directory.
+    /// Only the outbox an App Intent fills should be named here: everything else in the app's
+    /// data (its keys, its database) must stay unreadable as a clip.
+    #[must_use]
+    pub fn with_handed_in_dirs(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.handed_in_dirs = dirs.into_iter().collect();
         self
     }
 
@@ -119,33 +133,9 @@ impl Scrip {
     }
 
     pub async fn add_file(&self, path: &Path) -> CommandResult<ItemView> {
-        self.refuse_own_data(path)?;
+        refuse_own_data(path, &self.own_data_dirs, &self.handed_in_dirs)?;
         let item = self.backend.add_file(path).await?;
         Ok(ItemView::from_item(&item, true))
-    }
-
-    /// Refuses a file under one of [`Scrip::with_own_data_dirs`]'s directories. The path is
-    /// canonicalized first, so a symlink on the way cannot make the app's keys or database look
-    /// like somebody else's file.
-    fn refuse_own_data(&self, path: &Path) -> CommandResult<()> {
-        if self.own_data_dirs.is_empty() {
-            return Ok(());
-        }
-        let Ok(real) = path.canonicalize() else {
-            // Missing, unreadable or a loop: the open that follows says why.
-            return Ok(());
-        };
-        if self
-            .own_data_dirs
-            .iter()
-            .any(|dir| dir.canonicalize().is_ok_and(|dir| real.starts_with(dir)))
-        {
-            return Err(CommandError::failed(format!(
-                "{} is one of Scrip's own files and cannot be added",
-                path.display()
-            )));
-        }
-        Ok(())
     }
 
     /// Adds a file item named `name` from an open source (e.g. a file shared from another app).
@@ -329,6 +319,32 @@ fn unexpected(response: &Response) -> CommandError {
     CommandError::failed("unexpected reply from scripd")
 }
 
+/// Refuses a file under one of `own` unless it is under one of `handed_in` too. The path is
+/// canonicalized first, so a symlink on the way cannot make the app's keys or database look like
+/// somebody else's file, or the outbox (which sits inside the app's data) look like the rest of
+/// it. A path that cannot be canonicalized is left to the open that follows, which says why.
+fn refuse_own_data(path: &Path, own: &[PathBuf], handed_in: &[PathBuf]) -> CommandResult<()> {
+    if own.is_empty() {
+        return Ok(());
+    }
+    let Ok(real) = path.canonicalize() else {
+        return Ok(());
+    };
+    if inside_any(&real, handed_in) || !inside_any(&real, own) {
+        return Ok(());
+    }
+    Err(CommandError::failed(format!(
+        "{} is one of Scrip's own files and cannot be added",
+        path.display()
+    )))
+}
+
+/// Whether the canonical path `real` is inside one of `dirs`.
+fn inside_any(real: &Path, dirs: &[PathBuf]) -> bool {
+    dirs.iter()
+        .any(|dir| dir.canonicalize().is_ok_and(|dir| real.starts_with(dir)))
+}
+
 /// A feed request: a blank query searches nothing, and the limit is kept sensible.
 pub fn list_request(query: Option<String>, limit: Option<u32>) -> Request {
     Request::List {
@@ -413,6 +429,46 @@ pub fn join_request(ticket: &str) -> CommandResult<Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_handed_in_outbox_inside_the_apps_data_can_be_added() -> std::io::Result<()> {
+        let data = tempfile::tempdir()?;
+        let outbox = data.path().join("outbox");
+        std::fs::create_dir_all(&outbox)?;
+        let note = outbox.join("note.txt");
+        std::fs::write(&note, b"from a shortcut")?;
+        let key = data.path().join("keys.db");
+        std::fs::write(&key, b"the mesh's keys")?;
+        let settings = data.path().join("settings.json");
+        std::fs::write(&settings, b"{}")?;
+        let own = vec![data.path().to_path_buf()];
+        let handed_in = vec![outbox.clone()];
+
+        assert!(refuse_own_data(&note, &own, &handed_in).is_ok());
+        assert!(refuse_own_data(&key, &own, &handed_in).is_err());
+        assert!(refuse_own_data(&settings, &own, &handed_in).is_err());
+        // A file outside the app's data is somebody else's as usual.
+        let elsewhere = tempfile::tempdir()?;
+        let shared = elsewhere.path().join("shared.txt");
+        std::fs::write(&shared, b"shared")?;
+        assert!(refuse_own_data(&shared, &own, &handed_in).is_ok());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_the_outbox_does_not_smuggle_the_apps_data() -> std::io::Result<()> {
+        let data = tempfile::tempdir()?;
+        let outbox = data.path().join("outbox");
+        std::fs::create_dir_all(&outbox)?;
+        let key = data.path().join("keys.db");
+        std::fs::write(&key, b"keys")?;
+        let link = outbox.join("innocent.txt");
+        std::os::unix::fs::symlink(&key, &link)?;
+        let own = vec![data.path().to_path_buf()];
+        assert!(refuse_own_data(&link, &own, &[outbox]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn feed_requests_trim_the_query_and_bound_the_limit() {

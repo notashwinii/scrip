@@ -149,10 +149,16 @@ pub fn run() -> tauri::Result<()> {
                 let data = app.path().app_data_dir()?;
                 let (service, starter) = ServiceHandle::starting();
                 // The service keeps its keys and database in `data`, so no path into it can be
-                // added as a file, whatever the window asks for.
-                let scrip = Scrip::new(Backend::InProcess(service))
-                    .with_own_data_dirs([data.clone()])
-                    .with_native_confirm(native_confirm(app.handle().clone()));
+                // added as a file, whatever the window asks for. The one exception is the
+                // outbox "Send to Scrip" fills from outside the app (see `ios::outbox_in`).
+                let scrip = {
+                    let scrip = Scrip::new(Backend::InProcess(service))
+                        .with_own_data_dirs([data.clone()])
+                        .with_native_confirm(native_confirm(app.handle().clone()));
+                    #[cfg(target_os = "ios")]
+                    let scrip = scrip.with_handed_in_dirs([crate::ios::outbox_in(&data)]);
+                    scrip
+                };
                 app.manage(scrip);
                 app.manage(PromptGate::default());
                 app.manage(PendingInvite::default());
@@ -204,11 +210,19 @@ pub fn run() -> tauri::Result<()> {
             if let Some(foreground) = app.try_state::<Foreground>() {
                 foreground.resume();
             }
+            // A shortcut run opened the app for what it sent, not for the clipboard. Checked
+            // before the clipboard step is woken, while the outbox still holds the entry.
+            #[cfg(target_os = "ios")]
+            if crate::ios::outbox_pending(app) {
+                note_foreign_entry(app);
+            }
             // A resume syncs at once; add what was copied, then copy the newest clip once that
             // round settles.
             wake.notify_one();
             #[cfg(target_os = "android")]
             tauri::async_runtime::spawn(crate::android::take_shares(app.clone()));
+            #[cfg(target_os = "ios")]
+            tauri::async_runtime::spawn(crate::ios::drain_outbox(app.clone()));
         }
         if let RunEvent::WindowEvent {
             event: WindowEvent::Suspended,
@@ -266,11 +280,18 @@ async fn start(
     if let Some(foreground) = app.try_state::<Foreground>() {
         foreground.resume();
     }
+    #[cfg(target_os = "ios")]
+    if crate::ios::outbox_pending(&app) {
+        note_foreign_entry(&app);
+    }
     wake.notify_one();
     #[cfg(target_os = "android")]
     crate::android::after_start(&app).await;
     #[cfg(target_os = "ios")]
-    crate::ios::after_start(&app);
+    {
+        crate::ios::after_start(&app);
+        tauri::async_runtime::spawn(crate::ios::drain_outbox(app.clone()));
+    }
 }
 
 /// Runs the clipboard steps of a foreground (first start and every resume), on the settings the

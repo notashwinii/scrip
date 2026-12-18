@@ -33,6 +33,7 @@ use crate::autopaste::Captured;
 use crate::clipboard_image::{self, Reply};
 use crate::commands::Scrip;
 use crate::error::{CommandError, CommandResult};
+use crate::outbox;
 use crate::share;
 use crate::view::ItemView;
 
@@ -73,6 +74,25 @@ pub(crate) fn inbox_dir(app: &AppHandle) -> Option<PathBuf> {
         .document_dir()
         .ok()
         .map(|documents| documents.join("Inbox"))
+}
+
+/// `Application Support/<bundle id>/outbox`, where the "Send to Scrip" App Intent leaves text and
+/// files for the app to confirm and add.
+pub(crate) fn outbox_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_data_dir().ok().map(|data| outbox_in(&data))
+}
+
+/// The outbox inside the app's data directory `data`; the Swift side names the same directory
+/// (see `Outbox.directory` in `ios/Swift/SendToScripIntent.swift`).
+pub(crate) fn outbox_in(data: &std::path::Path) -> PathBuf {
+    data.join("outbox")
+}
+
+/// Whether a shortcut left something for this foreground. Checked before the clipboard step, so
+/// a run of "Send to Scrip" (which opens the app) is not also a clipboard read: the person came
+/// for what the shortcut sent, not for what they copied.
+pub(crate) fn outbox_pending(app: &AppHandle) -> bool {
+    outbox_dir(app).is_some_and(|dir| outbox::pending(&dir))
 }
 
 /// What the clipboard holds, or `None` when there is nothing to read (the Swift side checks
@@ -125,6 +145,54 @@ pub(crate) async fn write_image(app: &AppHandle, mime: &str, bytes: &[u8]) -> Re
         .write_clipboard_image(&path, mime)
         .await
         .map_err(|e| format!("copying failed: {e}"))
+}
+
+/// Takes what "Send to Scrip" left in the outbox, asks once in a system dialog, adds what the
+/// person approved, and removes the entries that were handled. Runs at start and on every
+/// resume: the intent opens the app, and this is where the app meets the service.
+pub(crate) async fn drain_outbox(app: AppHandle) {
+    let Some(dir) = outbox_dir(&app) else {
+        return;
+    };
+    let report = {
+        let gate = app.state::<share::PromptGate>();
+        let _guard = gate.lock().await;
+        let entries = outbox::load(&dir);
+        if entries.is_empty() {
+            return;
+        }
+        let Some(scrip) = app.try_state::<Scrip>() else {
+            return;
+        };
+        let actions = share::plan(
+            entries.iter().map(outbox::Entry::shared).collect(),
+            &app.config().identifier,
+        );
+        let ask = |question: String| {
+            crate::handlers::ask_native(&app, "Add to Scrip?", question, "Add", "Cancel")
+        };
+        let report =
+            share::confirm_and_route(&scrip, actions, Arc::new(share::NoStreams), ask).await;
+        // The Shortcut ran once: whatever happened, these entries are done. The person can run
+        // it again; leaving them would ask about the same thing at every open.
+        for entry in &entries {
+            outbox::remove(entry);
+        }
+        report
+    };
+    match report {
+        None => tracing::info!("what the Shortcut left was not added"),
+        Some(report) if !report.failed.is_empty() => {
+            if let Some(text) = report.summary() {
+                say(&app, text).await;
+            }
+        }
+        Some(report) => {
+            if let Some(text) = report.summary() {
+                tracing::info!(message = %text, "scrip");
+            }
+        }
+    }
 }
 
 /// Lets the person pick files (or, with `photos`, photos and videos in the system photo picker,
