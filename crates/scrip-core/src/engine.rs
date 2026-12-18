@@ -1409,7 +1409,9 @@ impl Engine {
     }
 
     /// Signs a removal (or recovery) on top of the adopted tip, keeping every current member but
-    /// `target`, with a fresh secret.
+    /// `target`, with a fresh secret. A record this device already signed for the same epoch on
+    /// the same parent is refused: signing a second one would prove it equivocated, and an
+    /// equivocator's records remove no one.
     fn sign_rotation(&mut self, kind: u8, target: DeviceId) -> Result<(RemovalRecord, MeshSecret)> {
         let epoch = self
             .ledger
@@ -1417,6 +1419,15 @@ impl Engine {
             .checked_add(1)
             .filter(|epoch| *epoch < scrip_proto::removal::MAX_REMOVAL_EPOCH)
             .ok_or_else(|| CoreError::Invalid("the mesh ran out of key epochs".into()))?;
+        let prev_chain_hash = self.ledger.tip_chain_hash();
+        let self_id = self.self_id()?;
+        if self.ledger.removals().any(|r| {
+            r.signer == self_id && r.epoch == epoch && r.prev_chain_hash == prev_chain_hash
+        }) {
+            return Err(CoreError::Invalid(
+                "this device already signed a rotation record for this epoch".into(),
+            ));
+        }
         let new_secret = MeshSecret::generate()?;
         let surviving: Vec<DeviceId> = self
             .ledger
@@ -1434,7 +1445,7 @@ impl Engine {
                 epoch,
                 prev_hash: self.ledger.tip_secret_hash(),
                 new_hash: secret_hash(new_secret.as_bytes()),
-                prev_chain_hash: self.ledger.tip_chain_hash(),
+                prev_chain_hash,
                 surviving,
                 at_ms: now_ms(),
             },
@@ -3809,6 +3820,47 @@ mod tests {
             e[1].mesh_secret()?.as_bytes()
         );
         let _ = (by_a, by_b);
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_rotation_record_on_one_parent_is_refused() -> Result<()> {
+        let (mut e, ids) = mesh(&["a", "b", "t"])?;
+        let (a_id, t_id) = (e[0].self_id()?, device_bytes(&ids[2])?);
+        let checkpoint = e[0].ledger.checkpoint().clone();
+        // A genuine record of this device for the next epoch on this parent, left in storage by
+        // an older state (it extends a secret the chain no longer names, so it is not adopted).
+        let stored = RemovalRecord::sign(
+            &e[0].signing_key()?,
+            RemovalDraft {
+                kind: KIND_REMOVE,
+                target: t_id,
+                epoch: checkpoint.epoch + 1,
+                prev_hash: secret_hash(&[9; 32]),
+                new_hash: secret_hash(&[8; 32]),
+                prev_chain_hash: checkpoint.chain_hash,
+                surviving: vec![a_id],
+                at_ms: TEST_NOW,
+            },
+        )?;
+        let stored_id = stored.id()?;
+        let admissions: Vec<AdmissionRecord> = e[0].ledger.admissions().cloned().collect();
+        e[0].ledger = Ledger::restore(a_id, checkpoint, Vec::new(), admissions, vec![stored]);
+        assert_eq!(e[0].ledger.tip(), 0);
+        assert!(e[0].ledger.is_member(&t_id));
+        assert!(
+            e[0].ledger
+                .removals()
+                .any(|r| r.id().ok() == Some(stored_id))
+        );
+        // A second record on that parent would prove this device equivocated, so it is refused
+        // and nothing is signed.
+        let refused = e[0].remove_device(&ids[2], &ids[0], TEST_NOW).err();
+        assert!(
+            matches!(refused, Some(CoreError::Invalid(ref why)) if why.contains("already signed")),
+            "{refused:?}"
+        );
+        assert_eq!(e[0].ledger.tip(), 0);
         Ok(())
     }
 
