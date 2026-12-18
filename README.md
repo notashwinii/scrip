@@ -541,14 +541,24 @@ ignored). An update must be signed with the same key as the installed app.
   shortly after each change, and every minute. Downloads and the spool round work as on the
   desktop.
 - **Clipboard on open.** Two opt-in settings in the app's Settings, off by default and kept on
-  this phone. **Add what I copied when I open Scrip** adds text you copied in another app as a
-  clip when you come back to Scrip, and **Copy the newest clip when I open Scrip** puts the
-  newest text or link clip from another device on the clipboard. Adding runs first, so text
-  copied on the phone is added here and then never copied back (Scrip does not copy a clip this
-  device wrote). Text only: an image on the clipboard is ignored, and the app's own copies
-  (copy-on-open and the copy button) never come back as clips.
-  Phones do not mark passwords on the clipboard the way desktop password managers do, so with
-  this setting on, a password you copied and then opened Scrip with is sent like any other text.
+  this phone. **Add what I copied when I open Scrip** adds what you copied in another app as a
+  clip when you come back to Scrip — text or an image. **Copy the newest clip when I open Scrip**
+  puts the newest text, link or image clip from another device on the clipboard: images go on as
+  images when their bytes are already on the phone and they are at most 50 MiB. Adding runs
+  first, so what was copied on the phone is added here and then never copied back (Scrip does
+  not copy a clip this device wrote). An image becomes a file clip named
+  `copied-YYYYMMDD-HHMMSS.png` (or `.jpg`, `.heic`…), the same naming the desktop uses.
+  Android and other apps can mark a copy as sensitive (password managers do): such a copy is
+  skipped before any of it is read, and everything Scrip itself puts on the clipboard is marked
+  sensitive too, so other apps can skip it. With this setting on, text you copied and then
+  opened Scrip with — a password included — is sent like any other text; Scrip says so on the
+  setting.
+- **Quick Settings tile.** Add **Send to Scrip** to the shade (Edit tiles, drag it in). Tapping
+  it reads the clipboard once, right then, while its own silent activity has focus: text or one
+  image, refused if the copy is marked sensitive. It then opens Scrip, which lists what arrived
+  and saves it only after you confirm, and a toast says **Sent to Scrip**. If Scrip is already
+  in front when you tap the tile, the item is picked up the next time Scrip comes to the
+  foreground. The tile never saves anything on its own and has no background service.
 - The window respects the status bar, navigation bar, display cutouts and the keyboard, which
   never covers the text field you are typing in.
 
@@ -560,8 +570,12 @@ Permissions: network access and network/Wi-Fi state only.
   you leave it. Use a spool so changes reach the phone (and leave it) the next time the app is
   opened. A periodic background job (WorkManager) is planned.
 - **The clipboard is read only while the app is open and focused.** Android lets the focused
-  app read the clipboard, so what you copied elsewhere is added when you come back to Scrip,
-  never while it is in the background.
+  app read the clipboard, so what you copied elsewhere is added when you come back to Scrip
+  (or when you tap the tile), never while it is in the background. A foreground that came from a
+  `scrip://` link or an opened document does not read the clipboard at all.
+- **Clipboard images are capped at 50 MiB** and are only copied from another device when their
+  bytes are already downloaded; Scrip never waits for a download to put something on the
+  clipboard. An image no longer on the clipboard may still be a clip in the feed.
 - **Large transfers stop when you leave the app.** A file download or upload in progress is
   resumed the next time the app is open (transfers resume where they stopped).
 - **Sharing opens Scrip.** The share is saved in the background, but the app comes to the
@@ -618,16 +632,38 @@ lives in `apps/app/src-tauri/Info.ios.plist`.
   shortly after each change, and every minute.
 - **Clipboard on open.** The same two opt-in settings as on Android. **Add what I copied when I
   open Scrip** reads the clipboard once when the app comes to the foreground and adds new text
-  as a clip, and **Copy the newest clip when I open Scrip** puts the newest text or link clip
-  from another device on the clipboard. Text only: images on the clipboard are ignored, and
-  Scrip's own copies never come back as clips.
-  Phones do not mark passwords on the clipboard the way desktop password managers do, so with
-  this setting on, a password you copied and then opened Scrip with is sent like any other text.
+  or an image as a clip, and **Copy the newest clip when I open Scrip** puts the newest text,
+  link or image clip from another device on the clipboard. Images go on as images when their
+  bytes are already on the phone and they are at most 50 MiB; an added image becomes a file clip
+  named `copied-YYYYMMDD-HHMMSS.png`. Scrip checks `hasStrings`/`hasImages` before reading, so an
+  empty clipboard costs no paste prompt, and every write is `localOnly`, so what Scrip copies
+  does not follow you to another device through Universal Clipboard. A foreground opened by a
+  `scrip://` link or a document opened in Scrip does not read the clipboard at all.
+  With this setting on, text you copied and then opened Scrip with — a password included — is
+  sent like any other text.
 
-### Drop to Scrip (Shortcuts)
+### Send to Scrip (Shortcuts, App Intents)
 
-iOS does not let a free Apple ID use App Groups, so Scrip ships no share extension. Shortcuts
-cover the same ground:
+Scrip ships a **Send to Scrip** action built with Apple's App Intents framework, so it shows up
+in the Shortcuts app (and in Spotlight) without any setup. It takes optional **Text** and
+**File** inputs, writes them into the app's own outbox, and opens Scrip; Scrip lists what arrived
+in a system dialog and adds it only if you confirm. The action never reads the clipboard itself:
+the Shortcut passes what it already has, which avoids the system paste prompt and is the
+documented pattern.
+
+To send whatever is on the clipboard in two taps (or two back taps):
+
+1. Open **Shortcuts** and create a Shortcut.
+2. Add **Get Clipboard**.
+3. Add **Send to Scrip** and set its **Text** input to the Clipboard variable (tap the field and
+   pick the Get Clipboard result). It also has a **File** input, for a photo or document.
+4. Name it, then go to **Settings › Accessibility › Touch › Back Tap › Double Tap** and choose
+   the Shortcut. Double-tapping the back of the phone now sends the clipboard to Scrip.
+
+Scrip opens for the confirm dialog; it can be sent to the background again with a swipe. Files
+are copied into the outbox, so a shortcut can send a photo without another app's file picker.
+
+Older, drop-based shortcuts still work:
 
 - **Text or a link:** a Shortcut whose **Open URLs** action is
   `scrip://drop?payload=<URL-encoded text>`. Scrip lists the text in a system dialog before it is
@@ -644,7 +680,9 @@ cover the same ground:
   access, and reading another app's text can show the system's paste prompt: allow pasting for
   Scrip under Settings › Scrip to skip it.
 - **Large transfers stop when you leave the app.** They resume the next time it opens.
-- **No share sheet.** Use "Open in Scrip" or the Shortcut above.
+- **Clipboard images are capped at 50 MiB** and are only copied from another device when their
+  bytes are already on the phone.
+- **No share sheet.** Use "Open in Scrip" or **Send to Scrip** above.
 - **Opened in place.** A document the system opens in place and does not let Scrip read is
   refused with a message; copy it into the Inbox or pick it with Add files instead.
 - **Spool certificates** are checked against the Mozilla root certificates built into Scrip, not
