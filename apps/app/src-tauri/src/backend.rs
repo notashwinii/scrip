@@ -290,14 +290,19 @@ impl Backend {
     /// checked: a path that is a symlink — or one swapped for a symlink after it was listed —
     /// is refused instead of read.
     pub async fn add_file(&self, source: &Path) -> CommandResult<Item> {
+        let name = source
+            .file_name()
+            .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+        self.add_file_as(source, &name).await
+    }
+
+    /// Adds the regular file at `source` under the item name `name`.
+    pub async fn add_file_as(&self, source: &Path, name: &str) -> CommandResult<Item> {
         let shown = source.display().to_string();
         let file = open_regular_file(source)?;
         let meta = file.metadata().map_err(CoreError::from)?;
         check_size(&shown, meta.len())?;
-        let name = source
-            .file_name()
-            .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
-        self.add_stream(&name, FileSource::File(file)).await
+        self.add_stream(name, FileSource::File(file)).await
     }
 
     /// Adds a file item named `name` with the bytes of `source`, streamed (never read into

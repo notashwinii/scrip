@@ -15,7 +15,9 @@
 //! forever; entries the app took are removed by the caller once the service handled them. Taking
 //! is capped per drain, so a large outbox is worked through a batch at a time.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use scrip_core::files::MAX_FILE_SIZE;
 use serde::Deserialize;
@@ -65,11 +67,18 @@ impl Entry {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum Manifest {
-    Text { text: String },
-    File { name: String, file: String },
+    Text {
+        text: String,
+    },
+    File {
+        name: String,
+        file: String,
+        #[serde(default)]
+        mime: Option<String>,
+    },
 }
 
-/// Reads the entries `dir` holds, in name order, and removes the ones that cannot be used.
+/// Reads the entries `dir` holds, in sorted id order, and removes the ones that cannot be used.
 /// A missing or unreadable directory is an empty outbox.
 pub fn load(dir: &Path) -> Vec<Entry> {
     let Ok(read) = std::fs::read_dir(dir) else {
@@ -121,23 +130,81 @@ pub fn remove(entry: &Entry) {
     }
 }
 
-/// Reads one manifest; `Ok(None)` when it is not an outbox entry at all.
-fn read_one(dir: &Path, manifest: &Path) -> Result<Option<Entry>, String> {
-    let name = manifest
+/// Removes leftover `<id>.bin` payloads in `dir` that have no matching `<id>.json` manifest and
+/// have sat in the outbox for at least `min_age`.
+pub fn sweep_orphans(dir: &Path, min_age: Duration) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = (!min_age.is_zero()).then(SystemTime::now);
+    for entry in read.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+            continue;
+        }
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| is_hex_id(s))
+        else {
+            continue;
+        };
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_file() || dir.join(format!("{id}.json")).symlink_metadata().is_ok() {
+            continue;
+        }
+        if let Some(now) = now {
+            let old_enough = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= min_age);
+            if !old_enough {
+                continue;
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+fn is_hex_id(stem: &str) -> bool {
+    stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn manifest_id(manifest: &Path) -> Option<&str> {
+    manifest
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| "the manifest has no UTF-8 name".to_owned())?;
-    let id = name
-        .strip_suffix(".json")
-        .filter(|stem| stem.len() == 32 && stem.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| "the manifest is not named for an entry".to_owned())?;
-    let meta = manifest
-        .symlink_metadata()
+        .and_then(|n| n.strip_suffix(".json"))
+        .filter(|stem| is_hex_id(stem))
+}
+
+/// Reads at most [`MAX_MANIFEST_BYTES`] from a plain manifest file (never following symlinks).
+fn read_bounded_manifest(manifest: &Path) -> Result<Vec<u8>, String> {
+    let file = crate::backend::open_regular_file(manifest).map_err(|e| e.message)?;
+    let meta = file
+        .metadata()
         .map_err(|e| format!("cannot read the manifest: {e}"))?;
     if meta.len() > MAX_MANIFEST_BYTES {
         return Err("the manifest is too large".to_owned());
     }
-    let bytes = std::fs::read(manifest).map_err(|e| format!("cannot read the manifest: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read the manifest: {e}"))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_MANIFEST_BYTES {
+        return Err("the manifest is too large".to_owned());
+    }
+    Ok(bytes)
+}
+
+/// Reads one manifest; `Ok(None)` when it is not an outbox entry at all.
+fn read_one(dir: &Path, manifest: &Path) -> Result<Option<Entry>, String> {
+    let id =
+        manifest_id(manifest).ok_or_else(|| "the manifest is not named for an entry".to_owned())?;
+    let bytes = read_bounded_manifest(manifest)?;
     let manifest_data: Manifest =
         serde_json::from_slice(&bytes).map_err(|e| format!("the manifest is not JSON: {e}"))?;
     let entry = match manifest_data {
@@ -158,7 +225,7 @@ fn read_one(dir: &Path, manifest: &Path) -> Result<Option<Entry>, String> {
                 content: Content::Text(text),
             }
         }
-        Manifest::File { name, file } => {
+        Manifest::File { name, file, mime } => {
             let file_name = Path::new(&file);
             if file_name.file_name().and_then(|n| n.to_str()) != Some(file.as_str())
                 || file.is_empty()
@@ -178,11 +245,8 @@ fn read_one(dir: &Path, manifest: &Path) -> Result<Option<Entry>, String> {
                     scrip_core::files::format_size(MAX_FILE_SIZE)
                 ));
             }
-            let name = if name.trim().is_empty() {
-                share::shared_file_name(None, None)
-            } else {
-                name
-            };
+            let raw_name = (!name.trim().is_empty()).then_some(name.as_str());
+            let name = share::shared_file_name(raw_name, mime.as_deref());
             Entry {
                 id: id.to_owned(),
                 manifest: manifest.to_path_buf(),
@@ -198,17 +262,23 @@ fn read_one(dir: &Path, manifest: &Path) -> Result<Option<Entry>, String> {
     Ok(Some(entry))
 }
 
-/// Removes a manifest that could not be used, and the payload it names when that name is safe.
+/// Removes a manifest that could not be used, and the payload it names when that name is safe
+/// (or `<id>.bin` if the manifest could not be read within bounds).
 fn remove_manifest_and_payload(dir: &Path, manifest: &Path) {
-    let payload = std::fs::read(manifest)
+    let named_payload = read_bounded_manifest(manifest)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).ok())
-        .and_then(|manifest| match manifest {
+        .and_then(|parsed| match parsed {
             Manifest::File { file, .. } => Some(file),
             Manifest::Text { .. } => None,
         })
-        .filter(|file| Path::new(file).file_name().and_then(|n| n.to_str()) == Some(file.as_str()))
-        .map(|file| dir.join(file))
+        .filter(|file| {
+            !file.is_empty()
+                && Path::new(file).file_name().and_then(|n| n.to_str()) == Some(file.as_str())
+        })
+        .map(|file| dir.join(file));
+    let payload = named_payload
+        .or_else(|| manifest_id(manifest).map(|id| dir.join(format!("{id}.bin"))))
         .filter(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_file()));
     if let Some(payload) = payload {
         let _ = std::fs::remove_file(payload);
@@ -452,6 +522,72 @@ mod tests {
         assert_eq!(
             share::plan(vec![entry.shared()], "com.ashwini.scrip"),
             vec![share::ShareAction::Text("hello".into())]
+        );
+    }
+
+    #[test]
+    fn oversized_manifest_with_companion_payload_is_removed_without_parsing() {
+        let dir = dir();
+        let payload = dir.path().join(format!("{ID}.bin"));
+        std::fs::write(&payload, b"orphan bytes").expect("the payload");
+        let big = dir.path().join(format!("{ID}.json"));
+        std::fs::write(&big, vec![b' '; (MAX_MANIFEST_BYTES + 1) as usize]).expect("the manifest");
+        assert!(load(dir.path()).is_empty());
+        assert!(!big.exists());
+        assert!(!payload.exists());
+        assert_eq!(
+            std::fs::read_dir(dir.path())
+                .expect("the directory")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn sweep_orphans_removes_old_orphan_bins_only() {
+        let dir = dir();
+        let orphan = dir.path().join(format!("{ID}.bin"));
+        std::fs::write(&orphan, b"leftover").expect("orphan");
+        let paired = dir.path().join(format!("{OTHER}.bin"));
+        std::fs::write(&paired, b"paired").expect("paired");
+        manifest(
+            dir.path(),
+            OTHER,
+            &format!(r#"{{"kind":"file","name":"keep.txt","file":"{OTHER}.bin"}}"#),
+        );
+        let unrelated = dir.path().join("other.bin");
+        std::fs::write(&unrelated, b"unrelated").expect("unrelated");
+
+        // Fresh orphan is kept when a non-zero age window is requested.
+        sweep_orphans(dir.path(), Duration::from_secs(3600));
+        assert!(orphan.exists());
+
+        // Immediate sweep removes only the orphan `<id>.bin`.
+        sweep_orphans(dir.path(), Duration::ZERO);
+        assert!(!orphan.exists());
+        assert!(paired.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn extensionless_file_entry_gets_extension_from_mime() {
+        let dir = dir();
+        let payload = dir.path().join(format!("{ID}.bin"));
+        std::fs::write(&payload, b"jpeg bytes").expect("the payload");
+        manifest(
+            dir.path(),
+            ID,
+            &format!(r#"{{"kind":"file","name":"scan","mime":"image/jpeg","file":"{ID}.bin"}}"#),
+        );
+        let entries = load(dir.path());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].content,
+            Content::File {
+                path: payload,
+                name: "scan.jpg".into(),
+                size: Some(10),
+            }
         );
     }
 }

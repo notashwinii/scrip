@@ -18,6 +18,8 @@ import UniformTypeIdentifiers
 
 @available(iOS 16.0, *)
 enum Outbox {
+  static let readyNotification = Notification.Name("com.ashwini.scrip.outboxReady")
+
   /// The outbox directory: Application Support/<bundle id>/outbox. Its parent is the app's data
   /// directory, which the Rust side reads (`src/ios.rs`).
   static func directory() throws -> URL {
@@ -40,20 +42,31 @@ enum Outbox {
   }
 
   static func write(text: String?, file: IntentFile?) throws {
-    var wrote = false
+    let trimmedText: String?
     if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       guard text.utf8.count <= maxTextBytes else {
         throw OutboxError.textTooLarge
       }
-      try writeManifest(["kind": "text", "text": text], id: newId())
-      wrote = true
+      trimmedText = text
+    } else {
+      trimmedText = nil
+    }
+    if trimmedText == nil && file == nil {
+      throw OutboxError.nothing
+    }
+    var textManifest: URL?
+    if let validText = trimmedText {
+      textManifest = try writeManifest(["kind": "text", "text": validText], id: newId())
     }
     if let file {
-      try writeFileEntry(file)
-      wrote = true
-    }
-    if !wrote {
-      throw OutboxError.nothing
+      do {
+        try writeFileEntry(file)
+      } catch {
+        if let written = textManifest {
+          try? FileManager.default.removeItem(at: written)
+        }
+        throw error
+      }
     }
   }
 
@@ -62,40 +75,47 @@ enum Outbox {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let id = newId()
     let payload = directory.appendingPathComponent("\(id).bin", isDirectory: false)
-    if let url = file.fileURL {
-      let accessing = url.startAccessingSecurityScopedResource()
-      defer {
-        if accessing { url.stopAccessingSecurityScopedResource() }
+    do {
+      if let url = file.fileURL {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer {
+          if accessing { url.stopAccessingSecurityScopedResource() }
+        }
+        let size = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber
+        guard let size, size.intValue > 0, size.intValue <= maxFileBytes else {
+          throw OutboxError.fileTooLarge
+        }
+        try FileManager.default.copyItem(at: url, to: payload)
+      } else {
+        let data = file.data
+        guard !data.isEmpty, data.count <= maxFileBytes else {
+          throw OutboxError.fileTooLarge
+        }
+        try data.write(to: payload, options: [.atomic])
       }
-      let size = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber
-      guard let size, size.intValue > 0, size.intValue <= maxFileBytes else {
-        throw OutboxError.fileTooLarge
+      var manifest: [String: Any] = [
+        "kind": "file",
+        "name": String(file.filename.prefix(255)),
+        "file": payload.lastPathComponent,
+      ]
+      if let mime = file.type?.preferredMIMEType {
+        manifest["mime"] = mime
       }
-      try FileManager.default.copyItem(at: url, to: payload)
-    } else {
-      let data = file.data
-      guard !data.isEmpty, data.count <= maxFileBytes else {
-        throw OutboxError.fileTooLarge
-      }
-      try data.write(to: payload, options: [.atomic])
+      try writeManifest(manifest, id: id)
+    } catch {
+      try? FileManager.default.removeItem(at: payload)
+      throw error
     }
-    var manifest: [String: Any] = [
-      "kind": "file",
-      "name": String(file.filename.prefix(255)),
-      "file": payload.lastPathComponent,
-    ]
-    if let mime = file.type?.preferredMIMEType {
-      manifest["mime"] = mime
-    }
-    try writeManifest(manifest, id: id)
   }
 
-  private static func writeManifest(_ manifest: [String: Any], id: String) throws {
+  @discardableResult
+  private static func writeManifest(_ manifest: [String: Any], id: String) throws -> URL {
     let directory = try directory()
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let data = try JSONSerialization.data(withJSONObject: manifest, options: [])
     let target = directory.appendingPathComponent("\(id).json", isDirectory: false)
     try data.write(to: target, options: [.atomic])
+    return target
   }
 
   /// The most a shortcut may leave in the outbox; the same limit a shared file has.
@@ -130,9 +150,10 @@ struct SendToScripIntent: AppIntent {
   static var description: IntentDescription? = IntentDescription(
     "Put text or a file into your Scrip feed. Scrip opens and asks before saving it.")
 
-  /// This version opens the app and drains the outbox when it starts, so the person sees what
-  /// arrived and can confirm it. `openAppWhenRun` is deprecated on iOS 26, where
-  /// `supportedModes` says the same thing.
+  /// On iOS 16–25 this opens the app, while `perform()` also posts `Outbox.readyNotification` so
+  /// an already-foregrounded or early-resumed app drains the outbox once `perform()` finishes.
+  /// On iOS 26+, `.foreground(.deferred)` runs `perform()` in the background first and brings the
+  /// app forward only if it succeeds.
   static var openAppWhenRun: Bool = true
 
   #if compiler(>=6.2)
@@ -148,6 +169,7 @@ struct SendToScripIntent: AppIntent {
 
   func perform() async throws -> some IntentResult {
     try Outbox.write(text: text, file: file)
+    NotificationCenter.default.post(name: Outbox.readyNotification, object: nil)
     return .result()
   }
 }

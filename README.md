@@ -635,7 +635,7 @@ lives in `apps/app/src-tauri/Info.ios.plist`.
   or an image as a clip, and **Copy the newest clip when I open Scrip** puts the newest text,
   link or image clip from another device on the clipboard. Images go on as images when their
   bytes are already on the phone and they are at most 50 MiB; an added image becomes a file clip
-  named `copied-YYYYMMDD-HHMMSS.png`. Scrip checks `hasStrings`/`hasImages` before reading, so an
+  named `copied-YYYYMMDD-HHMMSS.png` (or `.jpg`, `.heic`…). Scrip checks `hasStrings`/`hasImages` before reading, so an
   empty clipboard costs no paste prompt, and every write is `localOnly`, so what Scrip copies
   does not follow you to another device through Universal Clipboard. A foreground opened by a
   `scrip://` link or a document opened in Scrip does not read the clipboard at all.
@@ -660,7 +660,7 @@ To send whatever is on the clipboard in two taps (or two back taps):
 4. Name it, then go to **Settings › Accessibility › Touch › Back Tap › Double Tap** and choose
    the Shortcut. Double-tapping the back of the phone now sends the clipboard to Scrip.
 
-Scrip opens for the confirm dialog; it can be sent to the background again with a swipe. Files
+Scrip opens for the confirm dialog (or prompts right away when it is already open); it can be sent to the background again with a swipe. Files
 are copied into the outbox, so a shortcut can send a photo without another app's file picker.
 
 Older, drop-based shortcuts still work:

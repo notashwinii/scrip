@@ -612,19 +612,21 @@ class ScripNativePlugin(activity: Activity) : Plugin(activity) {
             return
         }
         clipboardExecutor.execute {
+            var file: File? = null
             try {
                 val target = File(dir)
                 if (!target.exists() && !target.mkdirs()) {
                     throw IllegalStateException("the clipboard directory cannot be created")
                 }
-                val file = File(
+                val candidate = File(
                     target,
                     UUID.randomUUID().toString().replace("-", "") +
                         "." + ClipboardRead.extensionFor(image.mime),
                 )
+                file = candidate
                 var total = 0L
                 stream.use { input ->
-                    file.outputStream().use { out ->
+                    candidate.outputStream().use { out ->
                         val buffer = ByteArray(CHUNK_SIZE)
                         while (true) {
                             val read = input.read(buffer)
@@ -640,16 +642,17 @@ class ScripNativePlugin(activity: Activity) : Plugin(activity) {
                     }
                 }
                 if (total == 0L) throw IllegalStateException("the clipboard image is empty")
-                if (file.parentFile?.canonicalPath != target.canonicalPath) {
+                if (candidate.parentFile?.canonicalPath != target.canonicalPath) {
                     throw IllegalStateException("the clipboard image was written in the wrong place")
                 }
                 val reply = JSObject()
                 reply.put("kind", "image")
                 reply.put("mime", image.mime)
-                reply.put("path", file.absolutePath)
+                reply.put("path", candidate.absolutePath)
                 reply.put("size", total)
                 invoke.resolve(reply)
             } catch (e: Exception) {
+                file?.delete()
                 invoke.reject(e.message ?: "the clipboard image cannot be read")
             }
         }

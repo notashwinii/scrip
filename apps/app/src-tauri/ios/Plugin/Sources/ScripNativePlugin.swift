@@ -34,6 +34,20 @@ enum ClipboardImage {
   /// Longest clipboard text handed over; longer text is not a clip.
   static let maxTextBytes = 1024 * 1024
 
+  /// Raw pasteboard UTIs checked in metadata-only order before falling back to `UIImage.pngData`,
+  /// so an image already encoded on the clipboard keeps its original bytes and extension.
+  static let rawImageTypes: [(uti: String, mime: String)] = [
+    ("public.png", "image/png"),
+    ("public.jpeg", "image/jpeg"),
+    ("public.heic", "image/heic"),
+    ("com.compuserve.gif", "image/gif"),
+    ("org.webmproject.webp", "image/webp"),
+    ("public.avif", "image/avif"),
+    ("public.svg-image", "image/svg+xml"),
+    ("public.tiff", "image/tiff"),
+    ("com.microsoft.bmp", "image/bmp"),
+  ]
+
   /// The extension matching a MIME type; it must match `image_extension` in Rust.
   static func extensionFor(_ mime: String) -> String {
     let essence = mime.split(separator: ";").first.map(String.init)?
@@ -64,10 +78,71 @@ enum ClipboardImage {
 }
 
 @objc public class ScripNativePlugin: Plugin {
+  private static let outboxReadyNotification = Notification.Name("com.ashwini.scrip.outboxReady")
+  private let outboxLock = NSLock()
+  private var outboxReady = false
+  private var outboxWaiter: Invoke?
+
+  public override init() {
+    super.init()
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(handleOutboxReady),
+      name: ScripNativePlugin.outboxReadyNotification,
+      object: nil
+    )
+  }
+
+  deinit {
+    NotificationCenter.default.removeObserver(self)
+  }
+
+  @objc private func handleOutboxReady() {
+    signalOutboxReady()
+  }
+
+  private func signalOutboxReady() {
+    outboxLock.lock()
+    let waiter = outboxWaiter
+    if waiter != nil {
+      outboxWaiter = nil
+    } else {
+      outboxReady = true
+    }
+    outboxLock.unlock()
+    waiter?.resolve()
+  }
+
+  /// Resolves when `SendToScripIntent` writes an entry to the outbox, or immediately if one
+  /// already arrived before the watcher started waiting.
+  @objc public func waitForOutbox(_ invoke: Invoke) throws {
+    outboxLock.lock()
+    if outboxReady {
+      outboxReady = false
+      outboxLock.unlock()
+      invoke.resolve()
+      return
+    }
+    let previous = outboxWaiter
+    outboxWaiter = invoke
+    outboxLock.unlock()
+    previous?.reject("replaced by a newer outbox waiter")
+  }
+
   /// What the clipboard holds: text, an image written into `dir`, or nothing. A clipboard with
-  /// neither strings nor images is not read at all.
+  /// neither strings nor images is not read at all, and an image triggers at most one pasteboard
+  /// read before moving encoding and disk I/O off the main queue.
   @objc public func readClipboard(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(ReadClipboardArgs.self)
+    guard let cache = ClipboardImage.cacheDirectory() else {
+      invoke.reject("the app's cache is not available")
+      return
+    }
+    let directory = URL(fileURLWithPath: args.dir, isDirectory: true).standardizedFileURL
+    guard directory.path.hasPrefix(cache.standardizedFileURL.path + "/") else {
+      invoke.reject("the clipboard image was asked for outside the app's cache")
+      return
+    }
     DispatchQueue.main.async {
       let pasteboard = UIPasteboard.general
       if pasteboard.hasStrings {
@@ -83,48 +158,70 @@ enum ClipboardImage {
           return
         }
       }
-      guard pasteboard.hasImages,
-        let image = pasteboard.image,
-        let data = image.pngData(),
-        data.count > 0,
-        data.count <= ClipboardImage.maxBytes
-      else {
+      guard pasteboard.hasImages else {
         let reply: JsonObject = ["kind": "empty"]
         invoke.resolve(reply)
         return
       }
-      guard let cache = ClipboardImage.cacheDirectory() else {
-        invoke.reject("the app's cache is not available")
-        return
+      var rawData: Data?
+      var rawMime: String?
+      var attemptedRead = false
+      for candidate in ClipboardImage.rawImageTypes {
+        if pasteboard.contains(pasteboardTypes: [candidate.uti]) {
+          attemptedRead = true
+          rawData = pasteboard.data(forPasteboardType: candidate.uti)
+          rawMime = candidate.mime
+          break
+        }
       }
-      let directory = URL(fileURLWithPath: args.dir, isDirectory: true).standardizedFileURL
-      guard directory.path.hasPrefix(cache.standardizedFileURL.path + "/") else {
-        invoke.reject("the clipboard image was asked for outside the app's cache")
-        return
+      let fallbackImage: UIImage? = attemptedRead ? nil : pasteboard.image
+      DispatchQueue.global(qos: .userInitiated).async {
+        let encoded: Data?
+        let mime: String
+        if let data = rawData, let matchedMime = rawMime {
+          encoded = data
+          mime = matchedMime
+        } else if let image = fallbackImage {
+          encoded = image.pngData()
+          mime = "image/png"
+        } else {
+          encoded = nil
+          mime = "image/png"
+        }
+        guard let data = encoded,
+          data.count > 0,
+          data.count <= ClipboardImage.maxBytes
+        else {
+          let reply: JsonObject = ["kind": "empty"]
+          invoke.resolve(reply)
+          return
+        }
+        let ext = ClipboardImage.extensionFor(mime)
+        let file = directory.appendingPathComponent(
+          "\(ClipboardImage.newId()).\(ext)", isDirectory: false)
+        do {
+          try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true)
+          try data.write(to: file, options: [.atomic])
+        } catch {
+          try? FileManager.default.removeItem(at: file)
+          invoke.reject("the clipboard image cannot be saved: \(error.localizedDescription)")
+          return
+        }
+        let reply: JsonObject = [
+          "kind": "image",
+          "mime": mime,
+          "path": file.path,
+          "size": data.count,
+        ]
+        invoke.resolve(reply)
       }
-      let file = directory.appendingPathComponent(
-        "\(ClipboardImage.newId()).png", isDirectory: false)
-      do {
-        try FileManager.default.createDirectory(
-          at: directory, withIntermediateDirectories: true)
-        try data.write(to: file, options: [.atomic])
-      } catch {
-        invoke.reject("the clipboard image cannot be saved: \(error.localizedDescription)")
-        return
-      }
-      let reply: JsonObject = [
-        "kind": "image",
-        "mime": "image/png",
-        "path": file.path,
-        "size": data.count,
-      ]
-      invoke.resolve(reply)
     }
   }
 
-  /// Puts text on the clipboard as local-only, so it stays on this phone. The type is the plain
-  /// text UTI as a string: `UTType` needs iOS 14, and this plugin also builds for iOS 13 (the
-  /// app itself runs on iOS 15 and later).
+  /// Puts text on the clipboard as local-only, so it stays on this phone. Uses the plain-text UTI
+  /// string because `tauri-utils` / `swift-rs` defaults `IPHONEOS_DEPLOYMENT_TARGET` to 13.0 when
+  /// unset (e.g. standalone `cargo clippy`), overriding `Package.swift`'s `.iOS("15.0")`.
   @objc public func writeClipboardText(_ invoke: Invoke) throws {
     let args = try invoke.parseArgs(WriteTextArgs.self)
     DispatchQueue.main.async {
@@ -164,7 +261,8 @@ enum ClipboardImage {
       invoke.reject("the image is empty or larger than 50 MiB")
       return
     }
-    // `UTType` needs iOS 14; the plugin itself also builds for iOS 13.
+    // `UTType` needs iOS 14; `tauri-utils` / `swift-rs` defaults `IPHONEOS_DEPLOYMENT_TARGET` to
+    // 13.0 when unset, overriding `Package.swift`'s `.iOS("15.0")`.
     guard #available(iOS 14.0, *) else {
       invoke.reject("copying an image needs iOS 14 or later")
       return

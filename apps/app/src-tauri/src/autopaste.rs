@@ -214,6 +214,72 @@ impl Written {
     }
 }
 
+/// Outcome of claiming one phone foreground for the clipboard-on-open check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForegroundClaim {
+    /// This foreground generation was already claimed (e.g. a duplicate system resume).
+    Duplicate,
+    /// The app came up for a `scrip://` link, opened document, or outbox item: skip the
+    /// clipboard read once without leaving the mark stale for later resumes.
+    Foreign,
+    /// Normal foreground entry that may read the clipboard when the setting is on.
+    Normal,
+}
+
+#[derive(Debug, Default)]
+struct ForegroundState {
+    generation: u64,
+    handled: u64,
+    in_foreground: bool,
+    foreign: bool,
+}
+
+/// Tracks foreground transitions and foreign-entry markers without leaking a mark from an
+/// already-claimed foreground into future opens.
+#[derive(Debug, Default)]
+pub struct Foreground(Mutex<ForegroundState>);
+
+impl Foreground {
+    /// Marks a new foreground.
+    pub fn resume(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.saturating_add(1);
+        state.in_foreground = true;
+    }
+
+    /// Marks returning to the background and clears any unconsumed foreign-entry marker.
+    pub fn suspend(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.in_foreground = false;
+        state.foreign = false;
+    }
+
+    /// Records that this foreground came from a `scrip://` link, an opened document, or a
+    /// Shortcut outbox handoff. Ignored when the current foreground was already claimed, so it
+    /// cannot linger into the next normal open.
+    pub fn note_foreign_entry(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.in_foreground && state.generation > 0 && state.handled == state.generation {
+            return;
+        }
+        state.foreign = true;
+    }
+
+    /// Claims the current foreground generation once and consumes any pending foreign-entry mark.
+    pub fn claim(&self) -> ForegroundClaim {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.handled == state.generation {
+            return ForegroundClaim::Duplicate;
+        }
+        state.handled = state.generation;
+        if std::mem::take(&mut state.foreign) {
+            ForegroundClaim::Foreign
+        } else {
+            ForegroundClaim::Normal
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,5 +742,56 @@ mod tests {
         assert_eq!(hashes.len(), WRITTEN_CAPACITY);
         assert!(!hashes.contains(&content_hash(b"text 0")));
         assert!(hashes.contains(&content_hash(format!("text {WRITTEN_CAPACITY}").as_bytes())));
+    }
+
+    #[test]
+    fn foreground_cold_launch_foreign_before_resume_claims_once() {
+        let fg = Foreground::default();
+        fg.note_foreign_entry();
+        fg.resume();
+        assert_eq!(fg.claim(), ForegroundClaim::Foreign);
+        assert_eq!(fg.claim(), ForegroundClaim::Duplicate);
+    }
+
+    #[test]
+    fn foreground_background_foreign_then_resume_returns_foreign() {
+        let fg = Foreground::default();
+        fg.resume();
+        assert_eq!(fg.claim(), ForegroundClaim::Normal);
+        fg.suspend();
+        fg.note_foreign_entry();
+        fg.resume();
+        assert_eq!(fg.claim(), ForegroundClaim::Foreign);
+    }
+
+    #[test]
+    fn foreground_resume_then_foreign_before_claim_returns_foreign() {
+        let fg = Foreground::default();
+        fg.resume();
+        fg.note_foreign_entry();
+        assert_eq!(fg.claim(), ForegroundClaim::Foreign);
+    }
+
+    #[test]
+    fn foreground_claimed_then_foreign_then_suspend_does_not_leak() {
+        let fg = Foreground::default();
+        fg.resume();
+        assert_eq!(fg.claim(), ForegroundClaim::Normal);
+        fg.note_foreign_entry();
+        fg.suspend();
+        fg.resume();
+        assert_eq!(fg.claim(), ForegroundClaim::Normal);
+    }
+
+    #[test]
+    fn foreground_claiming_while_auto_add_is_off_consumes_foreign_mark() {
+        let fg = Foreground::default();
+        fg.note_foreign_entry();
+        fg.resume();
+        // Simulated foreground where auto_add_copied is off still calls claim().
+        assert_eq!(fg.claim(), ForegroundClaim::Foreign);
+        fg.suspend();
+        fg.resume();
+        assert_eq!(fg.claim(), ForegroundClaim::Normal);
     }
 }

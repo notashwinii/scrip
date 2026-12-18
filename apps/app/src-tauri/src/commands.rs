@@ -138,6 +138,13 @@ impl Scrip {
         Ok(ItemView::from_item(&item, true))
     }
 
+    /// Adds the regular file at `path` under `name`, still refusing Scrip's own data.
+    pub async fn add_file_as(&self, path: &Path, name: &str) -> CommandResult<ItemView> {
+        refuse_own_data(path, &self.own_data_dirs, &self.handed_in_dirs)?;
+        let item = self.backend.add_file_as(path, name).await?;
+        Ok(ItemView::from_item(&item, true))
+    }
+
     /// Adds a file item named `name` from an open source (e.g. a file shared from another app).
     pub async fn add_stream(&self, name: &str, source: FileSource) -> CommandResult<ItemView> {
         let item = self.backend.add_stream(name, source).await?;
@@ -330,7 +337,15 @@ fn refuse_own_data(path: &Path, own: &[PathBuf], handed_in: &[PathBuf]) -> Comma
     let Ok(real) = path.canonicalize() else {
         return Ok(());
     };
-    if inside_any(&real, handed_in) || !inside_any(&real, own) {
+    let canonical_own: Vec<PathBuf> = own
+        .iter()
+        .filter_map(|dir| dir.canonicalize().ok())
+        .collect();
+    if !canonical_own
+        .iter()
+        .any(|own_dir| real.starts_with(own_dir))
+        || inside_strict_handed_in(&real, handed_in, &canonical_own)
+    {
         return Ok(());
     }
     Err(CommandError::failed(format!(
@@ -339,10 +354,17 @@ fn refuse_own_data(path: &Path, own: &[PathBuf], handed_in: &[PathBuf]) -> Comma
     )))
 }
 
-/// Whether the canonical path `real` is inside one of `dirs`.
-fn inside_any(real: &Path, dirs: &[PathBuf]) -> bool {
-    dirs.iter()
-        .any(|dir| dir.canonicalize().is_ok_and(|dir| real.starts_with(dir)))
+/// Whether `real` sits inside a non-symlinked `handed_in` directory strictly beneath `own`.
+fn inside_strict_handed_in(real: &Path, handed_in: &[PathBuf], canonical_own: &[PathBuf]) -> bool {
+    handed_in.iter().any(|dir| {
+        dir.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+            && dir.canonicalize().is_ok_and(|canon| {
+                real.starts_with(&canon)
+                    && !canonical_own
+                        .iter()
+                        .any(|own_dir| own_dir.starts_with(&canon))
+            })
+    })
 }
 
 /// A feed request: a blank query searches nothing, and the limit is kept sensible.
@@ -467,6 +489,22 @@ mod tests {
         std::os::unix::fs::symlink(&key, &link)?;
         let own = vec![data.path().to_path_buf()];
         assert!(refuse_own_data(&link, &own, &[outbox]).is_err());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_handed_in_dir_does_not_open_own_data() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("app");
+        std::fs::create_dir_all(&data)?;
+        let key = data.join("keys.db");
+        std::fs::write(&key, b"keys")?;
+        let outbox = dir.path().join("outbox-link");
+        std::os::unix::fs::symlink(&data, &outbox)?;
+        let own = vec![data.clone()];
+        assert!(refuse_own_data(&key, &own, &[outbox]).is_err());
+        assert!(refuse_own_data(&key, &own, &[data]).is_err());
         Ok(())
     }
 

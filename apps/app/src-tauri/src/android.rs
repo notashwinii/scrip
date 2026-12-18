@@ -57,6 +57,9 @@ pub(crate) fn setup(app: &tauri::App) -> tauri::Result<()> {
 pub(crate) async fn after_start(app: &AppHandle) {
     let stream_dir = app.state::<StreamDir>().0.clone();
     share::cleanup_stream_sockets(&stream_dir);
+    if let Some(dir) = clipboard_image::read_dir(app) {
+        clipboard_image::sweep(&dir);
+    }
     take_shares(app.clone()).await;
 }
 
@@ -73,7 +76,7 @@ pub(crate) async fn device_name(app: &AppHandle) -> String {
 /// are read at once (the grant is only for the current clip) through [`clipboard_image`].
 pub(crate) async fn read_clipboard(app: &AppHandle) -> Option<Captured> {
     let native = native(app)?;
-    let dir = clipboard_image::clipboard_dir(app)?;
+    let dir = clipboard_image::read_dir(app)?;
     if let Err(e) = std::fs::create_dir_all(&dir) {
         tracing::debug!(path = %dir.display(), error = %e, "cannot create the clipboard directory");
         return None;

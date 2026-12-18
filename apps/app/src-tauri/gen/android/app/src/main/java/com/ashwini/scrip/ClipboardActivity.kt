@@ -53,11 +53,11 @@ class ClipboardActivity : Activity() {
 
     /** Opens Scrip so the person sees what arrived and confirms it. */
     private fun openApp() {
-        say(R.string.tile_sent)
         try {
             val intent = Intent(this, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             startActivity(intent)
+            say(R.string.tile_sent)
         } catch (_: Exception) {
             say(R.string.tile_failed)
         }

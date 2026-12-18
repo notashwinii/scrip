@@ -493,7 +493,7 @@ pub async fn route(
             },
             ShareAction::Path { path, name, .. } => {
                 let added = scrip
-                    .add_file(&path)
+                    .add_file_as(&path, &name)
                     .await
                     .map_err(|e| format!("{name}: {}", e.message));
                 if added.is_ok() {

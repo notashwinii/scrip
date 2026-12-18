@@ -29,7 +29,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use scrip_core::service::{NoPrompts, Request, Response, Service};
@@ -38,7 +37,7 @@ use tauri_plugin_deep_link::DeepLinkExt;
 use tokio::sync::Notify;
 
 use crate::autocopy::{self, CopyChoice};
-use crate::autopaste::{self, AddChoice, Captured};
+use crate::autopaste::{self, AddChoice, Captured, Foreground, ForegroundClaim};
 use crate::backend::{Backend, ServiceHandle, ServiceStarter};
 use crate::commands::Scrip;
 use crate::deeplink::{self, Link, PendingInvite};
@@ -60,42 +59,6 @@ const FOCUS_WAIT: Duration = Duration::from_millis(1500);
 const FOCUS_STEP: Duration = Duration::from_millis(25);
 #[cfg(target_os = "android")]
 const FOCUS_STEP_MAX: Duration = Duration::from_millis(300);
-
-/// Which foreground the clipboard was read for. The first start and every resume begin one; a
-/// repeated resume (the system sometimes delivers the one that started the app twice) does not
-/// make it read twice.
-#[derive(Debug, Default)]
-struct Foreground {
-    generation: std::sync::atomic::AtomicU64,
-    handled: std::sync::atomic::AtomicU64,
-    /// The app was opened for a link or a document, not to look at what was copied: the next
-    /// clipboard read is skipped.
-    foreign: AtomicBool,
-}
-
-impl Foreground {
-    /// Marks a new foreground.
-    fn resume(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Whether the current foreground has not been handled yet; marks it handled when it had
-    /// not been.
-    fn claim(&self) -> bool {
-        let generation = self.generation.load(Ordering::SeqCst);
-        self.handled.swap(generation, Ordering::SeqCst) != generation
-    }
-
-    /// Records that the app was opened by a `scrip://` link or an "Open in Scrip" document.
-    fn note_foreign_entry(&self) {
-        self.foreign.store(true, Ordering::SeqCst);
-    }
-
-    /// Whether the current foreground came from one of those, clearing the mark.
-    fn take_foreign_entry(&self) -> bool {
-        self.foreign.swap(false, Ordering::SeqCst)
-    }
-}
 
 /// Whether the window has input focus. Android only lets the focused app read the clipboard, and
 /// focus arrives after `Resumed`, so the first read waits for this.
@@ -230,6 +193,9 @@ pub fn run() -> tauri::Result<()> {
         } = event
         {
             trigger.suspend();
+            if let Some(foreground) = app.try_state::<Foreground>() {
+                foreground.suspend();
+            }
         }
         // Android only lets the app with input focus read the clipboard, and focus arrives after
         // `Resumed`, so the first read waits for it.
@@ -291,6 +257,7 @@ async fn start(
     {
         crate::ios::after_start(&app);
         tauri::async_runtime::spawn(crate::ios::drain_outbox(app.clone()));
+        tauri::async_runtime::spawn(crate::ios::watch_outbox(app.clone()));
     }
 }
 
@@ -319,10 +286,22 @@ async fn on_open_loop(
         if copy_on {
             let _ = round.as_mut().enable();
         }
-        if settings.auto_add_copied()
-            && let Err(e) = add_copied(&app, &service, &settings).await
-        {
-            tracing::debug!(error = %e, "adding the clipboard on open failed");
+        let claim = app
+            .try_state::<Foreground>()
+            .map_or(ForegroundClaim::Duplicate, |foreground| foreground.claim());
+        match claim {
+            ForegroundClaim::Duplicate => {}
+            ForegroundClaim::Foreign => {
+                tracing::debug!(
+                    "the app was opened for a link or a document, not for the clipboard"
+                );
+            }
+            ForegroundClaim::Normal if settings.auto_add_copied() => {
+                if let Err(e) = add_copied(&app, &service, &settings).await {
+                    tracing::debug!(error = %e, "adding the clipboard on open failed");
+                }
+            }
+            ForegroundClaim::Normal => {}
         }
         if !copy_on {
             continue;
@@ -351,16 +330,6 @@ async fn add_copied(
     service: &Service,
     settings: &SettingsStore,
 ) -> Result<(), String> {
-    let Some(foreground) = app.try_state::<Foreground>() else {
-        return Ok(());
-    };
-    if !foreground.claim() {
-        return Ok(());
-    }
-    if foreground.take_foreign_entry() {
-        tracing::debug!("the app was opened for a link or a document, not for the clipboard");
-        return Ok(());
-    }
     #[cfg(target_os = "android")]
     if !wait_for_input_focus(app).await {
         // Read anyway: the window may be focused without the event reaching us, and a read that
@@ -604,7 +573,7 @@ fn handle_urls(app: &AppHandle, urls: Vec<url::Url>) {
 }
 
 /// Marks the next clipboard read as one the person did not open the app for.
-fn note_foreign_entry(app: &AppHandle) {
+pub(crate) fn note_foreign_entry(app: &AppHandle) {
     if let Some(foreground) = app.try_state::<Foreground>() {
         foreground.note_foreign_entry();
     }

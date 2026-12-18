@@ -59,12 +59,22 @@ pub(crate) fn plugin() -> TauriPlugin<Wry> {
 }
 
 /// Creates the Inbox the Shortcut (and "Open in Scrip") writes into, so it is visible in the
-/// Files app as `On My iPhone/Scrip/Inbox`.
+/// Files app as `On My iPhone/Scrip/Inbox`, and sweeps stale temporary hand-over files and old
+/// orphan outbox payloads.
 pub(crate) fn after_start(app: &AppHandle) {
     if let Some(dir) = inbox_dir(app)
         && let Err(e) = std::fs::create_dir_all(&dir)
     {
         tracing::warn!(path = %dir.display(), error = %e, "could not create the Inbox");
+    }
+    if let Some(dir) = clipboard_image::read_dir(app) {
+        clipboard_image::sweep(&dir);
+    }
+    if let Some(dir) = clipboard_image::clipboard_dir(app) {
+        clipboard_image::sweep(&dir);
+    }
+    if let Some(dir) = outbox_dir(app) {
+        outbox::sweep_orphans(&dir, std::time::Duration::from_secs(3600));
     }
 }
 
@@ -99,7 +109,7 @@ pub(crate) fn outbox_pending(app: &AppHandle) -> bool {
 /// `hasStrings`/`hasImages` first, so an empty clipboard costs no paste prompt).
 pub(crate) async fn read_clipboard(app: &AppHandle) -> Option<Captured> {
     let native = native(app)?;
-    let dir = clipboard_image::clipboard_dir(app)?;
+    let dir = clipboard_image::read_dir(app)?;
     if let Err(e) = std::fs::create_dir_all(&dir) {
         tracing::debug!(path = %dir.display(), error = %e, "cannot create the clipboard directory");
         return None;
@@ -141,10 +151,29 @@ pub(crate) async fn write_image(app: &AppHandle, mime: &str, bytes: &[u8]) -> Re
     let dir = clipboard_image::clipboard_dir(app)
         .ok_or_else(|| "the app's cache is not available".to_owned())?;
     let path = clipboard_image::write(&dir, mime, bytes)?;
-    native
-        .write_clipboard_image(&path, mime)
-        .await
-        .map_err(|e| format!("copying failed: {e}"))
+    let result = native.write_clipboard_image(&path, mime).await;
+    let _ = std::fs::remove_file(&path);
+    result.map_err(|e| format!("copying failed: {e}"))
+}
+
+/// Wakes whenever `SendToScripIntent` finishes writing an outbox entry while the app is open or
+/// resumed before `perform()` finished writing.
+pub(crate) async fn watch_outbox(app: AppHandle) {
+    loop {
+        let Some(native) = native(&app) else {
+            return;
+        };
+        match native.wait_for_outbox().await {
+            Ok(()) => {
+                crate::mobile::note_foreign_entry(&app);
+                drain_outbox(app.clone()).await;
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "waiting for outbox failed");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        }
+    }
 }
 
 /// Takes what "Send to Scrip" left in the outbox, asks once in a system dialog, adds what the
@@ -357,12 +386,22 @@ struct WriteTextArgs<'a> {
 }
 
 #[derive(serde::Serialize)]
+struct EmptyArgs {}
+
+#[derive(serde::Serialize)]
 struct WriteImageArgs<'a> {
     path: &'a str,
     mime: &'a str,
 }
 
 impl Native {
+    async fn wait_for_outbox(&self) -> Result<(), tauri::plugin::mobile::PluginInvokeError> {
+        self.0
+            .run_mobile_plugin_async::<serde::de::IgnoredAny>("waitForOutbox", EmptyArgs {})
+            .await
+            .map(|_| ())
+    }
+
     async fn read_clipboard(
         &self,
         dir: &std::path::Path,

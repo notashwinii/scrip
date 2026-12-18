@@ -55,7 +55,8 @@ pub enum Reply {
     },
 }
 
-/// The directory clipboard images are handed over in: `clipboard/` inside the app's cache.
+/// The directory clipboard images are written into (`clipboard/` inside the app's cache, exposed
+/// by Android's clipboard FileProvider).
 #[cfg(mobile)]
 pub(crate) fn clipboard_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
     use tauri::Manager;
@@ -65,21 +66,21 @@ pub(crate) fn clipboard_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
         .map(|dir| dir.join("clipboard"))
 }
 
-/// Reads the image the native side wrote for `dir` and removes it.
+/// Subdirectory where the phone's native half writes images it read from the clipboard, kept
+/// separate from [`clipboard_dir`] so sweeping leftover incoming files never invalidates an image
+/// this app put on the clipboard itself.
+#[cfg(mobile)]
+pub(crate) fn read_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    clipboard_dir(app).map(|dir| dir.join("in"))
+}
+
+/// Reads the image the native side wrote for `dir` and removes it (on failure as well as success,
+/// whenever the path sits inside `dir`).
 ///
 /// `mime` and `claimed` are what the native half reported; neither is trusted beyond the checks
 /// here: the file must sit exactly in `dir`, be named for that type, be a regular file (a symlink
 /// is refused, not followed), and hold between one byte and [`MAX_IMAGE_BYTES`].
 pub fn read(dir: &Path, mime: &str, path: &Path, claimed: u64) -> Result<Vec<u8>, String> {
-    if !is_image_mime(mime) {
-        return Err("the clipboard holds no image".to_owned());
-    }
-    if claimed == 0 || claimed > LIMIT {
-        return Err(format!(
-            "the image is empty or larger than {} MiB",
-            LIMIT / (1024 * 1024)
-        ));
-    }
     let parent = path
         .parent()
         .ok_or_else(|| "the image has no directory".to_owned())?
@@ -90,6 +91,21 @@ pub fn read(dir: &Path, mime: &str, path: &Path, claimed: u64) -> Result<Vec<u8>
         .map_err(|e| format!("cannot find the clipboard directory: {e}"))?;
     if parent != expected {
         return Err("the image is not where it was asked to be".to_owned());
+    }
+    let result = read_in_dir(mime, path, claimed);
+    remove_if_regular(path);
+    result
+}
+
+fn read_in_dir(mime: &str, path: &Path, claimed: u64) -> Result<Vec<u8>, String> {
+    if !is_image_mime(mime) {
+        return Err("the clipboard holds no image".to_owned());
+    }
+    if claimed == 0 || claimed > LIMIT {
+        return Err(format!(
+            "the image is empty or larger than {} MiB",
+            LIMIT / (1024 * 1024)
+        ));
     }
     let name = path
         .file_name()
@@ -107,7 +123,6 @@ pub fn read(dir: &Path, mime: &str, path: &Path, claimed: u64) -> Result<Vec<u8>
         .metadata()
         .map_err(|e| format!("cannot read the image: {e}"))?;
     if metadata.len() == 0 || metadata.len() > LIMIT {
-        let _ = std::fs::remove_file(path);
         return Err(format!(
             "the image is empty or larger than {} MiB",
             LIMIT / (1024 * 1024)
@@ -118,7 +133,6 @@ pub fn read(dir: &Path, mime: &str, path: &Path, claimed: u64) -> Result<Vec<u8>
     reader
         .read_to_end(&mut bytes)
         .map_err(|e| format!("cannot read the image: {e}"))?;
-    let _ = std::fs::remove_file(path);
     if bytes.is_empty() || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > LIMIT {
         return Err(format!(
             "the image is empty or larger than {} MiB",
@@ -126,6 +140,12 @@ pub fn read(dir: &Path, mime: &str, path: &Path, claimed: u64) -> Result<Vec<u8>
         ));
     }
     Ok(bytes)
+}
+
+fn remove_if_regular(path: &Path) {
+    if path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Writes `bytes` as an image in `dir` for the native side to put on the clipboard, and returns
@@ -145,15 +165,16 @@ pub fn write(dir: &Path, mime: &str, bytes: &[u8]) -> Result<PathBuf, String> {
         ));
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    clear(dir);
+    sweep(dir);
     let path = dir.join(name_for(&new_id()?, mime));
     std::fs::write(&path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     Ok(path)
 }
 
-/// Removes whatever earlier hand-over files `dir` holds. A file that cannot be removed is left
-/// alone: it is in the app's cache and the system clears it if space runs out.
-fn clear(dir: &Path) {
+/// Removes whatever regular hand-over files `dir` holds, leaving subdirectories alone. A file
+/// that cannot be removed is left alone: it is in the app's cache and the system clears it if
+/// space runs out.
+pub fn sweep(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -219,8 +240,7 @@ mod tests {
         let dir = dir();
         let path = placed(dir.path(), ID, "image/png", b"png bytes");
         assert!(read(dir.path(), "application/pdf", &path, 9).is_err());
-        // The file is left for the cache to clear.
-        assert!(path.exists());
+        assert!(!path.exists());
     }
 
     #[test]
@@ -229,9 +249,11 @@ mod tests {
         let path = dir.path().join(name_for(ID, "image/png"));
         std::fs::write(&path, b"").expect("the empty file");
         assert!(read(dir.path(), "image/png", &path, 0).is_err());
+        assert!(!path.exists());
 
         let path = placed(dir.path(), ID, "image/png", b"png bytes");
         assert!(read(dir.path(), "image/png", &path, LIMIT + 1).is_err());
+        assert!(!path.exists());
     }
 
     #[test]
@@ -240,21 +262,25 @@ mod tests {
         let other = dir();
         let path = placed(other.path(), ID, "image/png", b"png bytes");
         assert!(read(first.path(), "image/png", &path, 9).is_err());
+        assert!(path.exists());
     }
 
     #[test]
     fn refuses_a_name_that_does_not_match_the_type_or_an_id() {
         let dir = dir();
-        let path = placed(dir.path(), ID, "image/jpeg", b"jpeg bytes");
-        assert!(read(dir.path(), "image/png", &path, 10).is_err());
+        let wrong_ext = placed(dir.path(), ID, "image/jpeg", b"jpeg bytes");
+        assert!(read(dir.path(), "image/png", &wrong_ext, 10).is_err());
+        assert!(!wrong_ext.exists());
 
-        let path = dir.path().join("not-an-id.png");
-        std::fs::write(&path, b"png bytes").expect("the image file");
-        assert!(read(dir.path(), "image/png", &path, 9).is_err());
+        let bad_name = dir.path().join("not-an-id.png");
+        std::fs::write(&bad_name, b"png bytes").expect("the image file");
+        assert!(read(dir.path(), "image/png", &bad_name, 9).is_err());
+        assert!(!bad_name.exists());
 
-        let path = dir.path().join(format!("{ID}0.png"));
-        std::fs::write(&path, b"png bytes").expect("the image file");
-        assert!(read(dir.path(), "image/png", &path, 9).is_err());
+        let long_name = dir.path().join(format!("{ID}0.png"));
+        std::fs::write(&long_name, b"png bytes").expect("the image file");
+        assert!(read(dir.path(), "image/png", &long_name, 9).is_err());
+        assert!(!long_name.exists());
     }
 
     #[cfg(unix)]
@@ -266,6 +292,7 @@ mod tests {
         let link = dir.path().join(name_for(ID, "image/png"));
         std::os::unix::fs::symlink(&target, &link).expect("a symlink");
         assert!(read(dir.path(), "image/png", &link, 9).is_err());
+        assert!(target.exists());
     }
 
     #[test]
@@ -302,5 +329,19 @@ mod tests {
         let path = dir.path().join("clipboard");
         assert!(write(&path, "image/png", b"").is_err());
         assert!(write(&path, "text/plain", b"hello").is_err());
+    }
+
+    #[test]
+    fn sweep_removes_stale_files_in_the_handover_directory() {
+        let dir = dir();
+        let stale = placed(dir.path(), ID, "image/png", b"stale");
+        let subdir = dir.path().join("in");
+        std::fs::create_dir(&subdir).expect("subdir");
+        let nested = subdir.join("keep.png");
+        std::fs::write(&nested, b"nested").expect("nested");
+        sweep(dir.path());
+        assert!(!stale.exists());
+        assert!(subdir.is_dir());
+        assert!(nested.exists());
     }
 }
