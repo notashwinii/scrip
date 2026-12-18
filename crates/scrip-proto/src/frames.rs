@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::removal::MAX_MESH_DEVICES;
 use crate::{ProtoError, Result};
 
 /// Largest single frame accepted off the wire. Bulk bytes travel over `iroh-blobs`, so sync
@@ -10,12 +11,47 @@ pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 
 /// Most item ids one `Want` frame may list.
 pub const MAX_WANT_IDS: usize = 10_000;
+/// Most rotations a device can catch up on in one sync: the steps of one rotation chain. One
+/// removal adds one epoch.
+pub const MAX_ROTATION_STEPS: usize = 64;
+/// Most mesh-secret epochs one frame may carry: the secrets a device still accepts for a
+/// handshake (the current one and [`MAX_ROTATION_STEPS`] older ones, so a member that missed
+/// that many rotations still authenticates), or the pairs a pairing acceptance hands over.
+pub const MAX_SECRET_EPOCHS: usize = MAX_ROTATION_STEPS + 1;
+/// Largest frame read before the peer has proven it holds a mesh secret (`Challenge`, `Proof`),
+/// and for the small control frames around it (`Rotate`, `Leave`, `Left`). A `Proof` carries
+/// one mac per secret epoch, up to [`MAX_SECRET_EPOCHS`].
+pub const MAX_HANDSHAKE_FRAME: usize = 64 * 1024;
+/// Largest `Ledger` frame, and the largest pairing acceptance a joiner reads: room for
+/// [`crate::removal::MAX_REMOVAL_RECORDS`] removal records with full surviving sets (about 2.3 KB each) plus
+/// [`crate::admission::MAX_ADMISSION_RECORDS`] admissions (about 220 bytes each), so a 64-step chain of
+/// member-set-committed records always fits, plus a checkpoint's removed devices.
+pub const MAX_ROTATE_FRAME: usize = 640 * 1024;
 /// Total CRDT update bytes accepted in one sync, across all `Updates` chunks.
 pub const MAX_SYNC_UPDATES: usize = 64 * 1024 * 1024;
 /// Total content bytes (ids + salts + bodies) one side sends or accepts in one sync.
 pub const MAX_SYNC_CONTENT: usize = 64 * 1024 * 1024;
 /// Payload size each `Updates` / `Content` chunk is filled to before `more` is set.
 pub const SYNC_CHUNK: usize = 1024 * 1024;
+
+/// Where a device's membership ledger starts: the key epoch, its chain hash and secret hash, and
+/// the members at that point. A joiner takes its inviter's checkpoint as given (the person
+/// approved the inviter, which hands over the secret anyway); everything after it is checked
+/// against signed records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LedgerCheckpoint {
+    pub epoch: u64,
+    pub chain_hash: [u8; 32],
+    pub secret_hash: [u8; 32],
+    #[serde(deserialize_with = "bounded_vec::deserialize::<_, [u8; 32], MAX_MESH_DEVICES>")]
+    pub members: Vec<[u8; 32]>,
+    /// Devices removed before the checkpoint: they can never be admitted again.
+    #[serde(deserialize_with = "bounded_vec::deserialize::<_, [u8; 32], MAX_REVOKED_DEVICES>")]
+    pub revoked: Vec<[u8; 32]>,
+}
+
+/// Most removed devices a checkpoint carries.
+pub const MAX_REVOKED_DEVICES: usize = 1024;
 
 /// One item's content on the wire. `body` is the canonical JSON of the content and `salt`
 /// (hex) opens the item's CRDT commitment; the receiver re-validates both.
