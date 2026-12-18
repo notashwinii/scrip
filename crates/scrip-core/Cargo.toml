@@ -12,6 +12,7 @@ workspace = true
 test-helpers = []
 
 [dependencies]
+ed25519-dalek.workspace = true
 loro.workspace = true
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 rustls.workspace = true
