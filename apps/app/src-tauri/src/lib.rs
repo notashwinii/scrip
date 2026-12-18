@@ -9,6 +9,7 @@
 //! - [`pairing`]: carries the invite and the six-digit code out to the person and their answer
 //!   back.
 //! - [`share`]: what other apps share into Scrip, checked and added.
+//! - [`outbox`]: what "Send to Scrip" (an App Intent) leaves for the app to confirm and add.
 //! - [`inprocess`]: configuring, starting and syncing a service owned by the app.
 //! - [`settings`]: settings that belong to this device only (never synced).
 //! - [`autocopy`]: choosing the clip to copy when a phone opens the app.
@@ -29,6 +30,7 @@ pub mod daemon;
 pub mod deeplink;
 pub mod error;
 pub mod inprocess;
+pub mod outbox;
 pub mod pairing;
 pub mod settings;
 pub mod share;
