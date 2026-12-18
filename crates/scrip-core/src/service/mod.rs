@@ -16,7 +16,7 @@
 //! The request reports success only once the exchange admitted the joining device; a decline
 //! (on either side) ends it with an error and withdraws the invitation.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod clipboard_watch;
 mod guest;
 #[cfg(unix)]
@@ -139,6 +139,9 @@ pub enum Request {
     Clipboard,
     /// Turns clipboard watching on or off on this device only.
     SetClipboard { enabled: bool },
+    /// Turns the notification shown when an incoming clip is put on the clipboard on or off on
+    /// this device only.
+    SetClipboardNotify { enabled: bool },
 }
 
 /// What a [`Request`] returns.
@@ -441,6 +444,7 @@ impl Service {
             .await
             .map_err(|e| CoreError::Invalid(e.to_string()))??;
         let clipboard_enabled = engine.clipboard_watch()?;
+        let clipboard_notify = engine.clipboard_notify()?;
         let clipboard_detail = if clipboard_enabled {
             clipboard::unavailable_reason()
         } else {
@@ -490,7 +494,11 @@ impl Service {
             offline: config.offline,
             spool_last: Mutex::new(None),
             guest: tokio::sync::Mutex::new(()),
-            clipboard: Mutex::new(ClipboardStatus::idle(clipboard_enabled, clipboard_detail)),
+            clipboard: Mutex::new(ClipboardStatus::idle(
+                clipboard_enabled,
+                clipboard_notify,
+                clipboard_detail,
+            )),
             clipboard_wake,
             clipboard_recent: Mutex::new(Recent::default()),
             #[cfg(unix)]
@@ -618,6 +626,10 @@ impl Service {
             }),
             Request::SetClipboard { enabled } => self
                 .set_clipboard(enabled)
+                .await
+                .map(|status| Response::Clipboard { status }),
+            Request::SetClipboardNotify { enabled } => self
+                .set_clipboard_notify(enabled)
                 .await
                 .map(|status| Response::Clipboard { status }),
             Request::AddFile { .. } | Request::ReadFile { .. } | Request::GuestAddFile { .. } => {
@@ -762,7 +774,7 @@ impl Service {
     pub async fn set_clipboard(&self, enabled: bool) -> Result<ClipboardStatus> {
         if enabled && !clipboard::platform_supported() {
             return Err(CoreError::Invalid(
-                "clipboard sync is only available on Linux".into(),
+                "clipboard sync is only available on Linux and macOS".into(),
             ));
         }
         with_engine(&self.engine, move |e| e.set_clipboard_watch(enabled)).await?;
@@ -771,15 +783,32 @@ impl Service {
         } else {
             None
         };
-        let status = ClipboardStatus::idle(enabled, detail);
+        let notify = self.clipboard_notify_enabled();
+        let status = ClipboardStatus::idle(enabled, notify, detail);
         *self.clipboard.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
         // A watcher that is already running picks this up and stops or starts.
         let _ = self.clipboard_wake.send(enabled);
         Ok(status)
     }
 
+    /// Whether arrivals show a desktop notification on this device.
+    pub fn clipboard_notify_enabled(&self) -> bool {
+        self.clipboard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .notify
+    }
+
+    /// Turns arrival notifications on or off on this device only, taking effect at once.
+    pub async fn set_clipboard_notify(&self, enabled: bool) -> Result<ClipboardStatus> {
+        with_engine(&self.engine, move |e| e.set_clipboard_notify(enabled)).await?;
+        let mut status = self.clipboard.lock().unwrap_or_else(|e| e.into_inner());
+        status.notify = enabled;
+        Ok(status.clone())
+    }
+
     /// Records whether the watcher is running, and why not when it is not.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn set_clipboard_runtime(&self, active: bool, detail: Option<String>) {
         let mut status = self.clipboard.lock().unwrap_or_else(|e| e.into_inner());
         status.active = active && status.enabled;
@@ -1290,6 +1319,7 @@ mod tests {
             Request::ReadFile { id: "abcd".into() },
             Request::Clipboard,
             Request::SetClipboard { enabled: true },
+            Request::SetClipboardNotify { enabled: false },
         ];
         for r in requests {
             let json = serde_json::to_string(&r).map_err(|e| CoreError::Invalid(e.to_string()))?;

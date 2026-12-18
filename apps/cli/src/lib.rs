@@ -227,6 +227,15 @@ pub fn clipboard_line(status: &ClipboardStatus) -> String {
     }
 }
 
+/// One line describing what happens when a clip from another device is put on the clipboard.
+pub fn notify_line(status: &ClipboardStatus) -> String {
+    if status.notify {
+        "incoming clips notify: on (scrip clipboard notify off makes them quiet)".to_owned()
+    } else {
+        "incoming clips notify: off (scrip clipboard notify on turns them back on)".to_owned()
+    }
+}
+
 /// One line describing a spool round, e.g. `spool: sent 1, applied 2`.
 pub fn spool_line(outcome: &SpoolOutcome) -> String {
     let mut line = format!("spool: sent {}, applied {}", outcome.sent, outcome.applied);
@@ -693,6 +702,7 @@ mod tests {
             enabled: false,
             supported: true,
             active: false,
+            notify: true,
             detail: None,
         };
         assert_eq!(clipboard_line(&off), "clipboard sync is off");
@@ -722,6 +732,29 @@ mod tests {
         let line = clipboard_line(&unavailable);
         assert!(line.starts_with("clipboard sync is unavailable: wl-paste"));
         assert!(!line.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn notify_lines_say_how_arrivals_are_announced() {
+        let status = ClipboardStatus {
+            enabled: true,
+            supported: true,
+            active: true,
+            notify: true,
+            detail: None,
+        };
+        assert_eq!(
+            notify_line(&status),
+            "incoming clips notify: on (scrip clipboard notify off makes them quiet)"
+        );
+        let quiet = ClipboardStatus {
+            notify: false,
+            ..status
+        };
+        assert_eq!(
+            notify_line(&quiet),
+            "incoming clips notify: off (scrip clipboard notify on turns them back on)"
+        );
     }
 
     #[test]
@@ -772,6 +805,7 @@ mod tests {
             enabled,
             supported,
             active,
+            notify: true,
             detail: None,
         }
     }

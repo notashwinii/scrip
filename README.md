@@ -98,7 +98,8 @@ To add a third device, run `scrip invite` on any device that is already paired.
 | `scrip list` (`ls`) | Show recent clips, newest first. `-n 50` shows more, `-q word` searches. |
 | `scrip get REF` | Print one clip's content. A file's bytes are printed only into a pipe or redirect. |
 | `scrip paste` | Print the newest text or link clip. |
-| `scrip clipboard on` / `off` / `clipboard` | Sync this device's clipboard both ways (Linux/Wayland): copies here become clips, and clips from other devices are pasted in. `scrip clipboard` shows whether it is on. |
+| `scrip clipboard on` / `off` / `clipboard` | Sync this device's clipboard both ways (Linux and macOS): copies here become clips, and clips from other devices are pasted in. `scrip clipboard` shows whether it is on. |
+| `scrip clipboard notify on` / `off` | Announce a clip from another device when it lands on the clipboard, or keep arrivals quiet. On by default; `scrip clipboard notify` shows the choice. |
 | `scrip burn REF` | Destroy a clip on every device. |
 | `scrip pin REF` / `scrip unpin REF` | Pinned clips never expire. Others expire after 7 days. |
 | `scrip pad` | Print the shared scratchpad. |
@@ -143,23 +144,46 @@ Piped input is stored exactly as given, and when the output is piped, `scrip get
 newline, and they replace control characters that could rewrite the screen with `?` (clips
 come from other devices). `scrip list` always shows one cleaned-up line per clip.
 
-### Sync your clipboard (Linux)
+### Sync your clipboard (Linux and macOS)
 
-`scrip clipboard on` makes `scripd` sync the Wayland clipboard in both directions. Copy text on
-this device and it becomes a clip (a lone link becomes a link); copy an image and it becomes a
-file clip named `copied-YYYYMMDD-HHMMSS.png`. Copy something on another device, or add a clip
-there, and the newest clip arrives on this device's clipboard, ready for Ctrl+V, without
-clicking. The setting is per device and never synced, and it stays on across restarts until
-`scrip clipboard off`. `scrip clipboard` shows whether it is on, or why it cannot run.
+`scrip clipboard on` makes `scripd` sync the clipboard in both directions. Copy text on this
+device and it becomes a clip (a lone link becomes a link); copy an image and it becomes a file
+clip named `copied-YYYYMMDD-HHMMSS.png`. Copy something on another device, or add a clip there,
+and the newest clip arrives on this device's clipboard, ready for Ctrl+V (Cmd+V on macOS),
+without clicking. The setting is per device and never synced, and it stays on across restarts
+until `scrip clipboard off`. `scrip clipboard` shows whether it is on, how incoming clips
+notify, or why it cannot run.
 
-It needs `wl-clipboard` (the `wl-paste` and `wl-copy` programs) and a Wayland session; X11 is
-not supported. Turning it on (or `scripd` starting at login) only considers clips created from
-then on, so it never dumps old history onto the clipboard, and an incoming clip is written only
-when it is newer than anything else in the feed. It skips:
+The clipboard backend is chosen at start:
+
+- **Wayland** uses `wl-clipboard` (`wl-paste --watch` and `wl-copy`) and notices a change the
+  moment it happens.
+- **X11** has no reliable clipboard watch, so it is polled every 500 ms with `xclip`. A copy
+  arrives up to half a second later, and a second image with exactly the same offered types is
+  not noticed until the type list changes. Install `xclip` to use it.
+- **macOS** polls `pbpaste` every 500 ms and writes incoming text with `pbcopy`. It is text only
+  in this version: images copied on a Mac are not saved, and images from other devices are not
+  put on the clipboard. `scripd` builds here, but this path is not tested yet.
+
+Without a supported session `scrip clipboard` says what is missing: install `wl-clipboard`
+(Wayland) or `xclip` (X11). Windows is not supported: `scripd` needs a Unix socket.
+
+When an incoming clip is put on the clipboard, a desktop notification says which device it came
+from and previews it (some text, a link's host or an image's file name, never more). On Linux
+this uses `notify-send`; on macOS, `osascript`. At most one notification appears every two
+seconds, so a burst of clips does not stack up. The setting is per device and on by default:
+`scrip clipboard notify off` makes arrivals quiet, `scrip clipboard notify on` turns them back
+on, and `scrip clipboard notify` shows the current choice. Without the notification program the
+clip still arrives; it is only the notification that is skipped.
+
+Turning it on (or `scripd` starting at login) only considers clips created from then on, so it
+never dumps old history onto the clipboard, and an incoming clip is written only when it is newer
+than anything else in the feed. It skips:
 
 - whatever was already on the clipboard when watching started, so something you copied earlier
   is never saved
-- text that a password manager marks as sensitive
+- text that a password manager marks as sensitive on Linux (X11 password managers set the same
+  `x-kde-passwordManagerHint` target, which is read before any content)
 - empty or whitespace-only text, text over 32 KiB, and images over 50 MiB
 - duplicates, including copies of content Scrip recently added or showed, so the app's copy
   button and `scrip paste | wl-copy` do not create a second clip, and an incoming clip is not
@@ -167,8 +191,13 @@ when it is newer than anything else in the feed. It skips:
 - incoming files that are not images (a PDF or a zip is not put on the clipboard), and incoming
   images whose bytes are not on this device and cannot be fetched within a few seconds
 
+On macOS, password-manager copies are **not** detected: those apps mark items with
+`org.nspasteboard.ConcealedType`, which `pbpaste` cannot see. If you use a password manager that
+copies to the clipboard, turn clipboard sync off (`scrip clipboard off`), or only turn it on
+while you are not copying secrets from that app.
+
 Phones cannot watch the clipboard in the background: iOS and Android block clipboard access
-unless the app is in the foreground.
+unless the app is in the foreground. Windows is not supported.
 
 ## Configuration
 

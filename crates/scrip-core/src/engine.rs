@@ -53,6 +53,8 @@ const GUEST_ROOMS_KEY: &str = "guest_rooms";
 const CLIPBOARD_WATCH_KEY: &str = "clipboard_watch";
 /// The clip this device last put on its clipboard from another device. Local only.
 const CLIPBOARD_PASTED_KEY: &str = "clipboard_pasted";
+/// Whether an incoming clip shows a desktop notification. Local only, never synced.
+const CLIPBOARD_NOTIFY_KEY: &str = "clipboard_notify";
 /// Upload records kept in `spool_sent`.
 const SENT_BURN: &str = "burn";
 const SENT_CONTENT: &str = "content";
@@ -1123,6 +1125,22 @@ impl Engine {
     pub fn set_clipboard_watch(&mut self, enabled: bool) -> Result<()> {
         self.db
             .meta_put(CLIPBOARD_WATCH_KEY, if enabled { b"1" } else { b"0" })
+    }
+
+    /// Whether an incoming clip shows a desktop notification. On unless turned off, and a local
+    /// setting like [`Engine::clipboard_watch`].
+    pub fn clipboard_notify(&self) -> Result<bool> {
+        Ok(self
+            .db
+            .meta_get(CLIPBOARD_NOTIFY_KEY)?
+            .as_deref()
+            .is_none_or(|v| v == b"1"))
+    }
+
+    /// Turns clipboard arrival notifications on or off on this device only.
+    pub fn set_clipboard_notify(&mut self, enabled: bool) -> Result<()> {
+        self.db
+            .meta_put(CLIPBOARD_NOTIFY_KEY, if enabled { b"1" } else { b"0" })
     }
 
     /// The clip this device last put on the clipboard from another device, if any. Local only:
@@ -2432,6 +2450,18 @@ mod tests {
         );
         engine.set_clipboard_watch(false)?;
         assert!(!engine.clipboard_watch()?);
+        // Arrival notifications are on until this device turns them off, and stay local too.
+        assert!(engine.clipboard_notify()?);
+        engine.set_clipboard_notify(false)?;
+        assert!(!engine.clipboard_notify()?);
+        assert!(
+            engine
+                .spool_outbox(TEST_TARGET, TEST_NOW, false, usize::MAX)?
+                .updates
+                .is_empty()
+        );
+        engine.set_clipboard_notify(true)?;
+        assert!(engine.clipboard_notify()?);
         // The last clip put on the clipboard from another device is remembered locally too.
         assert_eq!(engine.clipboard_pasted()?, None);
         engine.set_clipboard_pasted(Some("item-1"))?;

@@ -1,5 +1,6 @@
 //! Clips from another device reach this device's clipboard once, and only new ones: history
-//! from before watching started and clips authored here are never written.
+//! from before watching started and clips authored here are never written. A write that lands
+//! announces itself, unless this device turned notifications off.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -8,6 +9,7 @@ use std::time::Duration;
 use scrip_core::clipboard::content_hash;
 use scrip_core::clipboard_incoming::{ClipboardWriter, Outgoing, hash_of, run};
 use scrip_core::net::PairingPrompt;
+use scrip_core::notify::Notifier;
 use scrip_core::service::{NoPrompts, Prompter, Request, Response, Service, ServiceConfig};
 use scrip_core::{CoreError, Item, Result};
 
@@ -40,6 +42,28 @@ impl ClipboardWriter for FakeWriter {
             .unwrap_or_else(|e| e.into_inner())
             .push(clip.clone());
         self.changed.notify_waiters();
+        Ok(())
+    }
+}
+
+/// Records every notification instead of showing it.
+#[derive(Default)]
+struct FakeNotifier {
+    shown: Mutex<Vec<(String, String)>>,
+}
+
+impl FakeNotifier {
+    fn shown(&self) -> Vec<(String, String)> {
+        self.shown.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl Notifier for FakeNotifier {
+    async fn notify(&self, title: &str, body: &str) -> Result<()> {
+        self.shown
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((title.to_owned(), body.to_owned()));
         Ok(())
     }
 }
@@ -141,6 +165,27 @@ async fn wait_for(writer: &FakeWriter, count: usize) -> Result<Vec<Outgoing>> {
     }
 }
 
+/// Waits for `count` notifications, up to a few seconds.
+async fn wait_for_notifications(
+    notifier: &FakeNotifier,
+    count: usize,
+) -> Result<Vec<(String, String)>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let shown = notifier.shown();
+        if shown.len() >= count {
+            return Ok(shown);
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err(CoreError::Invalid(format!(
+                "{} notification(s) were shown, expected {count}",
+                shown.len()
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn new_clips_from_another_device_are_pasted_once_and_old_or_local_ones_are_not() -> Result<()>
 {
@@ -155,11 +200,13 @@ async fn new_clips_from_another_device_are_pasted_once_and_old_or_local_ones_are
     pair(&laptop, &phone).await?;
 
     let writer = FakeWriter::new();
+    let notifier = Arc::new(FakeNotifier::default());
     let started_at = scrip_core::now_ms();
     let task = tokio::spawn({
         let phone = phone.clone();
         let writer = writer.clone();
-        async move { run(&phone, &*writer, started_at).await }
+        let notifier = notifier.clone();
+        async move { run(&phone, &*writer, &*notifier, started_at).await }
     });
 
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -171,6 +218,15 @@ async fn new_clips_from_another_device_are_pasted_once_and_old_or_local_ones_are
     sync(&laptop).await?;
     let written = wait_for(&writer, 1).await?;
     assert_eq!(written, [Outgoing::Text("https://example.com/a".into())]);
+    // The arrival announces itself once, naming the device it came from and previewing the
+    // link's host, not the whole URL.
+    assert_eq!(
+        wait_for_notifications(&notifier, 1).await?,
+        [(
+            "Clip from laptop · ready to paste".to_owned(),
+            "example.com".to_owned()
+        )]
+    );
     // The write is recorded as recently seen, so the outgoing watcher does not save it back as
     // a new clip.
     assert!(phone.clipboard_seen_recently(&hash_of(&written[0])));
@@ -188,13 +244,30 @@ async fn new_clips_from_another_device_are_pasted_once_and_old_or_local_ones_are
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(writer.written().len(), 1);
 
-    // The next new clip from the other device is written, once.
+    // Turning notifications off is a per-device setting and is read for every arrival.
+    assert!(matches!(
+        phone
+            .handle(
+                Request::SetClipboardNotify { enabled: false },
+                &mut NoPrompts
+            )
+            .await?,
+        Response::Clipboard { status } if !status.notify
+    ));
+
+    // The next new clip from the other device is written, once, and quietly.
     tokio::time::sleep(Duration::from_millis(5)).await;
     add(&laptop, "second from the laptop").await?;
     sync(&laptop).await?;
     let written = wait_for(&writer, 2).await?;
     assert_eq!(written[1], Outgoing::Text("second from the laptop".into()));
     assert!(phone.clipboard_seen_recently(&content_hash(b"second from the laptop")));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        notifier.shown().len(),
+        1,
+        "a quiet arrival showed a notification"
+    );
 
     task.abort();
     Ok(())

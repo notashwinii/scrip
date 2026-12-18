@@ -1,16 +1,21 @@
-//! The supervisors that run the two directions of the Linux clipboard setting.
+//! The supervisors that run the two directions of the desktop clipboard setting.
 //!
-//! `scripd` owns one of each. Both follow the per-device setting: the outgoing supervisor starts
-//! `wl-paste --watch` so copies here become clips, and the incoming supervisor puts new clips
-//! from other devices on the clipboard with `wl-copy`. They restart with backoff when a child
-//! exits, and record why they cannot run (no Wayland session, no `wl-clipboard`) so
-//! `scrip clipboard` can say so.
+//! `scripd` owns one of each. Both follow the per-device setting: the outgoing supervisor reads
+//! the clipboard (watching `wl-paste` on Wayland, polling `xclip` on X11 or `pbpaste` on macOS)
+//! so copies here become clips, and the incoming supervisor puts new clips from other devices on
+//! the clipboard (`wl-copy`, `xclip` or `pbcopy`). They restart with backoff when a child exits,
+//! and record why they cannot run (no session, no clipboard program) so `scrip clipboard` can say
+//! so.
+//!
+//! Each arrival can also show a desktop notification (`notify-send` or `osascript`); that only
+//! matters to the incoming direction, and the setting is read again for every clip.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::clipboard::{WaylandClipboard, run_source};
-use crate::clipboard_incoming::{WlCopy, run};
+use crate::clipboard::{Source, run_source};
+use crate::clipboard_incoming::{SystemWriter, run};
+use crate::notify::SystemNotifier;
 use crate::service::Service;
 
 /// How soon to retry when the session cannot start a watcher at all.
@@ -33,7 +38,7 @@ impl Service {
                 continue;
             }
             let started = std::time::Instant::now();
-            let mut source = match WaylandClipboard::spawn() {
+            let mut source = match Source::spawn() {
                 Ok(source) => {
                     logged_reason = None;
                     self.set_clipboard_runtime(true, None);
@@ -96,8 +101,8 @@ impl Service {
 
 impl Service {
     /// Runs the incoming direction for as long as the service lives: while the setting is on,
-    /// new clips from other devices are put on the Wayland clipboard. Toggling the setting takes
-    /// effect here within a moment, without a restart.
+    /// new clips from other devices are put on the clipboard. Toggling the setting takes effect
+    /// here within a moment, without a restart.
     pub async fn clipboard_incoming_loop(self: Arc<Self>) {
         let mut wake = self.clipboard_wake.subscribe();
         let mut logged_reason: Option<String> = None;
@@ -108,7 +113,7 @@ impl Service {
                 }
                 continue;
             }
-            let writer = match WlCopy::detect() {
+            let writer = match SystemWriter::detect() {
                 Ok(writer) => {
                     logged_reason = None;
                     writer
@@ -131,7 +136,8 @@ impl Service {
             // Only clips created from now on are written: enabling the setting (or scripd
             // starting at login) must not put old history on the clipboard.
             let started_at_ms = crate::now_ms();
-            let running = run(&self, &writer, started_at_ms);
+            let notifier = SystemNotifier::detect();
+            let running = run(&self, &writer, &notifier, started_at_ms);
             tokio::pin!(running);
             let stopped = loop {
                 tokio::select! {

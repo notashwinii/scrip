@@ -85,13 +85,13 @@ async fn run(args: Args) -> Result<()> {
         service.clone(),
         Duration::from_secs(args.sync_interval.max(5)),
     ));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut clipboard = tokio::spawn(service.clone().clipboard_loop());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let mut clipboard = tokio::spawn(std::future::pending::<()>());
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut incoming = tokio::spawn(service.clone().clipboard_incoming_loop());
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let mut incoming = tokio::spawn(std::future::pending::<()>());
     // Either task ending means the daemon can no longer do its job: exit with an error so a
     // supervisor restarts it, rather than running on half-dead.

@@ -818,7 +818,9 @@ fn a_guest_room_round_trip_through_the_cli() -> TestResult {
 }
 
 /// The clipboard setting is per device, defaults off, and survives a daemon restart. Both
-/// directions need a Wayland session, so this only drives the setting over the socket.
+/// directions need a desktop session, so this only drives the setting over the socket. Linux
+/// only: on a Mac `pbpaste` always answers, so turning the setting on here would read a
+/// developer's real clipboard.
 #[cfg(target_os = "linux")]
 #[test]
 fn clipboard_watching_is_opt_in_and_survives_a_restart() -> TestResult {
@@ -854,5 +856,29 @@ fn clipboard_watching_is_opt_in_and_survives_a_restart() -> TestResult {
         scrip_json(&laptop, &["clipboard"])?["status"]["enabled"],
         false
     );
+    Ok(())
+}
+
+/// Arrival notifications are per device, on by default, and survive a restart. They never start
+/// a watcher, so this is safe in a test environment.
+#[test]
+fn clipboard_notifications_are_on_by_default_and_can_be_turned_off() -> TestResult {
+    let mut laptop = daemon("laptop")?;
+    let status = scrip_json(&laptop, &["clipboard"])?;
+    assert_eq!(status["status"]["notify"], true);
+    assert!(scrip(&laptop, &["clipboard"])?.contains("incoming clips notify: on"));
+
+    let quiet = scrip_json(&laptop, &["clipboard", "notify", "off"])?;
+    assert_eq!(quiet["status"]["notify"], false);
+    assert!(scrip(&laptop, &["clipboard", "notify"])?.contains("notify: off"));
+
+    laptop.restart("laptop")?;
+    assert_eq!(
+        scrip_json(&laptop, &["clipboard"])?["status"]["notify"],
+        false
+    );
+
+    let loud = scrip_json(&laptop, &["clipboard", "notify", "on"])?;
+    assert_eq!(loud["status"]["notify"], true);
     Ok(())
 }

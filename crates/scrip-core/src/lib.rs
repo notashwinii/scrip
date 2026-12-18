@@ -11,6 +11,7 @@ pub mod files;
 pub mod guest;
 pub mod model;
 pub mod net;
+pub mod notify;
 pub mod service;
 pub mod spool;
 pub mod url_clean;

@@ -100,8 +100,8 @@ enum Command {
     /// code. Anyone with the link can read the room and add to it until it expires.
     /// `scrip guest pull` imports what they send back.
     Guest(GuestArgs),
-    /// Sync this device's clipboard (Linux): copies here become clips, and clips from other
-    /// devices are pasted in.
+    /// Sync this device's clipboard (Linux and macOS): copies here become clips, and clips from
+    /// other devices are pasted in.
     Clipboard {
         #[command(subcommand)]
         action: Option<ClipboardAction>,
@@ -114,6 +114,20 @@ enum ClipboardAction {
     /// after `scripd` restarts.
     On,
     /// Stop syncing the clipboard in either direction.
+    Off,
+    /// Show, turn on or turn off the notification shown when a clip from another device is put
+    /// on the clipboard. It names the device and previews the clip.
+    Notify {
+        #[command(subcommand)]
+        action: Option<NotifyAction>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum NotifyAction {
+    /// Announce incoming clips; this is the default.
+    On,
+    /// Stop announcing incoming clips. They still arrive on the clipboard.
     Off,
 }
 
@@ -279,6 +293,21 @@ fn run(cli: Cli) -> Result<()> {
         Command::Clipboard {
             action: Some(ClipboardAction::Off),
         } => Request::SetClipboard { enabled: false },
+        Command::Clipboard {
+            action: Some(ClipboardAction::Notify { action: None }),
+        } => Request::Clipboard,
+        Command::Clipboard {
+            action:
+                Some(ClipboardAction::Notify {
+                    action: Some(NotifyAction::On),
+                }),
+        } => Request::SetClipboardNotify { enabled: true },
+        Command::Clipboard {
+            action:
+                Some(ClipboardAction::Notify {
+                    action: Some(NotifyAction::Off),
+                }),
+        } => Request::SetClipboardNotify { enabled: false },
     };
     let mut terminal = Terminal {
         joining: matches!(cli.command, Command::Join { .. }),
@@ -733,6 +762,7 @@ fn print_response(command: &Command, response: Response) -> Result<()> {
         }
         (_, Response::Clipboard { status }) => {
             writeln!(out, "{}", scrip_cli::clipboard_line(&status))?;
+            writeln!(out, "{}", scrip_cli::notify_line(&status))?;
         }
         (_, Response::Done) => {}
     }
