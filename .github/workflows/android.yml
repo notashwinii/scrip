@@ -32,7 +32,7 @@ concurrency:
 # the version each SHA corresponds to.
 jobs:
   apk:
-    name: Android lint & debug APK
+    name: Android lint & APK
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -79,3 +79,30 @@ jobs:
         run: pnpm --filter @scrip/app tauri android build --apk --debug --target aarch64
       - name: APK size
         run: ls -l apps/app/src-tauri/gen/android/app/build/outputs/apk/*/debug/*.apk
+      # The shrunk release build, unsigned: the signing key never reaches CI, so the APK is signed
+      # by the maintainer before it is published. x86_64 is for testing it on an emulator.
+      - name: Unsigned release APKs
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          rustup target add x86_64-linux-android
+          bin="$NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_x86_64_linux_android="$bin/x86_64-linux-android29-clang"
+          export CXX_x86_64_linux_android="$bin/x86_64-linux-android29-clang++"
+          export AR_x86_64_linux_android="$bin/llvm-ar"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$bin/x86_64-linux-android29-clang"
+          pnpm --filter @scrip/app tauri android build --apk --target aarch64 x86_64 --split-per-abi
+          find apps/app/src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk' -exec ls -l {} +
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: Scrip-android-release-unsigned
+          path: apps/app/src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: Scrip-android-arm64-debug
+          path: apps/app/src-tauri/gen/android/app/build/outputs/apk/*/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14

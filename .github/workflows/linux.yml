@@ -1,0 +1,84 @@
+name: Linux packages
+
+# Builds the desktop app with its CLI and daemon as an AppImage and a .deb, on demand. Ubuntu
+# 22.04 keeps the required glibc old enough for current distributions.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Third-party actions are pinned to full commit SHAs (tags can be moved); the comment names
+# the version each SHA corresponds to.
+jobs:
+  packages:
+    name: AppImage and Debian package (x86-64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.98.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: linux-packages
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev librsvg2-dev \
+            libayatana-appindicator3-dev libxdo-dev libfuse2
+          pnpm install --frozen-lockfile
+      - name: Build desktop packages with the CLI and daemon
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          cargo build --locked --release -p scrip-cli --bins
+          binaries="$RUNNER_TEMP/scrip-binaries"
+          install -Dm755 target/release/scrip "$binaries/scrip-x86_64-unknown-linux-gnu"
+          install -Dm755 target/release/scripd "$binaries/scripd-x86_64-unknown-linux-gnu"
+          config=$(jq -nc --arg dir "$binaries" \
+            '{bundle: {externalBin: [($dir + "/scrip"), ($dir + "/scripd")]}}')
+          pnpm --filter @scrip/app bundle --config "$config" -- --locked
+      - name: Verify package contents and daemon startup
+        run: |
+          dpkg-deb --extract target/release/bundle/deb/*.deb "$RUNNER_TEMP/deb"
+          appimage=("$GITHUB_WORKSPACE"/target/release/bundle/appimage/*.AppImage)
+          cd "$RUNNER_TEMP"
+          "${appimage[0]}" --appimage-extract > /dev/null
+          for bin_dir in deb/usr/bin squashfs-root/usr/bin; do
+            test -x "$bin_dir/scrip-app"
+            "$bin_dir/scrip" --version
+            "$bin_dir/scripd" --version
+          done
+          export SCRIP_SOCKET="$RUNNER_TEMP/scrip-package.sock"
+          deb/usr/bin/scripd --data-dir "$RUNNER_TEMP/scrip-data" &
+          daemon_pid=$!
+          trap 'kill "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..50}; do
+            if [[ -S "$SCRIP_SOCKET" ]]; then
+              break
+            fi
+            kill -0 "$daemon_pid"
+            sleep 0.2
+          done
+          deb/usr/bin/scrip add "package smoke test"
+          [[ $(deb/usr/bin/scrip list) == *"package smoke test"* ]]
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Scrip-linux-x86_64
+          path: |
+            target/release/bundle/deb/*.deb
+            target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 14
