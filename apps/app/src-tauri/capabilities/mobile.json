@@ -1,8 +1,12 @@
 {
   "$schema": "../gen/schemas/mobile-schema.json",
   "identifier": "mobile-camera",
-  "description": "Phones may open the camera from the join form, only to scan an invite QR code. Nothing else of the barcode-scanner plugin (cancelling, vibration, settings) is granted, and the permission applies on no other platform.",
+  "description": "Phones may open the camera from the join form, only to scan an invite QR code. They may ask for the camera, scan and close the scanner; nothing else of the barcode-scanner plugin (vibration, settings) is granted, and the permission applies on no other platform.",
   "platforms": ["android", "iOS"],
   "windows": ["main"],
-  "permissions": ["barcode-scanner:allow-scan"]
+  "permissions": [
+    "barcode-scanner:allow-request-permissions",
+    "barcode-scanner:allow-scan",
+    "barcode-scanner:allow-cancel"
+  ]
 }

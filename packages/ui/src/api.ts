@@ -114,6 +114,17 @@ export interface PairingHandlers {
   readonly onCancelled?: () => void;
 }
 
+/** How the window and a running scan talk to each other. */
+export interface ScanOptions {
+  /** Closes the scanner when it aborts. */
+  readonly signal: AbortSignal;
+  /**
+   * The camera is about to show behind the window, which must get out of its way (and offer a
+   * way to close it). Not called when the person refuses the camera.
+   */
+  readonly onOpen: () => void;
+}
+
 export interface ScripApi {
   /**
    * The service runs inside the app (Android) rather than as `scripd` beside it, so the window
@@ -169,9 +180,10 @@ export interface ScripApi {
   saveFile?(id: string): Promise<string | null>;
   /**
    * On a phone: opens the camera to scan an invite QR code, returning the canonical invite, or
-   * `null` if the person closed the scanner. Fails when the code is not a Scrip invite.
+   * `null` if the person closed the scanner. Fails when the code is not a Scrip invite, or when
+   * the person did not allow the camera.
    */
-  scanInvite?(): Promise<string | null>;
+  scanInvite?(options: ScanOptions): Promise<string | null>;
   copyText(text: string): Promise<void>;
   openLink(url: string): Promise<void>;
   /**

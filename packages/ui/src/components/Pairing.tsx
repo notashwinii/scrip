@@ -3,6 +3,7 @@ import { type PairingCode, type ScripApi, newSessionId, toApiError } from "../ap
 import { INVITE_TTL_MS, formatInviteCountdown, pairInviteLink } from "../format.js";
 import { Dialog } from "./Dialog.js";
 import { QrCode } from "./QrCode.js";
+import { ScannerOverlay } from "./ScannerOverlay.js";
 
 /** Which half of the two-way choice is showing: this device's invite, or joining another. */
 type Segment = "show" | "join";
@@ -73,11 +74,15 @@ export function PairingDialog({
   );
   const [ticketInput, setTicketInput] = useState(shownTicket.current);
   const [scanning, setScanning] = useState(false);
+  /** The camera is showing behind the window. */
+  const [cameraOpen, setCameraOpen] = useState(false);
   const [showCode, setShowCode] = useState(false);
   const [expiresAtMs, setExpiresAtMs] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(Date.now);
   /** The running pairing session, if any. */
   const session = useRef<string | null>(null);
+  /** Closes the running scan, if any. */
+  const scanner = useRef<AbortController | null>(null);
   const live = useRef(true);
   /** Scans that finish after the person switched away are dropped. */
   const segmentNow = useRef<Segment>(segment);
@@ -87,6 +92,7 @@ export function PairingDialog({
     live.current = true;
     return () => {
       live.current = false;
+      scanner.current?.abort();
       const running = session.current;
       if (running !== null) {
         session.current = null;
@@ -186,6 +192,7 @@ export function PairingDialog({
 
   /** Stops whatever is running, so switching segments starts from a clean slate. */
   function cancelRunning() {
+    scanner.current?.abort();
     const running = session.current;
     if (running !== null) {
       session.current = null;
@@ -257,9 +264,24 @@ export function PairingDialog({
     if (scanInvite === undefined || scanning) {
       return;
     }
+    const closing = new AbortController();
+    scanner.current = closing;
+    // Android's Back closes the scanner, not the app: it goes back over this history entry.
+    const onBack = () => closing.abort();
+    let opened = false;
     setScanning(true);
     try {
-      const scanned = await scanInvite();
+      const scanned = await scanInvite({
+        signal: closing.signal,
+        onOpen: () => {
+          opened = true;
+          window.history.pushState({ scanner: true }, "");
+          window.addEventListener("popstate", onBack);
+          if (live.current) {
+            setCameraOpen(true);
+          }
+        },
+      });
       if (live.current && segmentNow.current === "join" && scanned !== null) {
         setTicketInput(scanned.trim());
         setJoinMode("form");
@@ -272,7 +294,15 @@ export function PairingDialog({
         show({ at: "join", error: e.message });
       }
     } finally {
+      scanner.current = null;
+      if (opened) {
+        window.removeEventListener("popstate", onBack);
+        if ((window.history.state as { scanner?: boolean } | null)?.scanner === true) {
+          window.history.back();
+        }
+      }
       if (live.current) {
+        setCameraOpen(false);
         setScanning(false);
       }
     }
@@ -502,6 +532,8 @@ export function PairingDialog({
           )}
         </div>
       )}
+
+      {cameraOpen && <ScannerOverlay onCancel={() => scanner.current?.abort()} />}
 
       {step.at === "join" &&
         (joinMode === "scan" && canScan ? (

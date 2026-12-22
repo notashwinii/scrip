@@ -1,14 +1,14 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
-import { ApiError, type PairingHandlers, type ScripApi } from "../api.js";
+import { ApiError, type PairingHandlers, type ScanOptions, type ScripApi } from "../api.js";
 import { createMockApi } from "../mock.js";
 import { PairingDialog } from "./Pairing.js";
 import { qrPath } from "./QrCode.js";
 
 /** How a test's fake camera behaves: an invite, a cancel, or something else entirely. */
-type Scanner = (() => Promise<string | null>) | undefined;
+type Scanner = ((options: ScanOptions) => Promise<string | null>) | undefined;
 
 /** An api whose pairing calls the test drives by hand. */
 function manualApi(options: { readonly embedded?: boolean; readonly scanInvite?: Scanner } = {}) {
@@ -247,6 +247,33 @@ describe("PairingDialog", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByRole("button", { name: "Scan QR code" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Enter code instead" })).toBeInTheDocument();
+  });
+
+  it.each(["Cancel", "Back"])("gets out of the way of the camera until %s", async (way) => {
+    const user = userEvent.setup();
+    const scanInvite = vi.fn(
+      ({ signal, onOpen }: ScanOptions) =>
+        new Promise<string | null>((resolve) => {
+          signal.addEventListener("abort", () => resolve(null));
+          onOpen();
+        }),
+    );
+    const m = manualApi({ embedded: true, scanInvite });
+    const props = renderDialog(m.api);
+    await user.click(screen.getByRole("button", { name: "Scan QR" }));
+    await waitFor(() => expect(document.documentElement).toHaveAttribute("data-scanning"));
+
+    if (way === "Back") {
+      window.history.back();
+    } else {
+      const overlay = document.querySelector<HTMLElement>(".scanner-overlay");
+      await user.click(within(overlay as HTMLElement).getByRole("button", { name: "Cancel" }));
+    }
+    // Only the scanner closes; the dialog is back where it was.
+    await waitFor(() => expect(document.documentElement).not.toHaveAttribute("data-scanning"));
+    expect(props.onClose).not.toHaveBeenCalled();
+    expect(await screen.findByRole("button", { name: "Scan QR code" })).toBeInTheDocument();
+    await waitFor(() => expect(window.history.state).toBeNull());
   });
 
   it("switches from scanning to the paste field with Enter code instead", async () => {

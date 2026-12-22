@@ -3,11 +3,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.fn();
 /** The camera plugin: the test decides what the scanner sees. */
-const barcode = vi.hoisted(() => ({ scan: vi.fn() }));
+const barcode = vi.hoisted(() => ({
+  scan: vi.fn(),
+  cancel: vi.fn(),
+  requestPermissions: vi.fn(),
+}));
 
 vi.mock("@tauri-apps/plugin-barcode-scanner", () => ({
   Format: { QRCode: "QR_CODE" },
   scan: barcode.scan,
+  cancel: barcode.cancel,
+  requestPermissions: barcode.requestPermissions,
 }));
 
 /** The window's event bus: the test plays the native side by emitting through it. */
@@ -58,10 +64,17 @@ vi.mock("@tauri-apps/api/event", () => ({
 const { INVITE_EVENT, createTauriApi, dispatchPairing, isMobile, takeInvite, watchInvites } =
   await import("./tauriApi.js");
 
+/** A scan nobody closes. */
+function scanOptions() {
+  return { signal: new AbortController().signal, onOpen: vi.fn() };
+}
+
 describe("createTauriApi", () => {
   beforeEach(() => {
     invoke.mockReset();
     barcode.scan.mockReset();
+    barcode.cancel.mockReset().mockResolvedValue(undefined);
+    barcode.requestPermissions.mockReset().mockResolvedValue("granted");
     bus.clear();
   });
 
@@ -132,15 +145,53 @@ describe("createTauriApi", () => {
     });
     invoke.mockResolvedValueOnce("scrip://pair/abc");
     const api = createTauriApi({ embedded: true });
-    await expect(api.scanInvite?.()).resolves.toBe("scrip://pair/abc");
-    expect(barcode.scan).toHaveBeenCalledWith({ formats: ["QR_CODE"] });
+    await expect(api.scanInvite?.(scanOptions())).resolves.toBe("scrip://pair/abc");
+    expect(barcode.scan).toHaveBeenCalledWith({ formats: ["QR_CODE"], windowed: true });
     expect(invoke).toHaveBeenLastCalledWith("check_invite", { text: "scrip://pair/abc" });
   });
 
   it("treats closing the scanner as a cancel", async () => {
     barcode.scan.mockRejectedValueOnce("cancelled");
-    await expect(createTauriApi({ embedded: true }).scanInvite?.()).resolves.toBeNull();
+    await expect(
+      createTauriApi({ embedded: true }).scanInvite?.(scanOptions()),
+    ).resolves.toBeNull();
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("asks for the camera before scanning, and says what to do when it is refused", async () => {
+    barcode.requestPermissions.mockResolvedValueOnce("denied");
+    const options = scanOptions();
+    const error = await createTauriApi({ embedded: true })
+      .scanInvite?.(options)
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).message).toMatch(/allow the camera/i);
+    expect(options.onOpen).not.toHaveBeenCalled();
+    expect(barcode.scan).not.toHaveBeenCalled();
+  });
+
+  it("closes the camera when the scan is aborted", async () => {
+    const closing = new AbortController();
+    barcode.scan.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          barcode.cancel.mockImplementationOnce(async () => reject("cancelled"));
+        }),
+    );
+    const options = { signal: closing.signal, onOpen: vi.fn() };
+    const scanning = createTauriApi({ embedded: true }).scanInvite?.(options);
+    await vi.waitFor(() => expect(barcode.scan).toHaveBeenCalled());
+    expect(options.onOpen).toHaveBeenCalledTimes(1);
+    closing.abort();
+    await expect(scanning).resolves.toBeNull();
+    expect(barcode.cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("never opens the camera for a scan closed while the permission was asked", async () => {
+    const options = { signal: AbortSignal.abort(), onOpen: vi.fn() };
+    await expect(createTauriApi({ embedded: true }).scanInvite?.(options)).resolves.toBeNull();
+    expect(options.onOpen).not.toHaveBeenCalled();
+    expect(barcode.scan).not.toHaveBeenCalled();
   });
 
   it("refuses a scanned code that is not a Scrip invite", async () => {
@@ -154,7 +205,7 @@ describe("createTauriApi", () => {
       message: "That QR code is not a Scrip invite.",
     });
     const error = await createTauriApi({ embedded: true })
-      .scanInvite?.()
+      .scanInvite?.(scanOptions())
       .catch((e: unknown) => e);
     expect(error).toBeInstanceOf(ApiError);
     expect((error as ApiError).message).toBe("That QR code is not a Scrip invite.");

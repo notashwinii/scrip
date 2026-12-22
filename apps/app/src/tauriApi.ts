@@ -4,14 +4,15 @@ import type {
   MobileSettings,
   PairingCode,
   PairingHandlers,
+  ScanOptions,
   ScripApi,
   Status,
   SyncReport,
 } from "@scrip/ui";
-import { toApiError } from "@scrip/ui";
+import { ApiError, toApiError } from "@scrip/ui";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Format, scan } from "@tauri-apps/plugin-barcode-scanner";
+import { Format, cancel, requestPermissions, scan } from "@tauri-apps/plugin-barcode-scanner";
 
 /** What the native side sends while pairing (`PairingEvent` in src-tauri/src/view.rs). */
 export type PairingEvent =
@@ -136,14 +137,28 @@ export async function watchInvites(
 }
 
 /**
- * Opens the camera for an invite QR code. Closing the scanner is a cancel (`null`); the text then
- * goes through the native invite parser (`check_invite`), so only a Scrip invite is returned and
- * a different code is reported as an error.
+ * Opens the camera for an invite QR code, asking for it first: the plugin's scanner refuses to
+ * start without the permission instead of asking. The camera shows behind the web view
+ * (`windowed`), because in front it would cover the window with no way to close it. Closing the
+ * scanner is a cancel (`null`); the text then goes through the native invite parser
+ * (`check_invite`), so only a Scrip invite is returned and a different code is an error.
  */
-async function scanInvite(): Promise<string | null> {
+async function scanInvite({ signal, onOpen }: ScanOptions): Promise<string | null> {
   let content: string;
+  const close = () => void cancel().catch(() => {});
   try {
-    const scanned = await scan({ formats: [Format.QRCode] });
+    if ((await requestPermissions()) !== "granted") {
+      throw new ApiError(
+        "failed",
+        "Allow the camera for Scrip in your phone's settings, or enter the code instead.",
+      );
+    }
+    if (signal.aborted) {
+      return null;
+    }
+    onOpen();
+    signal.addEventListener("abort", close, { once: true });
+    const scanned = await scan({ formats: [Format.QRCode], windowed: true });
     content = scanned.content;
   } catch (error) {
     // The plugin rejects with "cancelled" when the person closes the scanner.
@@ -151,6 +166,8 @@ async function scanInvite(): Promise<string | null> {
       return null;
     }
     throw toApiError(error);
+  } finally {
+    signal.removeEventListener("abort", close);
   }
   return call<string>("check_invite", { text: content });
 }

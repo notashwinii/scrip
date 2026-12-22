@@ -598,6 +598,27 @@
     backdrop-filter: blur(20px) saturate(150%);
   }
 
+  /* The camera runs behind the web view, so while it does the page is hidden and see-through. */
+  html[data-scanning],
+  html[data-scanning] body {
+    background: transparent;
+  }
+
+  html[data-scanning] #root {
+    visibility: hidden;
+  }
+
+  .scanner-frame {
+    width: min(68vw, 280px);
+    aspect-ratio: 1;
+  }
+
+  .scanner-cancel {
+    position: relative;
+    background: var(--canvas);
+    color: var(--ink);
+  }
+
   .dialog-backdrop {
     background: var(--backdrop);
     backdrop-filter: blur(4px);
