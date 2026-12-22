@@ -19,3 +19,9 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# The QR scanner's ML Kit finds these by name in the manifest and calls their constructors through
+# reflection. Without this rule they are stripped and scanning crashes the release build.
+-keep class * implements com.google.firebase.components.ComponentRegistrar {
+    <init>();
+}

@@ -92,6 +92,9 @@ jobs:
           export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$bin/x86_64-linux-android29-clang"
           pnpm --filter @scrip/app tauri android build --apk --target aarch64 x86_64 --split-per-abi
           find apps/app/src-tauri/gen/android/app/build/outputs/apk -name '*release*.apk' -exec ls -l {} +
+      - name: Check what shrinking removed
+        if: github.event_name == 'workflow_dispatch'
+        run: scripts/check-android-release.sh apps/app/src-tauri/gen/android/app/build/outputs/apk/*/release/*.apk
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: github.event_name == 'workflow_dispatch'
         with:
