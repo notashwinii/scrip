@@ -10,7 +10,8 @@ bytes when they can't), and keep their data in a local database.
 
 <p align="center"><a href="docs/media/scrip-launch.mp4">Watch the 35-second video</a></p>
 
-> **Early beta.** Linux is usable today, Android has debug builds, and iOS is not built yet.
+> **Early beta.** [Download it](https://github.com/notashwinii/scrip/releases) for Linux and
+> Android. The iPhone app is not available to install yet.
 > Scrip has not been independently audited. See [Status](#status) and [Security](#security).
 
 ## Status
@@ -22,13 +23,26 @@ bytes when they can't), and keep their data in a local database.
 | Blind spool (`scrip-spool-server`) and offline delivery through it | Usable |
 | Desktop app (Linux) | Usable; needs `scripd` (starts it if it can) |
 | Guest rooms (`scrip guest`) and the browser guest page (`apps/guest-web`) | Usable |
-| Android app | Debug builds; syncs only while open ([limits](#android-app)) |
-| iOS app | Written, not yet built or tested on a device ([details](#ios-app)) |
+| Android app | Beta; syncs only while open ([limits](#android-app)) |
+| iOS app | Unsigned CI builds ([details](#ios-app)) |
 | Files and images (`scrip drop`, `scrip grab`) | Usable (up to 1 GiB per file) |
 
 The CLI targets Linux. macOS should work but is not tested.
 
 ## Install
+
+Download the latest beta from [GitHub Releases](https://github.com/notashwinii/scrip/releases):
+
+- **Debian, Ubuntu and derivatives (x86-64):** the `.deb`, installed with
+  `sudo apt install ./Scrip_*_amd64.deb`. It includes the app, `scrip` and `scripd`.
+- **Other Linux (x86-64):** the `.AppImage`. Run `chmod +x Scrip_*.AppImage` and open it. It
+  brings its own `scripd`, but does not put the `scrip` command on your `PATH`.
+- **Android 10 and later (arm64):** open the `.apk` on the phone and allow your browser or file
+  manager to install it.
+
+All devices in a mesh should run the same release while Scrip is in beta.
+
+### Install the Linux CLI from source
 
 You need a Rust toolchain (stable, 2024 edition).
 
@@ -520,15 +534,16 @@ adb install -r apps/app/src-tauri/gen/android/app/build/outputs/apk/universal/de
 
 `pnpm --filter @scrip/app tauri android dev` runs it on a connected phone or emulator with live
 reload. The Android project is `apps/app/src-tauri/gen/android`; the CI workflow
-`.github/workflows/android.yml` builds the same debug APK on `main`.
+`.github/workflows/android.yml` builds an arm64 debug APK on `main` and uploads it when run manually.
 
-**Release builds** are not set up. `tauri android build --apk` (without `--debug`) gives an
-unsigned `app-universal-release-unsigned.apk`; sign it with your own key before installing:
+**Release builds.** `tauri android build --apk` (without `--debug`) gives an unsigned
+`app-universal-release-unsigned.apk`; sign it with your own key before installing:
 
 ```sh
-keytool -genkeypair -keystore ~/scrip-release.jks -alias scrip -keyalg EC -validity 10000
-zipalign -p 4 app-universal-release-unsigned.apk scrip-aligned.apk
+keytool -genkeypair -keystore ~/scrip-release.jks -alias scrip -keyalg RSA -keysize 4096 -validity 10000
+zipalign -P 16 4 app-universal-release-unsigned.apk scrip-aligned.apk
 apksigner sign --ks ~/scrip-release.jks --out scrip.apk scrip-aligned.apk
+apksigner verify --verbose scrip.apk
 ```
 
 Keep the keystore out of the repository (`*.jks`, `*.keystore` and `keystore.properties` are
@@ -578,7 +593,7 @@ ignored). An update must be signed with the same key as the installed app.
 - The window respects the status bar, navigation bar, display cutouts and the keyboard, which
   never covers the text field you are typing in.
 
-Permissions: network access and network/Wi-Fi state only.
+Permissions: network access, network/Wi-Fi state, and the camera (only to scan an invite).
 
 ### Limits
 
@@ -604,10 +619,9 @@ Permissions: network access and network/Wi-Fi state only.
 
 ## iOS app
 
-> **Not tested yet.** The iOS code is written but has not been built or run on a device; it
-> needs a Mac with Xcode. Everything below describes the intended behaviour. Until it ships, an
-> iPhone can send to and receive from your devices through a [guest room](#share-with-someone-who-has-no-scrip-guest-rooms)
-> in Safari.
+> **Release testing pending.** The [iOS workflow](https://github.com/notashwinii/scrip/actions/workflows/ios.yml)
+> builds an unsigned IPA. Installing it requires signing. An iPhone can also send to and receive
+> from your devices through a [guest room](#share-with-someone-who-has-no-scrip-guest-rooms) in Safari.
 
 The same window is meant to run on an iPhone (iOS 15 and later). As on Android, the app runs Scrip's
 service itself and keeps its data in Application Support inside the app's container, so
