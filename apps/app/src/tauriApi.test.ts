@@ -150,11 +150,11 @@ describe("createTauriApi", () => {
     expect(invoke).toHaveBeenLastCalledWith("check_invite", { text: "scrip://pair/abc" });
   });
 
-  it("treats closing the scanner as a cancel", async () => {
-    barcode.scan.mockRejectedValueOnce("cancelled");
-    await expect(
-      createTauriApi({ embedded: true }).scanInvite?.(scanOptions()),
-    ).resolves.toBeNull();
+  it("reports a scan that fails on its own", async () => {
+    barcode.scan.mockRejectedValueOnce({ message: "no camera" });
+    await expect(createTauriApi({ embedded: true }).scanInvite?.(scanOptions())).rejects.toThrow(
+      "no camera",
+    );
     expect(invoke).not.toHaveBeenCalled();
   });
 
@@ -175,7 +175,8 @@ describe("createTauriApi", () => {
     barcode.scan.mockImplementationOnce(
       () =>
         new Promise((_resolve, reject) => {
-          barcode.cancel.mockImplementationOnce(async () => reject("cancelled"));
+          // Native plugin errors arrive as plain objects.
+          barcode.cancel.mockImplementationOnce(async () => reject({ message: "cancelled" }));
         }),
     );
     const options = { signal: closing.signal, onOpen: vi.fn() };

@@ -161,8 +161,8 @@ async function scanInvite({ signal, onOpen }: ScanOptions): Promise<string | nul
     const scanned = await scan({ formats: [Format.QRCode], windowed: true });
     content = scanned.content;
   } catch (error) {
-    // The plugin rejects with "cancelled" when the person closes the scanner.
-    if (error === "cancelled" || (error instanceof Error && error.message === "cancelled")) {
+    // The scan rejects when the person closes the scanner; there is nothing to report then.
+    if (signal.aborted) {
       return null;
     }
     throw toApiError(error);
