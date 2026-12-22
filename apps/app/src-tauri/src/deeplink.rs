@@ -223,6 +223,21 @@ mod tests {
         Ok(())
     }
 
+    /// The Android plugin drops every link whose scheme its configuration does not list, even
+    /// when the manifest sent it to the app.
+    #[test]
+    fn android_is_configured_to_hand_over_scrip_links() -> Result<(), Box<dyn std::error::Error>> {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.android.conf.json"))?;
+        assert_eq!(
+            config.pointer("/plugins/deep-link/mobile"),
+            Some(&serde_json::json!([{ "scheme": ["scrip"] }]))
+        );
+        let manifest = include_str!("../gen/android/app/src/main/AndroidManifest.xml");
+        assert!(manifest.contains(r#"<data android:scheme="scrip" />"#));
+        Ok(())
+    }
+
     #[test]
     fn whitespace_around_a_link_is_trimmed() -> Result<(), Box<dyn std::error::Error>> {
         let ticket = invite()?;
